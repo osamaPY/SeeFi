@@ -1,0 +1,18 @@
+[package]
+name = "seefi-cli"
+description = "Zero-dependency local-first CLI replay and verification tool for SeeFi / RoomWave"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "seefi"
+path = "src/main.rs"
+
+[dependencies]
+seefi-core = { path = "../seefi-core" }

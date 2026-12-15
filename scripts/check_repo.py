@@ -10,6 +10,7 @@ Enforces:
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
 import subprocess
@@ -111,8 +112,63 @@ def check_no_raw_captures(errors: list[str]) -> None:
             )
 
 
+def check_zero_external_crates(errors: list[str]) -> None:
+    """Enforce ADR-2: seefi-core and seefi-cli must have strictly 0 external crates."""
+    proc = subprocess.run(
+        ["cargo", "metadata", "--format-version", "1", "--locked"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        errors.append(f"cargo metadata failed: {proc.stderr.strip()}")
+        return
+    meta = json.loads(proc.stdout)
+    workspace_members = set(meta.get("workspace_members", []))
+    packages = {pkg["id"]: pkg for pkg in meta.get("packages", [])}
+    resolve_nodes = {
+        node["id"]: node for node in meta.get("resolve", {}).get("nodes", [])
+    }
+
+    zero_dep_targets = {"seefi-core", "seefi-cli"}
+    for pkg_id in workspace_members:
+        pkg = packages.get(pkg_id)
+        if not pkg or pkg["name"] not in zero_dep_targets:
+            continue
+        # Walk transitive closure of dependencies
+        visited: set[str] = set()
+        stack = [pkg_id]
+        external_found: list[str] = []
+        while stack:
+            curr = stack.pop()
+            if curr in visited:
+                continue
+            visited.add(curr)
+            if curr not in workspace_members:
+                ext_pkg = packages.get(curr, {})
+                external_found.append(f"{ext_pkg.get('name', curr)}@{ext_pkg.get('version', '?')}")
+            node = resolve_nodes.get(curr, {})
+            for dep in node.get("dependencies", []):
+                stack.append(dep)
+        if external_found:
+            errors.append(
+                f"ADR-2 violation: {pkg['name']} resolved external crates: {', '.join(sorted(external_found))}"
+            )
+
+
 def main() -> int:
     errors: list[str] = []
+    if "--check-zero-deps" in sys.argv[1:]:
+        check_zero_external_crates(errors)
+        if errors:
+            print("Zero-dependency Cargo gate FAILED:", file=sys.stderr)
+            for err in errors:
+                print(f"  - {err}", file=sys.stderr)
+            return 1
+        print("Zero-dependency Cargo gate PASSED (0 external crates in seefi-core and seefi-cli).")
+        return 0
+
     check_private_runners(errors)
     check_markdown_docs(errors)
     check_no_raw_captures(errors)
