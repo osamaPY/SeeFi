@@ -91,39 +91,68 @@ pub fn render_fresnel_3d(
     // -------------------------------------------------------------------------
     canvas.draw_room_shell(room.width_m, room.depth_m, room.height_m, config.palette);
 
-    // Anti-aliased 2x2 supersampled floorplane Fresnel standing-wave interference map (`104 x 88` cells)
-    let nx = 104usize;
-    let ny = 88usize;
+    // Smooth Gouraud pre-projected Fresnel standing-wave floorplane (`88 x 74` grid)
+    let nx = 88usize;
+    let ny = 74usize;
     let hx = room.width_m * 0.5;
     let hy = room.depth_m * 0.5;
     let dx = room.width_m / (nx as f32);
     let dy = room.depth_m / (ny as f32);
     let phase = config.time_sec * 3.0;
     let slice_z = model.tx.z;
+    let vx = nx + 1;
+    let vy = ny + 1;
+
+    let mut floor_proj = vec![None; vx * vy];
+    let mut floor_col = vec![Rgb8::new(0, 0, 0); vx * vy];
+    let mut floor_val = vec![0.0_f32; vx * vy];
+
+    for iy in 0..vy {
+        let y = -hy + (iy as f32) * dy;
+        let row_off = iy * vx;
+        for ix in 0..vx {
+            let x = -hx + (ix as f32) * dx;
+            let (i_a, s_a) = model.evaluate_field(Vec3::new(x - dx * 0.25, y, slice_z), phase);
+            let (i_b, s_b) = model.evaluate_field(Vec3::new(x + dx * 0.25, y, slice_z), phase);
+            let val =
+                (0.5 * (i_a * (0.35 + 0.65 * s_a) + i_b * (0.35 + 0.65 * s_b))).clamp(0.0, 1.0);
+            floor_val[row_off + ix] = val;
+            floor_col[row_off + ix] = lut.sample(val * 0.88);
+            floor_proj[row_off + ix] = canvas.project(Vec3::new(x, y, 0.014));
+        }
+    }
 
     for iy in 0..ny {
-        let cy = -hy + ((iy as f32) + 0.5) * dy;
+        let b0 = iy * vx;
+        let b1 = (iy + 1) * vx;
         for ix in 0..nx {
-            let cx = -hx + ((ix as f32) + 0.5) * dx;
-            // 2x2 sub-cell box filter eliminates Nyquist moire at 2.437 GHz (lambda/2 = 6.15 cm)
-            let mut val_sum = 0.0_f32;
-            for sy in [-0.25_f32, 0.25_f32] {
-                for sx in [-0.25_f32, 0.25_f32] {
-                    let (intensity, sens) =
-                        model.evaluate_field(Vec3::new(cx + sx * dx, cy + sy * dy, slice_z), phase);
-                    val_sum += intensity * (0.35 + 0.65 * sens);
-                }
-            }
-            let val = (val_sum * 0.25).clamp(0.0, 1.0);
-            if val < 0.14 {
+            let v_avg = 0.25
+                * (floor_val[b0 + ix]
+                    + floor_val[b0 + ix + 1]
+                    + floor_val[b1 + ix + 1]
+                    + floor_val[b1 + ix]);
+            if v_avg < 0.13 {
                 continue;
             }
-            let c = lut.sample(val * 0.88);
-            let p0 = Vec3::new(cx - dx * 0.5, cy - dy * 0.5, 0.014);
-            let p1 = Vec3::new(cx + dx * 0.5, cy - dy * 0.5, 0.014);
-            let p2 = Vec3::new(cx + dx * 0.5, cy + dy * 0.5, 0.014);
-            let p3 = Vec3::new(cx - dx * 0.5, cy + dy * 0.5, 0.014);
-            canvas.draw_quad_alpha(p0, p1, p2, p3, c, (val * 0.58).min(0.64));
+            let (Some(s0), Some(s1), Some(s2), Some(s3)) = (
+                floor_proj[b0 + ix],
+                floor_proj[b0 + ix + 1],
+                floor_proj[b1 + ix + 1],
+                floor_proj[b1 + ix],
+            ) else {
+                continue;
+            };
+            canvas.draw_quad_alpha_gouraud(
+                s0,
+                floor_col[b0 + ix],
+                s1,
+                floor_col[b0 + ix + 1],
+                s2,
+                floor_col[b1 + ix + 1],
+                s3,
+                floor_col[b1 + ix],
+                (v_avg * 0.58).min(0.64),
+            );
         }
     }
 

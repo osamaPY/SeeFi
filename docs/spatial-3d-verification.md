@@ -83,7 +83,7 @@ Measured via `seefi-ui --bench` (`--release`, Windows x64, 100% pure CPU `softbu
 
 | Mode | Still Artifact | SHA-256 Prefix | Interactive `1280 × 760` (`p50` / `p99`) | Hardware Needed for Live Mode |
 |---|---|---|---:|---|
-| 3D Terrain | [assets/terrain-3d.png](assets/terrain-3d.png) | `8012d7fd6985ecbc` | `59.7 ms` / `62.6 ms` | 1 SDR (`hackrf_sweep`) or offline replay |
-| 3D RTI Through-Wall | [assets/rti-through-wall-3d.png](assets/rti-through-wall-3d.png) | `b68b4a8f447a3e13` | `61.1 ms` / `67.5 ms` | 4–12 ESP32 perimeter mesh nodes |
-| 3D Emitter Localization | [assets/emitters-3d.png](assets/emitters-3d.png) | `58b3cf0ddcb56174` | `28.6 ms` / `29.2 ms` | 4 FTM/RTT anchors + 4-antenna coherent UCA |
-| 3D Fresnel EM Wavefield | [assets/fresnel-wavefield-3d.png](assets/fresnel-wavefield-3d.png) | `2efe229ab8274c0a` | `29.8 ms` / `30.7 ms` | Any TX–RX Wi-Fi link geometry |
+| 3D Terrain | [assets/terrain-3d.png](assets/terrain-3d.png) | `cc38fc5128ca76e8` | `42.6 ms` / `47.5 ms` | 1 SDR (`hackrf_sweep`) or offline replay |
+| 3D RTI Through-Wall | [assets/rti-through-wall-3d.png](assets/rti-through-wall-3d.png) | `42e2532acea82dfa` | `36.9 ms` / `40.0 ms` | 4–12 ESP32 perimeter mesh nodes |
+| 3D Emitter Localization | [assets/emitters-3d.png](assets/emitters-3d.png) | `66e5df8a7e443c6d` | `17.6 ms` / `20.3 ms` | 4 FTM/RTT anchors + 4-antenna coherent UCA |
+| 3D Fresnel EM Wavefield | [assets/fresnel-wavefield-3d.png](assets/fresnel-wavefield-3d.png) | `bea83570111b1946` | `18.8 ms` / `22.0 ms` | Any TX–RX Wi-Fi link geometry |

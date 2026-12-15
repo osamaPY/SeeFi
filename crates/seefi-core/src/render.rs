@@ -187,22 +187,6 @@ impl FrameBuffer {
         }
     }
 
-    #[inline]
-    pub(crate) fn add_px(&mut self, x: i32, y: i32, c: Rgb8, weight: f32) {
-        if weight <= 0.003 || x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
-            return;
-        }
-        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 3;
-        if idx + 2 < self.rgb.len() {
-            let dr = (f32::from(c.r) * weight).round() as u16;
-            let dg = (f32::from(c.g) * weight).round() as u16;
-            let db = (f32::from(c.b) * weight).round() as u16;
-            self.rgb[idx] = (u16::from(self.rgb[idx]) + dr).min(255) as u8;
-            self.rgb[idx + 1] = (u16::from(self.rgb[idx + 1]) + dg).min(255) as u8;
-            self.rgb[idx + 2] = (u16::from(self.rgb[idx + 2]) + db).min(255) as u8;
-        }
-    }
-
     pub(crate) fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Rgb8) {
         if w <= 0 || h <= 0 {
             return;

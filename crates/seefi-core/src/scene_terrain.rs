@@ -358,32 +358,51 @@ pub fn render_terrain_3d(
         }
     }
 
-    // Render Z-buffered Gouraud-shaded Oklab topographic mesh (strictly skipping gap boundaries!)
-    for iy in 0..(ny - 1) {
-        let (Some(r0), Some(r1)) = (&row_vals[iy], &row_vals[iy + 1]) else {
+    // Pre-project every terrain grid vertex ONCE (eliminates 6x redundant camera projections)
+    let mut grid_pos: Vec<Vec3> = vec![Vec3::ZERO; ny * nx];
+    let mut grid_proj: Vec<Option<(f32, f32, f32)>> = vec![None; ny * nx];
+    let mut grid_col: Vec<Rgb8> = vec![Rgb8::new(0, 0, 0); ny * nx];
+    for iy in 0..ny {
+        let Some(row) = &row_vals[iy] else {
             continue;
         };
-        let y0 = row_y[iy];
-        let y1 = row_y[iy + 1];
+        let y = row_y[iy];
+        let base = iy * nx;
+        for (ix, &v) in row.iter().enumerate().take(nx) {
+            let p = Vec3::new(x_of(ix), y, v * max_z);
+            grid_pos[base + ix] = p;
+            grid_proj[base + ix] = canvas.project(p);
+            grid_col[base + ix] = lut.sample(v);
+        }
+    }
+
+    // Render Z-buffered Gouraud-shaded Oklab topographic mesh (strictly skipping gap boundaries!)
+    for iy in 0..(ny - 1) {
+        if row_vals[iy].is_none() || row_vals[iy + 1].is_none() {
+            continue;
+        }
+        let b0 = iy * nx;
+        let b1 = (iy + 1) * nx;
         for ix in 0..(nx - 1) {
-            let v00 = r0[ix];
-            let v10 = r0[ix + 1];
-            let v11 = r1[ix + 1];
-            let v01 = r1[ix];
+            let (Some(s00), Some(s10), Some(s11), Some(s01)) = (
+                grid_proj[b0 + ix],
+                grid_proj[b0 + ix + 1],
+                grid_proj[b1 + ix + 1],
+                grid_proj[b1 + ix],
+            ) else {
+                continue;
+            };
+            let p00 = grid_pos[b0 + ix];
+            let p10 = grid_pos[b0 + ix + 1];
+            let p11 = grid_pos[b1 + ix + 1];
+            let p01 = grid_pos[b1 + ix];
+            let c00 = grid_col[b0 + ix];
+            let c10 = grid_col[b0 + ix + 1];
+            let c11 = grid_col[b1 + ix + 1];
+            let c01 = grid_col[b1 + ix];
 
-            let x0 = x_of(ix);
-            let x1 = x_of(ix + 1);
-            let p00 = Vec3::new(x0, y0, v00 * max_z);
-            let p10 = Vec3::new(x1, y0, v10 * max_z);
-            let p11 = Vec3::new(x1, y1, v11 * max_z);
-            let p01 = Vec3::new(x0, y1, v01 * max_z);
-
-            let c00 = lut.sample(v00);
-            let c10 = lut.sample(v10);
-            let c11 = lut.sample(v11);
-            let c01 = lut.sample(v01);
-
-            canvas.draw_quad_lit(p00, c00, p10, c10, p11, c11, p01, c01, 0.64, 0.56);
+            canvas.draw_tri_projected_lit(p00, s00, c00, p10, s10, c10, p11, s11, c11, 0.64, 0.56);
+            canvas.draw_tri_projected_lit(p00, s00, c00, p11, s11, c11, p01, s01, c01, 0.64, 0.56);
         }
     }
 

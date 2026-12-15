@@ -10,6 +10,7 @@
 //! - Shared anodized studio-metrology chrome, 3D-pinned callouts, and orientation triad.
 
 use core::ops::{Add, Sub};
+use std::sync::OnceLock;
 
 use crate::font::measure_text;
 use crate::palette::{PaletteKind, PaletteLut, Rgb8, tokens};
@@ -275,18 +276,25 @@ impl Canvas3D {
         };
 
         let w_us = width as usize;
+        let dr = f32::from(c_outer.r) - f32::from(c_inner.r);
+        let dg = f32::from(c_outer.g) - f32::from(c_inner.g);
+        let db = f32::from(c_outer.b) - f32::from(c_inner.b);
+        let r0 = f32::from(c_inner.r) + 0.5;
+        let g0 = f32::from(c_inner.g) + 0.5;
+        let b0 = f32::from(c_inner.b) + 0.5;
+
         for py in vp_y..(vp_y + vp_h) {
             let dy = ((py as f32) - cy) * inv_ry;
             let dy2 = dy * dy;
             let row_off = (py as usize) * w_us * 3;
+            let mut dx = ((vp_x as f32) - cx) * inv_rx;
             for px in vp_x..(vp_x + vp_w) {
-                let dx = ((px as f32) - cx) * inv_rx;
-                let r = (dx * dx + dy2).sqrt().min(1.0);
-                let t = r * r;
+                let t = (dx * dx + dy2).min(1.0);
                 let o = row_off + (px as usize) * 3;
-                fb.rgb[o] = lerp_u8(c_inner.r, c_outer.r, t);
-                fb.rgb[o + 1] = lerp_u8(c_inner.g, c_outer.g, t);
-                fb.rgb[o + 2] = lerp_u8(c_inner.b, c_outer.b, t);
+                fb.rgb[o] = (r0 + dr * t) as u8;
+                fb.rgb[o + 1] = (g0 + dg * t) as u8;
+                fb.rgb[o + 2] = (b0 + db * t) as u8;
+                dx += inv_rx;
             }
         }
 
@@ -319,6 +327,35 @@ impl Canvas3D {
         self.cam.project(p)
     }
 
+    /// Rasterize an opaque Z-buffered Gouraud-shaded triangle using pre-projected screen coords.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_tri_projected_lit(
+        &mut self,
+        p0: Vec3,
+        s0: (f32, f32, f32),
+        c0: Rgb8,
+        p1: Vec3,
+        s1: (f32, f32, f32),
+        c1: Rgb8,
+        p2: Vec3,
+        s2: (f32, f32, f32),
+        c2: Rgb8,
+        ambient: f32,
+        diffuse_strength: f32,
+    ) {
+        let n = (p1 - p0).cross(p2 - p0).normalize();
+        let ndl_key = n.dot(self.light_dir).abs();
+        let ndl_fill = n.dot(self.fill_dir).abs();
+        let shade =
+            (ambient + diffuse_strength * (0.76 * ndl_key + 0.24 * ndl_fill)).clamp(0.28, 1.24);
+
+        let sc0 = scale_rgb(c0, shade);
+        let sc1 = scale_rgb(c1, shade);
+        let sc2 = scale_rgb(c2, shade);
+
+        self.raster_tri_z(s0, sc0, s1, sc1, s2, sc2, 1.0, true);
+    }
+
     /// Rasterize an opaque Z-buffered Gouraud-shaded triangle with studio Lambertian lighting.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_tri_lit(
@@ -339,22 +376,22 @@ impl Canvas3D {
         ) else {
             return;
         };
-
-        // Compute studio Lambertian + cool-fill shading from triangle geometric normal
-        let n = p1.sub(p0).cross(p2.sub(p0)).normalize();
-        let ndl_key = n.dot(self.light_dir).abs();
-        let ndl_fill = n.dot(self.fill_dir).abs();
-        let shade =
-            (ambient + diffuse_strength * (0.76 * ndl_key + 0.24 * ndl_fill)).clamp(0.28, 1.24);
-
-        let sc0 = scale_rgb(c0, shade);
-        let sc1 = scale_rgb(c1, shade);
-        let sc2 = scale_rgb(c2, shade);
-
-        self.raster_tri_z(s0, sc0, s1, sc1, s2, sc2, 1.0, true);
+        self.draw_tri_projected_lit(
+            p0,
+            s0,
+            c0,
+            p1,
+            s1,
+            c1,
+            p2,
+            s2,
+            c2,
+            ambient,
+            diffuse_strength,
+        );
     }
 
-    /// Rasterize an opaque Z-buffered quad split along its shorter screen diagonal.
+    /// Rasterize an opaque Z-buffered quad projecting its 4 corners once.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_quad_lit(
         &mut self,
@@ -369,8 +406,58 @@ impl Canvas3D {
         ambient: f32,
         diffuse_strength: f32,
     ) {
-        self.draw_tri_lit(p0, c0, p1, c1, p2, c2, ambient, diffuse_strength);
-        self.draw_tri_lit(p0, c0, p2, c2, p3, c3, ambient, diffuse_strength);
+        let (Some(s0), Some(s1), Some(s2), Some(s3)) = (
+            self.cam.project(p0),
+            self.cam.project(p1),
+            self.cam.project(p2),
+            self.cam.project(p3),
+        ) else {
+            return;
+        };
+        self.draw_tri_projected_lit(
+            p0,
+            s0,
+            c0,
+            p1,
+            s1,
+            c1,
+            p2,
+            s2,
+            c2,
+            ambient,
+            diffuse_strength,
+        );
+        self.draw_tri_projected_lit(
+            p0,
+            s0,
+            c0,
+            p2,
+            s2,
+            c2,
+            p3,
+            s3,
+            c3,
+            ambient,
+            diffuse_strength,
+        );
+    }
+
+    /// Rasterize a depth-tested semi-transparent Gouraud-colored quad (does NOT write Z-buffer).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_quad_alpha_gouraud(
+        &mut self,
+        s0: (f32, f32, f32),
+        c0: Rgb8,
+        s1: (f32, f32, f32),
+        c1: Rgb8,
+        s2: (f32, f32, f32),
+        c2: Rgb8,
+        s3: (f32, f32, f32),
+        c3: Rgb8,
+        alpha: f32,
+    ) {
+        self.raster_tri_z(s0, c0, s1, c1, s2, c2, alpha, false);
+        self.raster_tri_z(s0, c0, s2, c2, s3, c3, alpha, false);
     }
 
     /// Rasterize a depth-tested semi-transparent quad (does NOT write Z-buffer).
@@ -395,7 +482,7 @@ impl Canvas3D {
         }
     }
 
-    /// Rasterize a depth-tested triangle with alpha or opaque blending.
+    /// Fast incremental-affine Z-buffered triangle rasterizer (opaque or alpha blended).
     #[allow(clippy::too_many_arguments)]
     fn raster_tri_z(
         &mut self,
@@ -409,7 +496,7 @@ impl Canvas3D {
         write_z: bool,
     ) {
         let area = edge_fn(s0.0, s0.1, s1.0, s1.1, s2.0, s2.1);
-        if area.abs() < 0.01 {
+        if area.abs() < 0.05 {
             return;
         }
         let inv_area = 1.0 / area;
@@ -422,49 +509,94 @@ impl Canvas3D {
             return;
         }
 
+        // Incremental affine edge derivatives (2 adds per pixel instead of full cross products)
+        let dw0_dx = (s2.1 - s1.1) * inv_area;
+        let dw0_dy = (s1.0 - s2.0) * inv_area;
+        let dw1_dx = (s0.1 - s2.1) * inv_area;
+        let dw1_dy = (s2.0 - s0.0) * inv_area;
+
+        let start_x = (min_x as f32) + 0.5;
+        let start_y = (min_y as f32) + 0.5;
+        let mut w0_row = edge_fn(s1.0, s1.1, s2.0, s2.1, start_x, start_y) * inv_area;
+        let mut w1_row = edge_fn(s2.0, s2.1, s0.0, s0.1, start_x, start_y) * inv_area;
+
+        let r0 = f32::from(c0.r);
+        let g0 = f32::from(c0.g);
+        let b0 = f32::from(c0.b);
+        let dr1 = f32::from(c1.r) - r0;
+        let dg1 = f32::from(c1.g) - g0;
+        let db1 = f32::from(c1.b) - b0;
+        let dr2 = f32::from(c2.r) - r0;
+        let dg2 = f32::from(c2.g) - g0;
+        let db2 = f32::from(c2.b) - b0;
+        let z0 = s0.2;
+        let dz1 = s1.2 - z0;
+        let dz2 = s2.2 - z0;
+
         let fb_w = self.fb.width as usize;
         let opaque = alpha >= 0.995;
-        let inv_a = 1.0 - alpha;
 
-        for py in min_y..=max_y {
-            let pfy = (py as f32) + 0.5;
-            let row_pix = (py as usize) * fb_w;
-            for px in min_x..=max_x {
-                let pfx = (px as f32) + 0.5;
-                let w0 = edge_fn(s1.0, s1.1, s2.0, s2.1, pfx, pfy) * inv_area;
-                let w1 = edge_fn(s2.0, s2.1, s0.0, s0.1, pfx, pfy) * inv_area;
-                let w2 = 1.0 - w0 - w1;
-                if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
-                    continue;
+        if opaque {
+            for py in min_y..=max_y {
+                let row_pix = (py as usize) * fb_w;
+                let mut w0 = w0_row;
+                let mut w1 = w1_row;
+                for px in min_x..=max_x {
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                        let z = z0 + w1 * dz1 + w2 * dz2;
+                        let pix_idx = row_pix + (px as usize);
+                        if z < self.zbuf[pix_idx] {
+                            if write_z {
+                                self.zbuf[pix_idx] = z;
+                            }
+                            let o = pix_idx * 3;
+                            self.fb.rgb[o] =
+                                (r0 + w1 * dr1 + w2 * dr2 + 0.5).clamp(0.0, 255.0) as u8;
+                            self.fb.rgb[o + 1] =
+                                (g0 + w1 * dg1 + w2 * dg2 + 0.5).clamp(0.0, 255.0) as u8;
+                            self.fb.rgb[o + 2] =
+                                (b0 + w1 * db1 + w2 * db2 + 0.5).clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                    w0 += dw0_dx;
+                    w1 += dw1_dx;
                 }
-                let z = w0 * s0.2 + w1 * s1.2 + w2 * s2.2;
-                let pix_idx = row_pix + (px as usize);
-                if z >= self.zbuf[pix_idx] {
-                    continue;
+                w0_row += dw0_dy;
+                w1_row += dw1_dy;
+            }
+        } else {
+            let inv_a = 1.0 - alpha;
+            for py in min_y..=max_y {
+                let row_pix = (py as usize) * fb_w;
+                let mut w0 = w0_row;
+                let mut w1 = w1_row;
+                for px in min_x..=max_x {
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                        let z = z0 + w1 * dz1 + w2 * dz2;
+                        let pix_idx = row_pix + (px as usize);
+                        if z < self.zbuf[pix_idx] {
+                            if write_z {
+                                self.zbuf[pix_idx] = z;
+                            }
+                            let r = (r0 + w1 * dr1 + w2 * dr2).clamp(0.0, 255.0);
+                            let g = (g0 + w1 * dg1 + w2 * dg2).clamp(0.0, 255.0);
+                            let b = (b0 + w1 * db1 + w2 * db2).clamp(0.0, 255.0);
+                            let o = pix_idx * 3;
+                            self.fb.rgb[o] =
+                                (f32::from(self.fb.rgb[o]) * inv_a + r * alpha + 0.5) as u8;
+                            self.fb.rgb[o + 1] =
+                                (f32::from(self.fb.rgb[o + 1]) * inv_a + g * alpha + 0.5) as u8;
+                            self.fb.rgb[o + 2] =
+                                (f32::from(self.fb.rgb[o + 2]) * inv_a + b * alpha + 0.5) as u8;
+                        }
+                    }
+                    w0 += dw0_dx;
+                    w1 += dw1_dx;
                 }
-                if write_z {
-                    self.zbuf[pix_idx] = z;
-                }
-
-                let r = (w0 * f32::from(c0.r) + w1 * f32::from(c1.r) + w2 * f32::from(c2.r))
-                    .clamp(0.0, 255.0);
-                let g = (w0 * f32::from(c0.g) + w1 * f32::from(c1.g) + w2 * f32::from(c2.g))
-                    .clamp(0.0, 255.0);
-                let b = (w0 * f32::from(c0.b) + w1 * f32::from(c1.b) + w2 * f32::from(c2.b))
-                    .clamp(0.0, 255.0);
-
-                let o = pix_idx * 3;
-                if opaque {
-                    self.fb.rgb[o] = r.round() as u8;
-                    self.fb.rgb[o + 1] = g.round() as u8;
-                    self.fb.rgb[o + 2] = b.round() as u8;
-                } else {
-                    self.fb.rgb[o] = (f32::from(self.fb.rgb[o]) * inv_a + r * alpha).round() as u8;
-                    self.fb.rgb[o + 1] =
-                        (f32::from(self.fb.rgb[o + 1]) * inv_a + g * alpha).round() as u8;
-                    self.fb.rgb[o + 2] =
-                        (f32::from(self.fb.rgb[o + 2]) * inv_a + b * alpha).round() as u8;
-                }
+                w0_row += dw0_dy;
+                w1_row += dw1_dy;
             }
         }
     }
@@ -521,7 +653,7 @@ impl Canvas3D {
         self.draw_line_3d(a.add(perp), b.add(perp), color, alpha * 0.55, z_bias);
     }
 
-    /// Draw a depth-tested additive Gaussian volumetric splat (for RF clouds, glow halos, fields).
+    /// Draw a depth-tested additive Gaussian volumetric splat using a 256-entry precomputed LUT.
     pub fn draw_volumetric_splat(
         &mut self,
         center: Vec3,
@@ -529,39 +661,59 @@ impl Canvas3D {
         color: Rgb8,
         intensity: f32,
     ) {
+        if intensity <= 0.004 {
+            return;
+        }
         let Some((sx, sy, depth)) = self.cam.project(center) else {
             return;
         };
-        let px_r = self.cam.screen_radius(world_radius, depth).clamp(1.5, 96.0);
-        let sigma = px_r * 0.42;
-        let inv_2s2 = 1.0 / (2.0 * sigma * sigma).max(1e-4);
-
+        let px_r = self.cam.screen_radius(world_radius, depth).clamp(1.5, 84.0);
         let r_i = px_r.ceil() as i32;
-        let x0 = (sx.floor() as i32 - r_i).max(self.vp_x);
-        let x1 = (sx.ceil() as i32 + r_i).min(self.vp_x + self.vp_w - 1);
         let y0 = (sy.floor() as i32 - r_i).max(self.vp_y);
         let y1 = (sy.ceil() as i32 + r_i).min(self.vp_y + self.vp_h - 1);
+        if y0 > y1 {
+            return;
+        }
+
         let r2_max = px_r * px_r;
+        let inv_r2_max_255 = 255.0 / r2_max.max(1e-4);
+        let gauss_lut = gaussian_splat_lut();
+        let cr = f32::from(color.r) * intensity;
+        let cg = f32::from(color.g) * intensity;
+        let cb = f32::from(color.b) * intensity;
+        let z_test = depth - 0.12;
         let fb_w = self.fb.width as usize;
+        let vp_x0 = self.vp_x;
+        let vp_x1 = self.vp_x + self.vp_w - 1;
 
         for py in y0..=y1 {
             let dy = (py as f32) + 0.5 - sy;
             let dy2 = dy * dy;
+            if dy2 >= r2_max {
+                continue;
+            }
+            let half_x = (r2_max - dy2).sqrt();
+            let x0 = ((sx - half_x).floor() as i32).max(vp_x0);
+            let x1 = ((sx + half_x).ceil() as i32).min(vp_x1);
+            if x0 > x1 {
+                continue;
+            }
             let row_pix = (py as usize) * fb_w;
+            let mut dx = (x0 as f32) + 0.5 - sx;
             for px in x0..=x1 {
-                let dx = (px as f32) + 0.5 - sx;
                 let r2 = dx * dx + dy2;
-                if r2 >= r2_max {
-                    continue;
-                }
-                let pix_idx = row_pix + (px as usize);
-                if depth - 0.12 < self.zbuf[pix_idx] {
-                    let g = (-r2 * inv_2s2).exp();
-                    let w = g * intensity;
-                    if w > 0.004 {
-                        self.fb.add_px(px, py, color, w);
+                if r2 < r2_max {
+                    let pix_idx = row_pix + (px as usize);
+                    if z_test < self.zbuf[pix_idx] {
+                        let lut_idx = ((r2 * inv_r2_max_255) as usize).min(255);
+                        let g = gauss_lut[lut_idx];
+                        let o = pix_idx * 3;
+                        self.fb.rgb[o] = self.fb.rgb[o].saturating_add((cr * g) as u8);
+                        self.fb.rgb[o + 1] = self.fb.rgb[o + 1].saturating_add((cg * g) as u8);
+                        self.fb.rgb[o + 2] = self.fb.rgb[o + 2].saturating_add((cb * g) as u8);
                     }
                 }
+                dx += 1.0;
             }
         }
     }
@@ -1070,14 +1222,23 @@ impl Canvas3D {
     }
 }
 
-#[inline]
-fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
-    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+/// Precomputed 256-entry Gaussian kernel `exp(-u / (2 * 0.42^2))` for `u = r^2 / r_max^2 in [0, 1]`.
+fn gaussian_splat_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0.0_f32; 256];
+        let inv_2s2 = 1.0 / (2.0 * 0.42_f32 * 0.42_f32);
+        for (i, slot) in table.iter_mut().enumerate() {
+            let u = (i as f32) / 255.0;
+            *slot = (-u * inv_2s2).exp();
+        }
+        table
+    })
 }
 
 #[inline]
-fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
-    (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8
+fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
 }
 
 #[inline]
