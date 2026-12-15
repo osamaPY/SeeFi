@@ -30,7 +30,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Show Rust toolchain
         run: |
@@ -48,6 +48,26 @@ jobs:
 
       - name: Run CLI epistemic self-check
         run: cargo run --locked --bin seefi -- self-check
+
+      - name: Run Gate G1 offline replay, importer, and deterministic render verification
+        run: cargo run --locked --bin seefi -- verify
+
+      - name: Verify POSIX installer syntax (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: sh -n scripts/install.sh
+
+      - name: Verify PowerShell installer syntax (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/install.ps1), [ref]$null, [ref]$errors)
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_ }
+            exit 1
+          }
+          Write-Host "scripts/install.ps1 syntax OK"
 
       - name: Run pure-Rust repository integrity and ADR-2 zero-dep gate
         run: cargo run --locked --bin seefi -- repo-check

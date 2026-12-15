@@ -1,50 +1,83 @@
-//! `seefi`: zero-dependency local-first CLI for SeeFi / RoomWave.
+//! `seefi`: zero-dependency local-first CLI for SeeFi.
 
 #![forbid(unsafe_code)]
 
 mod repo_check;
 
 use std::env;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use seefi_core::CORE_SCHEMA_VERSION;
 use seefi_core::csi::{AbstainReason, MotionVerdict};
+use seefi_core::fixture::{generate_canonical_v1, generate_faults_v1};
+use seefi_core::hackrf_sweep::{HackRfSweepImportConfig, import_hackrf_sweep_csv};
+use seefi_core::palette::PaletteKind;
 use seefi_core::provenance::{DetectorMode, SourceKind};
-use seefi_core::spectrum::{
-    AcquisitionGap, AppendOutcome, BinSample, GapReason, SpectrumTimeline, SweepRow,
+use seefi_core::render::{
+    RenderConfig, ScaleBounds, render_ascii_preview, render_instrument, render_trace_svg,
 };
+use seefi_core::replay::{read_paired_replay, write_paired_replay};
+use seefi_core::sha256::sha256_hex;
+use seefi_core::spectrum::{
+    AcquisitionGap, AppendOutcome, BinSample, GapReason, SpectrumTimeline, SweepRow, TimelineEntry,
+};
+use seefi_core::summary::WindowSummary;
 use seefi_core::units::{
     CalibrationState, FrequencyRange, Hz, MonotonicNs, TimestampPair, TimestampProvenance,
 };
 
 fn print_help() {
     println!(
-        "seefi {} (RoomWave Phase 0 — zero-dependency Rust core)",
+        "seefi {} (Phase 1 offline replay & headless instrument — zero external crates)",
         env!("CARGO_PKG_VERSION")
     );
     println!();
     println!("USAGE:");
-    println!("  seefi <COMMAND>");
+    println!("  seefi <COMMAND> [ARGS]");
     println!();
     println!("COMMANDS:");
-    println!("  status      Print current build provenance and qualification status");
-    println!("  self-check  Run built-in epistemic invariant checks (units, gaps, provenance)");
+    println!("  status                                  Print provenance and qualification status");
+    println!("  self-check                              Run built-in epistemic invariant checks");
     println!(
-        "  repo-check  Verify doc links, math fences, capture guard, CI safety, and 0 external crates"
+        "  repo-check [ROOT]                       Verify docs, math fences, CI, and 0 external crates"
     );
-    println!("  --help      Show this help message");
-    println!("  --version   Show version and schema information");
+    println!("  generate-fixture <canonical|faults> --out-dir <DIR>");
+    println!(
+        "                                          Write paired .seefi-meta.json + .seefi-bin fixture"
+    );
+    println!("  import-hackrf <CSV> --out-dir <DIR> --stem <NAME>");
+    println!(
+        "                                          Import vendor hackrf_sweep CSV into paired replay"
+    );
+    println!(
+        "  summarize <META_JSON>                   Verify SHA-256 and print Swiss-grid summary"
+    );
+    println!(
+        "  preview <META_JSON>                     Print compact ASCII waterfall with explicit gaps"
+    );
+    println!("  render <META_JSON> --out <PNG|SVG> [--mono] [--rms] [--width W] [--height H]");
+    println!("         [--freeze-ms MS] [--cursor-mhz MHZ]");
+    println!(
+        "                                          Render bit-exact headless instrument still"
+    );
+    println!("  verify [--out-dir <DIR>]                Run full Gate G1 offline acceptance suite");
+    println!("  --help | --version                      Show help or version");
 }
 
 fn print_status() {
-    println!("SeeFi / RoomWave CLI");
+    println!("SeeFi CLI");
     println!("  version:            {}", env!("CARGO_PKG_VERSION"));
     println!("  schema:             {CORE_SCHEMA_VERSION}");
     println!("  external_crates:    0 (seefi-core + seefi-cli)");
-    println!("  sdr_capture:        not implemented (Phase 0 scaffold only)");
+    println!(
+        "  track1_offline:     ready (synthetic fixtures, paired replay, hackrf_sweep CSV, PNG/SVG)"
+    );
+    println!("  desktop_ui:         not implemented (deferred to Wave 3 / Issue #3)");
+    println!("  live_sdr_capture:   not implemented (deferred to Wave 4 / Issue #2 live)");
     println!("  hardware_qualified: false");
-    println!("  csi_sensing:        not implemented (Track 2 deferred per roadmap ADR-4)");
+    println!("  csi_sensing:        not implemented (Track 2 deferred per ADR-4)");
 }
 
 fn run_self_check() -> Result<(), String> {
@@ -110,9 +143,368 @@ fn run_self_check() -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_generate_fixture(args: &[String]) -> Result<(), String> {
+    let kind = args
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| "missing fixture name: expected 'canonical' or 'faults'".to_owned())?;
+    let out_dir = parse_flag_value(&args[1..], "--out-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let (stem, tl) = match kind {
+        "canonical" => {
+            let (_, tl) = generate_canonical_v1().map_err(|e| e.to_string())?;
+            ("seefi_canonical_v1", tl)
+        }
+        "faults" => {
+            let (_, tl) = generate_faults_v1().map_err(|e| e.to_string())?;
+            ("seefi_faults_v1", tl)
+        }
+        other => {
+            return Err(format!(
+                "unknown fixture '{other}' (expected 'canonical' or 'faults')"
+            ));
+        }
+    };
+
+    let paths = write_paired_replay(&out_dir, stem, &tl).map_err(|e| e.to_string())?;
+    println!("wrote {}", paths.meta_path.display());
+    println!(
+        "wrote {} (sha256={})",
+        paths.bin_path.display(),
+        paths.data_sha256
+    );
+    Ok(())
+}
+
+fn cmd_import_hackrf(args: &[String]) -> Result<(), String> {
+    let csv_path = args
+        .first()
+        .map(PathBuf::from)
+        .ok_or_else(|| "missing input CSV path".to_owned())?;
+    let out_dir = parse_flag_value(&args[1..], "--out-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let stem = parse_flag_value(&args[1..], "--stem").unwrap_or("hackrf_import");
+
+    let text = fs::read_to_string(&csv_path)
+        .map_err(|e| format!("failed to read {}: {e}", csv_path.display()))?;
+    let (tl, stats) = import_hackrf_sweep_csv(&text, HackRfSweepImportConfig::default())
+        .map_err(|e| e.to_string())?;
+    let paths = write_paired_replay(&out_dir, stem, &tl).map_err(|e| e.to_string())?;
+
+    println!(
+        "imported {} sweeps ({} csv rows, {} skipped, {} stall gaps) -> {} (sha256={})",
+        stats.sweeps_assembled,
+        stats.csv_records_parsed,
+        stats.malformed_lines_skipped,
+        stats.stall_gaps_inserted,
+        paths.meta_path.display(),
+        paths.data_sha256
+    );
+    Ok(())
+}
+
+fn cmd_summarize(args: &[String]) -> Result<(), String> {
+    let meta = args
+        .first()
+        .map(PathBuf::from)
+        .ok_or_else(|| "missing .seefi-meta.json path".to_owned())?;
+    let tl = read_paired_replay(&meta).map_err(|e| e.to_string())?;
+    let summary = WindowSummary::from_timeline(&tl);
+    print!("{}", summary.format_tabular());
+    Ok(())
+}
+
+fn cmd_preview(args: &[String]) -> Result<(), String> {
+    let meta = args
+        .first()
+        .map(PathBuf::from)
+        .ok_or_else(|| "missing .seefi-meta.json path".to_owned())?;
+    let tl = read_paired_replay(&meta).map_err(|e| e.to_string())?;
+    print!(
+        "{}",
+        render_ascii_preview(&tl, 64, 24, ScaleBounds::default())
+    );
+    Ok(())
+}
+
+fn cmd_render(args: &[String]) -> Result<(), String> {
+    let meta = args
+        .first()
+        .map(PathBuf::from)
+        .ok_or_else(|| "missing .seefi-meta.json path".to_owned())?;
+    let flags = &args[1..];
+    let out_path = parse_flag_value(flags, "--out")
+        .map(PathBuf::from)
+        .ok_or_else(|| "missing --out <FILE.png|FILE.svg>".to_owned())?;
+
+    let mut cfg = RenderConfig::default();
+    if flags.iter().any(|f| f == "--mono") {
+        cfg.palette = PaletteKind::Mono;
+    }
+    if flags.iter().any(|f| f == "--rms") {
+        cfg.detector = DetectorMode::LinearRms;
+    }
+    if let Some(w_str) = parse_flag_value(flags, "--width") {
+        cfg.width = w_str
+            .parse::<u32>()
+            .map_err(|_| format!("invalid --width '{w_str}'"))?;
+    }
+    if let Some(h_str) = parse_flag_value(flags, "--height") {
+        cfg.height = h_str
+            .parse::<u32>()
+            .map_err(|_| format!("invalid --height '{h_str}'"))?;
+    }
+    if let Some(ms_str) = parse_flag_value(flags, "--freeze-ms") {
+        cfg.freeze_at_ms = Some(
+            ms_str
+                .parse::<u64>()
+                .map_err(|_| format!("invalid --freeze-ms '{ms_str}'"))?,
+        );
+    }
+    if let Some(mhz_str) = parse_flag_value(flags, "--cursor-mhz") {
+        let mhz = mhz_str
+            .parse::<f64>()
+            .map_err(|_| format!("invalid --cursor-mhz '{mhz_str}'"))?;
+        if !mhz.is_finite() || mhz <= 0.0 {
+            return Err(format!("invalid --cursor-mhz '{mhz_str}'"));
+        }
+        cfg.cursor_freq_hz = Some((mhz * 1_000_000.0).round() as u64);
+    }
+
+    let tl = read_paired_replay(&meta).map_err(|e| e.to_string())?;
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+
+    let is_svg = out_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
+
+    if is_svg {
+        let svg = render_trace_svg(&tl, cfg).map_err(|e| e.to_string())?;
+        let digest = sha256_hex(svg.as_bytes());
+        fs::write(&out_path, svg.as_bytes()).map_err(|e| e.to_string())?;
+        println!("rendered {} (svg, sha256={digest})", out_path.display());
+    } else {
+        let fb = render_instrument(&tl, cfg).map_err(|e| e.to_string())?;
+        let png = fb.to_png_bytes();
+        let digest = sha256_hex(&png);
+        fs::write(&out_path, &png).map_err(|e| e.to_string())?;
+        println!(
+            "rendered {} ({}x{} png, {} bytes, sha256={digest})",
+            out_path.display(),
+            fb.width,
+            fb.height,
+            png.len()
+        );
+    }
+    Ok(())
+}
+
+/// Full Gate G1 offline acceptance suite (Phase 1 exit gate).
+fn run_gate_g1_verify(out_dir_opt: Option<&Path>) -> Result<(), String> {
+    let cleanup_dir: Option<PathBuf>;
+    let work_dir = match out_dir_opt {
+        Some(dir) => {
+            cleanup_dir = None;
+            dir.to_path_buf()
+        }
+        None => {
+            let tmp = env::temp_dir().join(format!("seefi-gate-g1-{}", std::process::id()));
+            cleanup_dir = Some(tmp.clone());
+            tmp
+        }
+    };
+    fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
+
+    let result = (|| -> Result<(), String> {
+        // 1. Canonical fixture generation, paired write + SHA-256 read round-trip.
+        let (spec, canonical_tl) = generate_canonical_v1().map_err(|e| e.to_string())?;
+        let canonical_paths = write_paired_replay(&work_dir, "seefi_canonical_v1", &canonical_tl)
+            .map_err(|e| e.to_string())?;
+        let reloaded = read_paired_replay(&canonical_paths.meta_path).map_err(|e| e.to_string())?;
+        if reloaded != canonical_tl {
+            return Err("canonical paired replay round-trip mismatch".to_owned());
+        }
+
+        // 2. Analytical ground-truth recovery (hop, weak track, gap).
+        let summary = WindowSummary::from_timeline(&reloaded);
+        if summary.gaps.len() != 1
+            || summary.gaps[0].start_ms != spec.gap_start_ms
+            || summary.gaps[0].end_ms != spec.gap_end_ms
+        {
+            return Err("canonical gap ground-truth recovery failed".to_owned());
+        }
+        if summary.hops.len() != 1 || summary.hops[0].at_ms != spec.hop_time_ms {
+            return Err("canonical frequency-hop timestamp recovery failed".to_owned());
+        }
+        if summary.hops[0].from_freq.as_hz().abs_diff(spec.hop_from_hz) > spec.bin_width_hz
+            || summary.hops[0].to_freq.as_hz().abs_diff(spec.hop_to_hz) > spec.bin_width_hz
+        {
+            return Err("canonical frequency-hop frequency recovery failed".to_owned());
+        }
+        let weak_ok = summary
+            .peaks
+            .iter()
+            .any(|p| p.freq.as_hz().abs_diff(spec.weak_signal_hz) <= spec.bin_width_hz);
+        if !weak_ok {
+            return Err("canonical weak +5 dB track recovery failed".to_owned());
+        }
+
+        // 3. Fault fixture verification (quarantine, clipping, missing bins, gain step, disconnect gap).
+        let (fault_expected, faults_tl) = generate_faults_v1().map_err(|e| e.to_string())?;
+        let fault_paths = write_paired_replay(&work_dir, "seefi_faults_v1", &faults_tl)
+            .map_err(|e| e.to_string())?;
+        let faults_reloaded =
+            read_paired_replay(&fault_paths.meta_path).map_err(|e| e.to_string())?;
+        let fault_summary = WindowSummary::from_timeline(&faults_reloaded);
+        if fault_summary.quarantined_non_monotonic != fault_expected.expected_quarantined
+            || fault_summary.clipped_bins != u64::from(fault_expected.expected_clipped_bins)
+            || fault_summary.missing_bins != u64::from(fault_expected.expected_missing_bins)
+            || fault_summary.gain_change_events != u64::from(fault_expected.expected_gain_changes)
+            || fault_summary.gaps.len() != fault_expected.expected_gaps as usize
+        {
+            return Err("fault fixture summary assertions failed".to_owned());
+        }
+
+        // 4. Hardened hackrf_sweep interleaved + drift + drop CSV round-trip.
+        let hackrf_sample = "\
+2026-12-15, 10:00:00.000000, 2400000000, 2405000000, 1000000.00, 20, -85.0, -84.0, -83.0, -82.0, -81.0
+2026-12-15, 10:00:00.000000, 2410000000, 2415000000, 1000000.00, 20, -75.0, -74.0, -40.0, -72.0, -71.0
+2026-12-15, 10:00:00.040000, 2405000000, 2410000000, 1000000.00, 20, -80.0, -79.0, -78.0, -77.0, -76.0
+2026-12-15, 10:00:00.040000, 2415000000, 2420000000, 1000000.00, 20, -70.0, -69.0, -68.0, -67.0, -66.0
+2026-12-15, 10:00:00.200000, 2400000000, 2405000000, 1000000.00, 20, -86.0, -85.0, -84.0, -83.0, -82.0
+2026-12-15, 10:00:03.500000, 2400000000, 2405000000, 1000000.00, 20, -85.0, -84.0, -83.0, -82.0, -81.0
+";
+        let (hrf_tl, hrf_stats) =
+            import_hackrf_sweep_csv(hackrf_sample, HackRfSweepImportConfig::default())
+                .map_err(|e| e.to_string())?;
+        if hrf_stats.sweeps_assembled != 3 || hrf_stats.stall_gaps_inserted != 1 {
+            return Err("hackrf_sweep importer sweep/stall count mismatch".to_owned());
+        }
+        let hrf_has_missing = hrf_tl.entries().iter().any(|e| match e {
+            TimelineEntry::Sweep(r) => r.quality().missing_bins > 0,
+            TimelineEntry::Gap(_) => false,
+        });
+        if !hrf_has_missing {
+            return Err(
+                "hackrf_sweep importer failed to preserve dropped bins as Missing".to_owned(),
+            );
+        }
+
+        // 5. Headless golden stills (hero, paused-hop-gap, 800x600 compact, monochrome, SVG) + determinism check.
+        let stills = [
+            (
+                "hero.png",
+                RenderConfig {
+                    width: 1200,
+                    height: 760,
+                    palette: PaletteKind::RadioLight,
+                    cursor_freq_hz: Some(spec.steady_carrier_hz),
+                    ..RenderConfig::default()
+                },
+            ),
+            (
+                "paused-hop-gap.png",
+                RenderConfig {
+                    width: 1200,
+                    height: 760,
+                    palette: PaletteKind::RadioLight,
+                    freeze_at_ms: Some(12_000),
+                    cursor_freq_hz: Some(spec.hop_to_hz),
+                    ..RenderConfig::default()
+                },
+            ),
+            (
+                "compact-800x600.png",
+                RenderConfig {
+                    width: 800,
+                    height: 600,
+                    palette: PaletteKind::RadioLight,
+                    freeze_at_ms: Some(12_000),
+                    cursor_freq_hz: Some(spec.weak_signal_hz),
+                    ..RenderConfig::default()
+                },
+            ),
+            (
+                "high-contrast-mono.png",
+                RenderConfig {
+                    width: 800,
+                    height: 600,
+                    palette: PaletteKind::Mono,
+                    freeze_at_ms: Some(12_000),
+                    cursor_freq_hz: Some(spec.hop_to_hz),
+                    ..RenderConfig::default()
+                },
+            ),
+        ];
+
+        let mut digests = Vec::new();
+        for (name, cfg) in stills {
+            let png_a = render_instrument(&reloaded, cfg)
+                .map_err(|e| e.to_string())?
+                .to_png_bytes();
+            let png_b = render_instrument(&reloaded, cfg)
+                .map_err(|e| e.to_string())?
+                .to_png_bytes();
+            let sha_a = sha256_hex(&png_a);
+            let sha_b = sha256_hex(&png_b);
+            if sha_a != sha_b {
+                return Err(format!("non-deterministic PNG render for {name}"));
+            }
+            fs::write(work_dir.join(name), &png_a).map_err(|e| e.to_string())?;
+            digests.push((name, sha_a));
+        }
+
+        let svg =
+            render_trace_svg(&reloaded, RenderConfig::default()).map_err(|e| e.to_string())?;
+        let svg_sha = sha256_hex(svg.as_bytes());
+        fs::write(work_dir.join("trace.svg"), svg.as_bytes()).map_err(|e| e.to_string())?;
+        fs::write(
+            work_dir.join("summary.txt"),
+            summary.format_tabular().as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
+
+        println!(
+            "PASS: Gate G1 verified (canonical_sha256={}, hop={}ms, gaps={}, stills={}, svg_sha256={})",
+            &canonical_paths.data_sha256[..12],
+            summary.hops[0].at_ms,
+            summary.gaps.len(),
+            digests.len(),
+            &svg_sha[..12],
+        );
+        for (name, sha) in digests {
+            println!("  still {:24} sha256={}", name, &sha[..16]);
+        }
+        Ok(())
+    })();
+
+    if let Some(tmp) = cleanup_dir {
+        let _ = fs::remove_dir_all(tmp);
+    }
+    result
+}
+
+fn parse_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            return iter.next().map(String::as_str);
+        }
+    }
+    None
+}
+
 fn main() -> ExitCode {
-    let mut args = env::args().skip(1);
-    match args.next().as_deref() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
         None | Some("--help" | "-h" | "help") => {
             print_help();
             ExitCode::SUCCESS
@@ -138,7 +530,7 @@ fn main() -> ExitCode {
         },
         Some("repo-check") => {
             let root = args
-                .next()
+                .get(1)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
             match repo_check::run_repo_check(&root) {
@@ -155,6 +547,51 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("generate-fixture") => match cmd_generate_fixture(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("import-hackrf") => match cmd_import_hackrf(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("summarize") => match cmd_summarize(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("preview") => match cmd_preview(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("render") => match cmd_render(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("verify") => {
+            let out_dir = parse_flag_value(&args[1..], "--out-dir").map(PathBuf::from);
+            match run_gate_g1_verify(out_dir.as_deref()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("FAIL: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some(other) => {
             eprintln!("error: unknown command '{other}' (run `seefi --help`)");
             ExitCode::from(2)
@@ -165,10 +602,15 @@ fn main() -> ExitCode {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::run_self_check;
+    use super::{run_gate_g1_verify, run_self_check};
 
     #[test]
     fn cli_self_check_succeeds() {
         assert!(run_self_check().is_ok());
+    }
+
+    #[test]
+    fn cli_gate_g1_verify_succeeds() {
+        assert!(run_gate_g1_verify(None).is_ok());
     }
 }

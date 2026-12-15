@@ -40,6 +40,19 @@ pub enum CoreError {
     EmptySweepBins,
     /// A sweep row claimed calibrated dBm units without matching calibration metadata.
     UnitCalibrationMismatch,
+    /// Underlying filesystem or stream I/O error.
+    Io(String),
+    /// Malformed replay container, CSV line, or metadata receipt.
+    Format(String),
+    /// SHA-256 digest of `.seefi-bin` did not match `.seefi-meta.json`.
+    IntegrityMismatch {
+        /// Expected hex digest recorded in `.seefi-meta.json`.
+        expected: String,
+        /// Actual hex digest computed from `.seefi-bin`.
+        actual: String,
+    },
+    /// Invalid render configuration or viewport geometry.
+    Render(String),
 }
 
 impl fmt::Display for CoreError {
@@ -81,6 +94,13 @@ impl fmt::Display for CoreError {
                     "calibrated power unit requires matching calibration state"
                 )
             }
+            Self::Io(msg) => write!(f, "I/O error: {msg}"),
+            Self::Format(msg) => write!(f, "format error: {msg}"),
+            Self::IntegrityMismatch { expected, actual } => write!(
+                f,
+                "replay SHA-256 integrity mismatch: expected {expected}, got {actual}"
+            ),
+            Self::Render(msg) => write!(f, "render error: {msg}"),
         }
     }
 }

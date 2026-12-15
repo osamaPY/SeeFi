@@ -12,12 +12,19 @@
 
 pub mod csi;
 pub mod error;
+pub mod fixture;
+pub mod hackrf_sweep;
+pub mod palette;
 pub mod provenance;
+pub mod render;
+pub mod replay;
+pub mod sha256;
 pub mod spectrum;
+pub mod summary;
 pub mod units;
 
 /// Semantic version of the `seefi-core` epistemic data schema.
-pub const CORE_SCHEMA_VERSION: &str = "0.1.0-phase0";
+pub const CORE_SCHEMA_VERSION: &str = "0.1.0-phase1";
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

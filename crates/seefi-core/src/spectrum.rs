@@ -346,6 +346,11 @@ impl SpectrumTimeline {
         self.quarantined_count
     }
 
+    /// Restore quarantined non-monotonic count when decoding a paired replay receipt.
+    pub(crate) fn restore_quarantined_count(&mut self, count: u64) {
+        self.quarantined_count = count;
+    }
+
     /// Append a sweep row, quarantining any non-monotonic arrival and flagging gain steps.
     pub fn push_sweep(&mut self, mut row: SweepRow) -> Result<AppendOutcome, CoreError> {
         if row.unit() != self.calibration.power_unit() {
