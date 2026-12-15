@@ -47,6 +47,9 @@ fn print_help() {
     println!();
     println!("COMMANDS:");
     println!("  status                                  Print provenance and qualification status");
+    println!(
+        "  doctor                                  Check local OS, PATH tools, and qualification state"
+    );
     println!("  self-check                              Run built-in epistemic invariant checks");
     println!(
         "  repo-check [ROOT]                       Verify docs, math fences, CI, and 0 external crates"
@@ -114,6 +117,58 @@ fn print_status() {
         "  csi_offline_gate:   ready (Gate G4: 4 frozen non-ML baselines, cross-day Garwood/Clopper-Pearson CI)"
     );
     println!("  csi_hardware_bench: pending owned ESP32-S3/C5 lab hardware (Wave 6 runbook)");
+}
+
+fn print_doctor() {
+    let has_tool = |name: &str| -> bool {
+        Command::new(name)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok()
+    };
+    let has_hackrf_sweep = Command::new("hackrf_sweep")
+        .arg("-h")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok();
+    let has_seefi_ui = has_tool("seefi-ui");
+
+    println!("SEEFI ENVIRONMENT DOCTOR");
+    println!("================================================================");
+    println!(
+        "  os / arch           {} / {}",
+        env::consts::OS,
+        env::consts::ARCH
+    );
+    println!(
+        "  seefi version       {} (schema {CORE_SCHEMA_VERSION})",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!("  core_external_deps  0 (pure Rust std)");
+    println!("  python_required     no (zero Python)");
+    println!(
+        "  seefi-ui on PATH    {}",
+        if has_seefi_ui {
+            "found"
+        } else {
+            "not on PATH (optional desktop viewer)"
+        }
+    );
+    println!(
+        "  hackrf_sweep PATH   {}",
+        if has_hackrf_sweep {
+            "found (receive-only live ready)"
+        } else {
+            "not found (offline synthetic & replay still work)"
+        }
+    );
+    println!("  live_hw_qualified   false (physical HackRF Pro / ESP32 bench receipts pending)");
+    println!("================================================================");
 }
 
 fn run_self_check() -> Result<(), String> {
@@ -463,8 +518,8 @@ fn run_gate_g1_verify(out_dir_opt: Option<&Path>) -> Result<(), String> {
             (
                 "hero.png",
                 RenderConfig {
-                    width: 1200,
-                    height: 760,
+                    width: 1440,
+                    height: 860,
                     palette: PaletteKind::RadioLight,
                     cursor_freq_hz: Some(spec.steady_carrier_hz),
                     ..RenderConfig::default()
@@ -473,8 +528,8 @@ fn run_gate_g1_verify(out_dir_opt: Option<&Path>) -> Result<(), String> {
             (
                 "paused-hop-gap.png",
                 RenderConfig {
-                    width: 1200,
-                    height: 760,
+                    width: 1440,
+                    height: 860,
                     palette: PaletteKind::RadioLight,
                     freeze_at_ms: Some(12_000),
                     cursor_freq_hz: Some(spec.hop_to_hz),
@@ -942,6 +997,10 @@ fn main() -> ExitCode {
         }
         Some("status") => {
             print_status();
+            ExitCode::SUCCESS
+        }
+        Some("doctor") => {
+            print_doctor();
             ExitCode::SUCCESS
         }
         Some("self-check") => match run_self_check() {

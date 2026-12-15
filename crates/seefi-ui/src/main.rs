@@ -15,25 +15,29 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use seefi_core::fixture::generate_canonical_v1;
+use seefi_core::live_hackrf::{HackRfSweepArgs, LiveEvent, LiveSessionOptions, LiveSweepSession};
 use seefi_core::palette::PaletteKind;
-use seefi_core::provenance::DetectorMode;
+use seefi_core::provenance::{DetectorMode, GainConfig, SourceKind};
 use seefi_core::render::{
     RenderConfig, ScaleBounds, benchmark_render_latency, plot_x_bounds, render_instrument,
 };
 use seefi_core::replay::read_paired_replay;
 use seefi_core::sha256::sha256_hex;
 use seefi_core::spectrum::{SpectrumTimeline, TimelineEntry};
-use seefi_core::units::{FrequencyRange, Hz};
+use seefi_core::units::{CalibrationState, FrequencyRange, Hz};
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
+const LIVE_RING_MAX_ENTRIES: usize = 400;
+
 struct InstrumentApp {
     timeline: SpectrumTimeline,
+    live_session: Option<LiveSweepSession>,
     full_range: FrequencyRange,
     min_t_ms: u64,
     max_t_ms: u64,
@@ -47,7 +51,7 @@ struct InstrumentApp {
 }
 
 impl InstrumentApp {
-    fn new(timeline: SpectrumTimeline) -> Result<Self, String> {
+    fn new_offline(timeline: SpectrumTimeline) -> Result<Self, String> {
         let mut full_range: Option<FrequencyRange> = None;
         let mut min_t_ns: Option<u64> = None;
         let mut max_t_ns: u64 = 0;
@@ -78,16 +82,45 @@ impl InstrumentApp {
 
         Ok(Self {
             timeline,
+            live_session: None,
             full_range: range,
             min_t_ms,
             max_t_ms,
-            // Start paused-ready at 75% into the timeline or animate smoothly from start.
-            playhead_ms: max_t_ms,
+            playhead_ms: min_t_ms + 2_000,
             frozen: false,
             last_tick: Instant::now(),
             config: RenderConfig {
-                width: 1200,
-                height: 760,
+                width: 1440,
+                height: 860,
+                cursor_freq_hz: Some(initial_cursor),
+                ..RenderConfig::default()
+            },
+            window: None,
+            surface: None,
+            snapshot_counter: 0,
+        })
+    }
+
+    fn new_live(session: LiveSweepSession, args: &HackRfSweepArgs) -> Result<Self, String> {
+        let range = FrequencyRange::try_new(
+            Hz::from_mhz(u64::from(args.low_mhz)),
+            Hz::from_mhz(u64::from(args.high_mhz)),
+        )
+        .map_err(|e| e.to_string())?;
+        let initial_cursor = range.low().as_hz() + range.span().as_hz() / 2;
+        let timeline = SpectrumTimeline::new(SourceKind::Live, CalibrationState::Uncalibrated);
+        Ok(Self {
+            timeline,
+            live_session: Some(session),
+            full_range: range,
+            min_t_ms: 0,
+            max_t_ms: 1_000,
+            playhead_ms: 0,
+            frozen: false,
+            last_tick: Instant::now(),
+            config: RenderConfig {
+                width: 1440,
+                height: 860,
                 cursor_freq_hz: Some(initial_cursor),
                 ..RenderConfig::default()
             },
@@ -158,10 +191,67 @@ impl InstrumentApp {
         }
     }
 
+    fn scrub_frozen_ms(&mut self, delta_ms: i64) {
+        if !self.frozen {
+            self.frozen = true;
+        }
+        let next = if delta_ms >= 0 {
+            self.playhead_ms.saturating_add(delta_ms as u64)
+        } else {
+            self.playhead_ms.saturating_sub(delta_ms.unsigned_abs())
+        };
+        self.playhead_ms = next.clamp(self.min_t_ms + 100, self.max_t_ms.max(self.min_t_ms + 100));
+    }
+
+    fn poll_live_events(&mut self) -> bool {
+        let Some(sess) = self.live_session.as_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        let mut ended = false;
+        for _ in 0..32 {
+            match sess.try_recv_event() {
+                Some(LiveEvent::Sweep(row)) => {
+                    let t_ms = row.timestamp().monotonic.as_ns() / 1_000_000;
+                    self.full_range = row.range();
+                    if self.timeline.push_sweep(row).is_ok() {
+                        self.timeline.retain_recent(LIVE_RING_MAX_ENTRIES);
+                        self.max_t_ms = self.max_t_ms.max(t_ms);
+                        if !self.frozen {
+                            self.playhead_ms = t_ms;
+                        }
+                        changed = true;
+                    }
+                }
+                Some(LiveEvent::Gap(gap)) => {
+                    let end_ms = gap.end().as_ns() / 1_000_000;
+                    self.timeline.push_gap(gap);
+                    self.timeline.retain_recent(LIVE_RING_MAX_ENTRIES);
+                    self.max_t_ms = self.max_t_ms.max(end_ms);
+                    if !self.frozen {
+                        self.playhead_ms = end_ms;
+                    }
+                    changed = true;
+                }
+                Some(LiveEvent::Ended { .. }) => {
+                    ended = true;
+                    changed = true;
+                    break;
+                }
+                None => break,
+            }
+        }
+        if ended {
+            self.live_session = None;
+        }
+        changed
+    }
+
     fn save_still(&mut self) {
         self.snapshot_counter = self.snapshot_counter.saturating_add(1);
         let mut cfg = self.config;
         cfg.freeze_at_ms = Some(self.playhead_ms);
+        cfg.playhead_ms = None;
         if let Ok(fb) = render_instrument(&self.timeline, cfg) {
             let png = fb.to_png_bytes();
             let filename = format!("seefi-snapshot-{:03}.png", self.snapshot_counter);
@@ -187,16 +277,18 @@ impl InstrumentApp {
         }
         self.config.width = size.width;
         self.config.height = size.height;
-        self.config.freeze_at_ms = if self.frozen {
-            Some(self.playhead_ms)
+        if self.frozen {
+            self.config.freeze_at_ms = Some(self.playhead_ms);
+            self.config.playhead_ms = None;
         } else {
-            // During active replay playback, cap horizon at current playhead while marking REPLAY.
-            if self.playhead_ms >= self.max_t_ms {
-                None
-            } else {
-                Some(self.playhead_ms)
-            }
-        };
+            self.config.freeze_at_ms = None;
+            self.config.playhead_ms =
+                if self.live_session.is_some() || self.playhead_ms >= self.max_t_ms {
+                    None
+                } else {
+                    Some(self.playhead_ms)
+                };
+        }
 
         let Some(surface) = self.surface.as_mut() else {
             return;
@@ -229,7 +321,7 @@ impl ApplicationHandler for InstrumentApp {
                 self.timeline.source().badge(),
                 self.timeline.calibration().power_unit().display_label()
             ))
-            .with_inner_size(LogicalSize::new(1200.0, 760.0))
+            .with_inner_size(LogicalSize::new(1440.0, 860.0))
             .with_min_inner_size(LogicalSize::new(800.0, 600.0));
 
         let Ok(win) = event_loop.create_window(attrs) else {
@@ -248,16 +340,33 @@ impl ApplicationHandler for InstrumentApp {
         self.window = Some(arc_win);
         self.surface = Some(surface);
         self.last_tick = Instant::now();
-        self.playhead_ms = self.min_t_ms + 2_000;
         self.redraw();
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let live_changed = self.poll_live_events();
         if self.frozen {
-            event_loop.set_control_flow(ControlFlow::Wait);
+            if live_changed && self.live_session.is_some() {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(50),
+                ));
+            } else {
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
             return;
         }
+
         let now = Instant::now();
+        if self.live_session.is_some() {
+            if live_changed {
+                if let Some(win) = self.window.as_ref() {
+                    win.request_redraw();
+                }
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(16)));
+            return;
+        }
+
         let elapsed_ms = now.duration_since(self.last_tick).as_millis() as u64;
         if elapsed_ms >= 33 {
             self.last_tick = now;
@@ -290,6 +399,20 @@ impl ApplicationHandler for InstrumentApp {
                     }
                 }
             }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => f64::from(y),
+                    MouseScrollDelta::PixelDelta(p) => p.y,
+                };
+                if dy > 0.0 {
+                    self.zoom(true);
+                } else if dy < 0.0 {
+                    self.zoom(false);
+                }
+                if let Some(win) = self.window.as_ref() {
+                    win.request_redraw();
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let mut needs_redraw = true;
                 match event.logical_key {
@@ -307,6 +430,10 @@ impl ApplicationHandler for InstrumentApp {
                     }
                     Key::Named(NamedKey::ArrowLeft) => self.pan(-1),
                     Key::Named(NamedKey::ArrowRight) => self.pan(1),
+                    Key::Named(NamedKey::ArrowUp) => self.scrub_frozen_ms(200),
+                    Key::Named(NamedKey::ArrowDown) => self.scrub_frozen_ms(-200),
+                    Key::Named(NamedKey::PageUp) => self.scrub_frozen_ms(1_000),
+                    Key::Named(NamedKey::PageDown) => self.scrub_frozen_ms(-1_000),
                     Key::Character(ref ch) => match ch.as_str() {
                         "q" | "Q" => {
                             event_loop.exit();
@@ -361,6 +488,16 @@ impl ApplicationHandler for InstrumentApp {
     }
 }
 
+fn parse_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            return iter.next().map(String::as_str);
+        }
+    }
+    None
+}
+
 fn run_bench_mode() -> Result<(), String> {
     let (spec, tl) = generate_canonical_v1().map_err(|e| e.to_string())?;
     println!("SEEFI-UI GATE G2 HEADLESS BENCHMARK (winit + softbuffer shared CPU rasterizer)");
@@ -368,7 +505,7 @@ fn run_bench_mode() -> Result<(), String> {
 
     let profiles = [
         ("compact-800x600", 800u32, 600u32, PaletteKind::RadioLight),
-        ("hero-1200x760", 1200, 760, PaletteKind::RadioLight),
+        ("hero-1440x860", 1440, 860, PaletteKind::RadioLight),
         ("mono-800x600", 800, 600, PaletteKind::Mono),
         ("fhd-1920x1080", 1920, 1080, PaletteKind::RadioLight),
     ];
@@ -395,10 +532,9 @@ fn run_bench_mode() -> Result<(), String> {
         );
     }
 
-    // Verify bit-exact parity between softbuffer XRGB path and headless PNG path.
     let parity_cfg = RenderConfig {
-        width: 1200,
-        height: 760,
+        width: 1440,
+        height: 860,
         freeze_at_ms: Some(12_000),
         cursor_freq_hz: Some(spec.hop_to_hz),
         ..RenderConfig::default()
@@ -411,7 +547,7 @@ fn run_bench_mode() -> Result<(), String> {
     }
     let sha = sha256_hex(&fb.to_png_bytes());
     println!(
-        "  parity-check     1200x760  frozen_png_sha256={}",
+        "  parity-check     1440x860  frozen_png_sha256={}",
         &sha[..16]
     );
     println!("PASS: Gate G2 headless benchmark & parity verified.");
@@ -429,13 +565,20 @@ fn main() -> ExitCode {
             println!();
             println!("USAGE:");
             println!(
-                "  seefi-ui                       Open canonical synthetic acceptance fixture"
+                "  seefi-ui                         Open canonical synthetic acceptance fixture"
             );
-            println!("  seefi-ui <FILE.seefi-meta.json> Open a paired aggregate replay capture");
+            println!("  seefi-ui <FILE.seefi-meta.json>  Open a paired aggregate replay capture");
             println!(
-                "  seefi-ui --bench               Run headless Gate G2 latency & parity benchmark"
+                "  seefi-ui --live-hackrf [--low-mhz 2400] [--high-mhz 2480] [--bin-hz 500000]"
             );
-            println!("  seefi-ui --version             Print version");
+            println!("           [--lna 16] [--vga 20] [--bin-path hackrf_sweep]");
+            println!(
+                "                                   Open ephemeral live receive-only waterfall"
+            );
+            println!(
+                "  seefi-ui --bench                 Run headless Gate G2 latency & parity benchmark"
+            );
+            println!("  seefi-ui --version               Print version");
             return ExitCode::SUCCESS;
         }
         Some("--version" | "-V") => {
@@ -450,6 +593,70 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             };
+        }
+        Some("--live-hackrf") => {
+            let flags = &args[1..];
+            let low_mhz = parse_flag_value(flags, "--low-mhz")
+                .unwrap_or("2400")
+                .parse::<u32>()
+                .unwrap_or(2400);
+            let high_mhz = parse_flag_value(flags, "--high-mhz")
+                .unwrap_or("2480")
+                .parse::<u32>()
+                .unwrap_or(2480);
+            let bin_width_hz = parse_flag_value(flags, "--bin-hz")
+                .unwrap_or("500000")
+                .parse::<u32>()
+                .unwrap_or(500_000);
+            let lna_db = parse_flag_value(flags, "--lna")
+                .unwrap_or("16")
+                .parse::<u8>()
+                .unwrap_or(16);
+            let vga_db = parse_flag_value(flags, "--vga")
+                .unwrap_or("20")
+                .parse::<u8>()
+                .unwrap_or(20);
+            let bin_path = parse_flag_value(flags, "--bin-path").unwrap_or("hackrf_sweep");
+
+            let sweep_args = HackRfSweepArgs {
+                low_mhz,
+                high_mhz,
+                bin_width_hz,
+                gain: GainConfig {
+                    rf_amp_enabled: flags.iter().any(|f| f == "--amp"),
+                    lna_db,
+                    vga_db,
+                },
+                serial: parse_flag_value(flags, "--serial").map(str::to_owned),
+                sweep_limit: None,
+            };
+            let session = match LiveSweepSession::spawn_hackrf_sweep(
+                bin_path,
+                &sweep_args,
+                LiveSessionOptions::default(),
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("error launching receive-only '{bin_path}': {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut app = match InstrumentApp::new_live(session, &sweep_args) {
+                Ok(a) => a,
+                Err(err) => {
+                    eprintln!("error initializing live viewer: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let Ok(event_loop) = EventLoop::new() else {
+                eprintln!("error: unable to create native window event loop");
+                return ExitCode::FAILURE;
+            };
+            if let Err(err) = event_loop.run_app(&mut app) {
+                eprintln!("event loop error: {err}");
+                return ExitCode::FAILURE;
+            }
+            return ExitCode::SUCCESS;
         }
         _ => {}
     }
@@ -471,7 +678,7 @@ fn main() -> ExitCode {
         },
     };
 
-    let mut app = match InstrumentApp::new(timeline) {
+    let mut app = match InstrumentApp::new_offline(timeline) {
         Ok(a) => a,
         Err(err) => {
             eprintln!("error initializing viewer: {err}");

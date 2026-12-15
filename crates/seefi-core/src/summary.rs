@@ -178,7 +178,10 @@ impl WindowSummary {
                 }
             }
 
-            // Find local spectral maxima (at least +3.5 dB above noise floor on median or +10 dB peak).
+            // Find local spectral maxima (at least +3.2 dB above noise floor on median or +12 dB peak).
+            // Scale shoulder/ripple suppression radius with bin width (~3.5 MHz half-width) so
+            // wideband OFDM bursts and narrowband sidelobes never create duplicate sub-peaks.
+            let suppress_radius = ((3_500_000 / bw_hz.max(1)).clamp(2, 48)) as usize;
             let mut found_peaks = Vec::new();
             for b in 0..num_bins {
                 let m = bin_maxes[b];
@@ -193,9 +196,9 @@ impl WindowSummary {
                 let left_ok = b == 0 || bin_maxes[b - 1] <= m;
                 let right_ok = b + 1 == num_bins || bin_maxes[b + 1] < m;
                 if left_ok && right_ok {
-                    // Suppress closely spaced shoulder bins within ±2 bins of a stronger neighbor.
-                    let lo_nbr = b.saturating_sub(2);
-                    let hi_nbr = (b + 2).min(num_bins - 1);
+                    // Suppress closely spaced shoulder/ripple bins within `suppress_radius` of a stronger peak.
+                    let lo_nbr = b.saturating_sub(suppress_radius);
+                    let hi_nbr = (b + suppress_radius).min(num_bins - 1);
                     let dominated = bin_maxes
                         .iter()
                         .enumerate()
@@ -218,7 +221,9 @@ impl WindowSummary {
             found_peaks.truncate(8);
 
             // Detect step frequency hops among non-steady strong peaks:
-            // exclude any bin that stays > floor + 15 dB for >= 85% of sweeps (steady CW).
+            // exclude any bin that stays > floor + 15 dB for >= 85% of sweeps (steady CW)
+            // along with its narrowband spectral skirt.
+            let steady_radius = ((1_500_000 / bw_hz.max(1)).clamp(2, 24)) as usize;
             let mut steady_mask = vec![false; num_bins];
             for b in 0..num_bins {
                 let mut high_cnt = 0usize;
@@ -230,8 +235,8 @@ impl WindowSummary {
                     }
                 }
                 if !sweeps.is_empty() && (high_cnt * 100 / sweeps.len()) >= 85 {
-                    let lo = b.saturating_sub(2);
-                    let hi = (b + 2).min(num_bins - 1);
+                    let lo = b.saturating_sub(steady_radius);
+                    let hi = (b + steady_radius).min(num_bins - 1);
                     for s in &mut steady_mask[lo..=hi] {
                         *s = true;
                     }
@@ -258,18 +263,22 @@ impl WindowSummary {
                     .push(best.map(|(b, v)| (b, v, row.timestamp().monotonic.as_ns() / 1_000_000)));
             }
 
+            let min_hop_bins = ((1_250_000 / bw_hz.max(1)).clamp(4, 32)) as usize;
+            let stable_tol_bins = ((350_000 / bw_hz.max(1)).clamp(1, 5)) as usize;
             let mut found_hops = Vec::new();
             for i in 3..active_bin.len().saturating_sub(3) {
                 if let (Some((b_prev, _, _)), Some((b_curr, v_curr, t_curr))) =
                     (active_bin[i - 1], active_bin[i])
                 {
-                    if b_prev.abs_diff(b_curr) >= 4 {
+                    if b_prev.abs_diff(b_curr) >= min_hop_bins {
                         // Verify pre-hop stability (3 sweeps near b_prev) and post-hop stability (3 sweeps near b_curr).
                         let pre_stable = (i - 3..i).all(|k| {
-                            active_bin[k].is_some_and(|(bk, _, _)| bk.abs_diff(b_prev) <= 1)
+                            active_bin[k]
+                                .is_some_and(|(bk, _, _)| bk.abs_diff(b_prev) <= stable_tol_bins)
                         });
                         let post_stable = (i..i + 3).all(|k| {
-                            active_bin[k].is_some_and(|(bk, _, _)| bk.abs_diff(b_curr) <= 1)
+                            active_bin[k]
+                                .is_some_and(|(bk, _, _)| bk.abs_diff(b_curr) <= stable_tol_bins)
                         });
                         if pre_stable && post_stable {
                             found_hops.push(HopSummary {

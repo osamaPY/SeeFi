@@ -224,6 +224,69 @@ impl LiveSweepSession {
         Self::spawn_command(cmd, opts)
     }
 
+    /// Non-blocking poll for the next live event (ideal for GUI event loops like `seefi-ui`).
+    ///
+    /// Returns `None` if no new event is queued yet; emits `GapReason::DeviceDisconnect`
+    /// if the child process terminated abnormally.
+    pub fn try_recv_event(&mut self) -> Option<LiveEvent> {
+        match self.rx.try_recv() {
+            Ok(LiveEvent::Ended { .. }) => {
+                let exit_code = self.child.wait().ok().and_then(|s| s.code());
+                let abnormal = exit_code != Some(0);
+                if abnormal && !self.disconnect_seen {
+                    self.disconnect_seen = true;
+                    let now_ns =
+                        (self.started.elapsed().as_nanos() as u64).max(self.last_event_ns + 1);
+                    if let Ok(gap) = AcquisitionGap::try_new(
+                        MonotonicNs::new(self.last_event_ns),
+                        MonotonicNs::new(now_ns),
+                        GapReason::DeviceDisconnect,
+                    ) {
+                        self.last_event_ns = now_ns;
+                        return Some(LiveEvent::Gap(gap));
+                    }
+                }
+                Some(LiveEvent::Ended {
+                    exit_code,
+                    abnormal,
+                })
+            }
+            Ok(LiveEvent::Sweep(row)) => {
+                self.last_event_ns = row.timestamp().monotonic.as_ns();
+                Some(LiveEvent::Sweep(row))
+            }
+            Ok(LiveEvent::Gap(gap)) => {
+                if gap.reason() == GapReason::Backpressure {
+                    self.backpressure_drops = self.backpressure_drops.saturating_add(1);
+                }
+                self.last_event_ns = gap.end().as_ns();
+                Some(LiveEvent::Gap(gap))
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                let exit_code = self.child.wait().ok().and_then(|s| s.code());
+                let abnormal = exit_code != Some(0);
+                if abnormal && !self.disconnect_seen {
+                    self.disconnect_seen = true;
+                    let now_ns =
+                        (self.started.elapsed().as_nanos() as u64).max(self.last_event_ns + 1);
+                    if let Ok(gap) = AcquisitionGap::try_new(
+                        MonotonicNs::new(self.last_event_ns),
+                        MonotonicNs::new(now_ns),
+                        GapReason::DeviceDisconnect,
+                    ) {
+                        self.last_event_ns = now_ns;
+                        return Some(LiveEvent::Gap(gap));
+                    }
+                }
+                Some(LiveEvent::Ended {
+                    exit_code,
+                    abnormal,
+                })
+            }
+        }
+    }
+
     /// Receive the next live event, emitting `GapReason::StalledStream` on timeout or
     /// `GapReason::DeviceDisconnect` if the child exited abnormally.
     pub fn recv_event(&mut self, timeout: Duration) -> LiveEvent {

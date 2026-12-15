@@ -6,6 +6,8 @@
 //! - `seefi-mono`: strictly CIE-Y-luminance-matched high-contrast monochrome twin.
 //! - Orthogonal semantic tokens for gaps, clipping, and anodized charcoal chrome.
 
+use std::sync::OnceLock;
+
 /// 8-bit sRGB color triplet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgb8 {
@@ -102,6 +104,17 @@ pub struct PaletteLut {
 }
 
 impl PaletteLut {
+    /// Return a cached process-wide reference to the verified 256-entry LUT (zero per-frame rebuild cost).
+    #[must_use]
+    pub fn cached(kind: PaletteKind) -> &'static Self {
+        static RADIO: OnceLock<PaletteLut> = OnceLock::new();
+        static MONO: OnceLock<PaletteLut> = OnceLock::new();
+        match kind {
+            PaletteKind::RadioLight => RADIO.get_or_init(|| Self::build(PaletteKind::RadioLight)),
+            PaletteKind::Mono => MONO.get_or_init(|| Self::build(PaletteKind::Mono)),
+        }
+    }
+
     /// Build the verified 256-entry LUT for the requested `PaletteKind`.
     #[must_use]
     pub fn build(kind: PaletteKind) -> Self {

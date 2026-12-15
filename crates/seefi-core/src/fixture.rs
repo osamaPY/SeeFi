@@ -91,11 +91,11 @@ pub struct CanonicalFixtureSpec {
     pub low_hz: u64,
     /// Frequency band end in Hz (`2480 MHz`).
     pub high_hz: u64,
-    /// Number of frequency bins per sweep (`256`, width `312.5 kHz`).
+    /// Number of frequency bins per sweep (`1024`, width `78.125 kHz`).
     pub num_bins: usize,
-    /// Bin width in Hz (`312_500 Hz`).
+    /// Bin width in Hz (`78_125 Hz`).
     pub bin_width_hz: u64,
-    /// Nominal sweep cadence in milliseconds (`100 ms`).
+    /// Nominal sweep cadence in milliseconds (`50 ms`).
     pub cadence_ms: u64,
     /// Nominal noise floor in `dBFS (uncal)` (`-92.0`).
     pub noise_floor_db: f32,
@@ -123,9 +123,9 @@ pub struct CanonicalFixtureSpec {
 pub const CANONICAL_V1_SPEC: CanonicalFixtureSpec = CanonicalFixtureSpec {
     low_hz: 2_400_000_000,
     high_hz: 2_480_000_000,
-    num_bins: 256,
-    bin_width_hz: 312_500,
-    cadence_ms: 100,
+    num_bins: 1_024,
+    bin_width_hz: 78_125,
+    cadence_ms: 50,
     noise_floor_db: -92.0,
     steady_carrier_hz: 2_415_000_000,
     hop_from_hz: 2_437_000_000,
@@ -146,19 +146,69 @@ fn lin_to_db(lin: f64) -> f32 {
     (10.0 * lin.max(1e-20).log10()) as f32
 }
 
-/// Narrowband Hann-like mainlobe shape around a bin offset (in bins).
+/// Realistic Hann-windowed narrowband carrier profile with authentic first sidelobes & skirt.
 fn narrowband_profile(delta_bins: f64) -> f64 {
     let d = delta_bins.abs();
     if d < 0.01 {
-        1.0
-    } else if d < 2.5 {
-        (-0.5 * (d / 0.55).powi(2)).exp()
+        return 1.0;
+    }
+    // Mainlobe (~105 kHz RBW at 78.125 kHz bins)
+    let main = if d < 6.0 {
+        (-0.5 * (d / 1.35).powi(2)).exp()
+    } else {
+        0.0
+    };
+    // Hann first sidelobe (-31.5 dB near +/-4.6 bins) + subtle oscillator phase-noise Lorentzian skirt
+    let sidelobe = if (2.8..=7.2).contains(&d) {
+        let s = ((d - 4.6) / 1.1).powi(2);
+        0.000_72 * (-0.5 * s).exp()
+    } else {
+        0.0
+    };
+    let skirt = if d < 18.0 {
+        0.000_18 / (1.0 + (d / 2.2).powi(2))
+    } else {
+        0.0
+    };
+    (main + sidelobe + skirt).min(1.0)
+}
+
+/// Delicate sub-bin narrowband filament for weak beacon signal.
+fn weak_beacon_profile(delta_bins: f64) -> f64 {
+    let d = delta_bins.abs();
+    if d < 5.0 {
+        (-0.5 * (d / 1.15).powi(2)).exp()
     } else {
         0.0
     }
 }
 
-/// Generate `seefi_canonical_v1`: steady carrier, frequency hop, bursts, weak track, and gap.
+/// Flat-top raised-cosine OFDM-like wideband burst mask with subtle subcarrier ripple & ACPR skirts.
+fn wideband_ofdm_profile(delta_bins: f64, slot_phase: f64) -> f64 {
+    let d = delta_bins.abs();
+    if d <= 28.0 {
+        // Gentle +/-0.9 dB multi-subcarrier texture + tiny DC null notch
+        let ripple = 1.0 + 0.14 * (delta_bins * 0.48 + slot_phase).cos();
+        let dc_notch = if d < 1.5 { 0.86 } else { 1.0 };
+        (ripple * dc_notch).clamp(0.65, 1.18)
+    } else if d <= 40.0 {
+        let frac = (d - 28.0) / 12.0;
+        0.5 * (1.0 + (core::f64::consts::PI * frac).cos())
+    } else if d <= 54.0 {
+        // Subtle -26 dB adjacent-channel shoulder regrowth
+        let frac = (d - 40.0) / 14.0;
+        0.0028 * (1.0 - frac).powi(2)
+    } else {
+        0.0
+    }
+}
+
+/// Generate `seefi_canonical_v1`: high-resolution 1024-bin x 320-sweep deterministic RF fixture.
+///
+/// Features steady CW carrier (2415 MHz), weak +5 dB persistent beacon (2426 MHz),
+/// frequency-hopping carrier (2437 -> 2462 MHz at t = 7.50 s), wideband OFDM-like
+/// pulsed bursts (2448 MHz), periodic telemetry pulses (2471 MHz), distant faint
+/// channel-1 background bursts (2407 MHz), and an explicit blackout gap [10.00, 11.20 s).
 pub fn generate_canonical_v1() -> Result<(CanonicalFixtureSpec, SpectrumTimeline), CoreError> {
     let spec = CANONICAL_V1_SPEC;
     let range = FrequencyRange::try_new(Hz::from_hz(spec.low_hz), Hz::from_hz(spec.high_hz))?;
@@ -174,11 +224,13 @@ pub fn generate_canonical_v1() -> Result<(CanonicalFixtureSpec, SpectrumTimeline
     };
 
     let noise_lin = db_to_lin(f64::from(spec.noise_floor_db));
-    let steady_lin = db_to_lin(-48.0);
-    let hop_lin = db_to_lin(-50.0);
+    let steady_lin = db_to_lin(-46.0);
+    let hop_lin = db_to_lin(-48.0);
     // Weak track sits +5.0 dB above noise floor -> total power = noise * 10^(5/10), so excess signal = (10^(5/10) - 1) * noise.
     let weak_excess_lin = noise_lin * (db_to_lin(f64::from(spec.weak_signal_snr_db)) - 1.0);
-    let burst_lin = db_to_lin(-58.0);
+    let burst_lin = db_to_lin(-56.0);
+    let pulse_lin = db_to_lin(-63.5);
+    let faint_ch1_lin = noise_lin * (db_to_lin(4.2) - 1.0);
 
     let bin_of =
         |hz: u64| -> f64 { ((hz.saturating_sub(spec.low_hz)) as f64) / (spec.bin_width_hz as f64) };
@@ -187,10 +239,12 @@ pub fn generate_canonical_v1() -> Result<(CanonicalFixtureSpec, SpectrumTimeline
     let hop_to_bin = bin_of(spec.hop_to_hz);
     let weak_bin = bin_of(spec.weak_signal_hz);
     let burst_bin = bin_of(spec.burst_center_hz);
+    let pulse_bin = bin_of(2_471_000_000);
+    let ch1_bin = bin_of(2_407_000_000);
 
-    // Total 160 slots (0..16000 ms), with deliberate gap [10_000 ms, 11_200 ms).
+    // Total 320 slots (0..16000 ms @ 50 ms cadence), with deliberate gap [10_000 ms, 11_200 ms).
     let mut gap_inserted = false;
-    for slot in 0u64..160 {
+    for slot in 0u64..320 {
         let t_ms = slot * spec.cadence_ms;
         if t_ms >= spec.gap_start_ms && t_ms < spec.gap_end_ms {
             if !gap_inserted {
@@ -211,27 +265,62 @@ pub fn generate_canonical_v1() -> Result<(CanonicalFixtureSpec, SpectrumTimeline
             hop_to_bin
         };
 
-        let burst_active =
-            matches!(t_ms, 2000..=2200 | 5200..=5400 | 11400..=11600 | 13800..=14000);
+        // Subtle realistic slow fading modulation on active carriers (+/-0.4 dB).
+        let t_s = (t_ms as f64) * 0.001;
+        let steady_fade = db_to_lin(0.35 * (t_s * 0.85).sin());
+        let hop_fade = db_to_lin(0.45 * (t_s * 1.15 + 0.7).cos());
+
+        let burst_active = matches!(
+            t_ms,
+            1_800..=2_350
+                | 5_050..=5_550
+                | 8_350..=8_800
+                | 11_450..=12_000
+                | 13_750..=14_250
+        );
+        let pulse_active = (t_ms % 2_400) >= 600 && (t_ms % 2_400) <= 800;
+        let faint_ch1_active = matches!(t_ms, 3_400..=4_250 | 12_300..=13_050);
+
+        let slot_phase = (slot as f64) * 0.73;
 
         let mut bins = Vec::with_capacity(spec.num_bins);
         for b in 0..spec.num_bins {
             let bf = b as f64;
             let mut sig_lin = 0.0_f64;
 
-            sig_lin += steady_lin * narrowband_profile(bf - steady_bin);
-            sig_lin += hop_lin * narrowband_profile(bf - active_hop_bin);
-            sig_lin += weak_excess_lin * narrowband_profile(bf - weak_bin);
+            sig_lin += steady_lin * steady_fade * narrowband_profile(bf - steady_bin);
+            sig_lin += hop_lin * hop_fade * narrowband_profile(bf - active_hop_bin);
+            sig_lin += weak_excess_lin * weak_beacon_profile(bf - weak_bin);
 
             if burst_active {
-                let d_burst = (bf - burst_bin).abs();
-                if d_burst <= 4.5 {
-                    let env = 0.5 * (1.0 + (core::f64::consts::PI * d_burst / 4.5).cos());
-                    sig_lin += burst_lin * env;
+                let d_burst = bf - burst_bin;
+                if d_burst.abs() <= 54.0 {
+                    sig_lin += burst_lin * wideband_ofdm_profile(d_burst, slot_phase);
                 }
             }
 
-            let p_avg = rng.sample_averaged_bin_power(noise_lin, sig_lin, 8);
+            if pulse_active {
+                let d_pulse = (bf - pulse_bin).abs();
+                if d_pulse <= 10.0 {
+                    let env = (-0.5 * (d_pulse / 3.2).powi(2)).exp();
+                    sig_lin += pulse_lin * env;
+                }
+            }
+
+            if faint_ch1_active {
+                let d_ch1 = (bf - ch1_bin).abs();
+                if d_ch1 <= 46.0 {
+                    let env = if d_ch1 <= 34.0 {
+                        1.0
+                    } else {
+                        0.5 * (1.0 + (core::f64::consts::PI * (d_ch1 - 34.0) / 12.0).cos())
+                    };
+                    sig_lin += faint_ch1_lin * env;
+                }
+            }
+
+            // K = 10 averaged periodogram frames -> crisp ~1.35 dB noise texture matching SDR sweeps.
+            let p_avg = rng.sample_averaged_bin_power(noise_lin, sig_lin, 10);
             bins.push(BinSample::try_value(lin_to_db(p_avg))?);
         }
 

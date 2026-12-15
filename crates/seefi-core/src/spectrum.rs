@@ -388,4 +388,12 @@ impl SpectrumTimeline {
         }
         self.entries.push(TimelineEntry::Gap(gap));
     }
+
+    /// Retain only the most recent `max_entries` timeline items for bounded ephemeral live viewing.
+    pub fn retain_recent(&mut self, max_entries: usize) {
+        if self.entries.len() > max_entries && max_entries > 0 {
+            let excess = self.entries.len() - max_entries;
+            self.entries.drain(0..excess);
+        }
+    }
 }

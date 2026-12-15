@@ -16,9 +16,11 @@
 use std::fmt::Write as _;
 use std::time::Instant;
 
+use crate::csi::MotionVerdict;
 use crate::error::CoreError;
+use crate::font::{dist_sq_point_to_segment, draw_text_aa, measure_text};
 use crate::palette::{PaletteKind, PaletteLut, Rgb8, tokens};
-use crate::provenance::DetectorMode;
+use crate::provenance::{DetectorMode, SourceKind};
 use crate::spectrum::{BinSample, SpectrumTimeline, SweepRow, TimelineEntry};
 use crate::summary::WindowSummary;
 use crate::units::{FrequencyRange, Hz};
@@ -46,6 +48,20 @@ impl Default for ScaleBounds {
     }
 }
 
+/// Optional separate text-only Track 2 CSI status strip (`None` by default on Track 1).
+///
+/// Enforces `docs/visual-direction.md`: never overlays silhouettes, outlines, or room maps
+/// onto the spectrum; displays only plain-word tri-state verdicts and qualification state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CsiStripStatus {
+    /// Provenance of the separate CSI input (`Synthetic`, `Replay`, or `Live`).
+    pub source: SourceKind,
+    /// True only if the physical room link passed Gate G5 spillover & multi-day qualification.
+    pub qualified: bool,
+    /// Exhaustive tri-state motion verdict.
+    pub verdict: MotionVerdict,
+}
+
 /// Complete rendering configuration for one deterministic instrument snapshot.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderConfig {
@@ -59,6 +75,8 @@ pub struct RenderConfig {
     pub detector: DetectorMode,
     /// Visible dB scale range.
     pub scale: ScaleBounds,
+    /// Optional active playback horizon in ms (caps window WITHOUT marking `FROZEN`).
+    pub playhead_ms: Option<u64>,
     /// Optional freeze timestamp in ms (pins the displayed window and marks `FROZEN`).
     pub freeze_at_ms: Option<u64>,
     /// Optional crosshair cursor frequency in Hz.
@@ -67,20 +85,24 @@ pub struct RenderConfig {
     pub freq_view: Option<FrequencyRange>,
     /// When `true`, renders the compact keyboard-controls help overlay (hidden by default).
     pub show_help_overlay: bool,
+    /// Optional separate text-only Track 2 CSI strip (`None` for pure Track 1 spectrum).
+    pub csi_strip: Option<CsiStripStatus>,
 }
 
 impl Default for RenderConfig {
     fn default() -> Self {
         Self {
-            width: 1200,
-            height: 760,
+            width: 1440,
+            height: 860,
             palette: PaletteKind::RadioLight,
             detector: DetectorMode::PositivePeak,
             scale: ScaleBounds::default(),
+            playhead_ms: None,
             freeze_at_ms: None,
             cursor_freq_hz: None,
             freq_view: None,
             show_help_overlay: false,
+            csi_strip: None,
         }
     }
 }
@@ -148,6 +170,23 @@ impl FrameBuffer {
         }
     }
 
+    #[inline]
+    fn blend_px(&mut self, x: i32, y: i32, c: Rgb8, alpha: f32) {
+        if alpha <= 0.003 || x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return;
+        }
+        let a = alpha.min(1.0);
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 3;
+        if idx + 2 < self.rgb.len() {
+            let inv = 1.0 - a;
+            self.rgb[idx] = (f32::from(self.rgb[idx]) * inv + f32::from(c.r) * a).round() as u8;
+            self.rgb[idx + 1] =
+                (f32::from(self.rgb[idx + 1]) * inv + f32::from(c.g) * a).round() as u8;
+            self.rgb[idx + 2] =
+                (f32::from(self.rgb[idx + 2]) * inv + f32::from(c.b) * a).round() as u8;
+        }
+    }
+
     fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Rgb8) {
         if w <= 0 || h <= 0 {
             return;
@@ -163,11 +202,208 @@ impl FrameBuffer {
         }
     }
 
+    fn fill_rect_alpha(&mut self, x: i32, y: i32, w: i32, h: i32, c: Rgb8, alpha: f32) {
+        if w <= 0 || h <= 0 || alpha <= 0.003 {
+            return;
+        }
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(self.width as i32);
+        let y1 = (y + h).min(self.height as i32);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                self.blend_px(px, py, c, alpha);
+            }
+        }
+    }
+
+    /// Anti-aliased SDF rounded rectangle with optional translucent fill and 1px hairline border.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_rounded_rect_aa(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: f32,
+        fill: Rgb8,
+        fill_alpha: f32,
+        border: Option<(Rgb8, f32)>,
+    ) {
+        if w <= 1 || h <= 1 {
+            return;
+        }
+        let r = radius.min((w as f32) * 0.5).min((h as f32) * 0.5);
+        let cx = (x as f32) + (w as f32) * 0.5;
+        let cy = (y as f32) + (h as f32) * 0.5;
+        let half_w = (w as f32) * 0.5 - r;
+        let half_h = (h as f32) * 0.5 - r;
+
+        let x0 = (x - 1).max(0);
+        let y0 = (y - 1).max(0);
+        let x1 = (x + w + 1).min(self.width as i32);
+        let y1 = (y + h + 1).min(self.height as i32);
+
+        for py in y0..y1 {
+            let dy = ((py as f32) + 0.5 - cy).abs() - half_h;
+            for px in x0..x1 {
+                let dx = ((px as f32) + 0.5 - cx).abs() - half_w;
+                // Fast interior path: well inside the rounded box -> full fill, zero border
+                if dx < -1.5 && dy < -1.5 {
+                    if fill_alpha > 0.004 {
+                        self.blend_px(px, py, fill, fill_alpha);
+                    }
+                    continue;
+                }
+                let outside = if dx > 0.0 || dy > 0.0 {
+                    dx.max(0.0).hypot(dy.max(0.0))
+                } else {
+                    0.0
+                };
+                let inside = dx.max(dy).min(0.0);
+                let sdf = outside + inside - r;
+
+                let fill_cov = (0.5 - sdf).clamp(0.0, 1.0);
+                if fill_cov > 0.004 && fill_alpha > 0.004 {
+                    self.blend_px(px, py, fill, fill_cov * fill_alpha);
+                }
+                if let Some((bc, ba)) = border {
+                    let ring_cov = (1.0 - (sdf + 0.5).abs()).clamp(0.0, 1.0);
+                    if ring_cov > 0.004 && ba > 0.004 {
+                        self.blend_px(px, py, bc, ring_cov * ba);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Anti-aliased SDF capsule line segment for crisp scientific curves and hairlines.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_line_aa(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        thickness: f32,
+        c: Rgb8,
+        alpha: f32,
+    ) {
+        let half = (thickness * 0.5).max(0.35);
+        let aa = 0.70_f32;
+        let max_d = half + aa;
+        let max_d_sq = max_d * max_d;
+        let inv_2aa = 1.0 / (2.0 * aa);
+        let pad = (max_d + 1.0).ceil() as i32;
+        let min_x = (x0.min(x1).floor() as i32 - pad).max(0);
+        let max_x = (x0.max(x1).ceil() as i32 + pad).min(self.width as i32 - 1);
+        let min_y = (y0.min(y1).floor() as i32 - pad).max(0);
+        let max_y = (y0.max(y1).ceil() as i32 + pad).min(self.height as i32 - 1);
+
+        for py in min_y..=max_y {
+            let pfy = (py as f32) + 0.5;
+            for px in min_x..=max_x {
+                let pfx = (px as f32) + 0.5;
+                let d_sq = dist_sq_point_to_segment(pfx, pfy, x0, y0, x1, y1);
+                if d_sq < max_d_sq {
+                    let cov = ((max_d - d_sq.sqrt()) * inv_2aa).clamp(0.0, 1.0);
+                    let a = cov * alpha;
+                    if a > 0.004 {
+                        self.blend_px(px, py, c, a);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Anti-aliased SDF circle ring (for cursor target reticle on the 1D spectrum trace).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_circle_ring_aa(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        thickness: f32,
+        c: Rgb8,
+        alpha: f32,
+    ) {
+        let half = (thickness * 0.5).max(0.4);
+        let aa = 0.65_f32;
+        let pad = (radius + half + aa + 1.0).ceil() as i32;
+        let x0 = (cx.floor() as i32 - pad).max(0);
+        let x1 = (cx.ceil() as i32 + pad).min(self.width as i32 - 1);
+        let y0 = (cy.floor() as i32 - pad).max(0);
+        let y1 = (cy.ceil() as i32 + pad).min(self.height as i32 - 1);
+
+        for py in y0..=y1 {
+            let dy = (py as f32) + 0.5 - cy;
+            for px in x0..=x1 {
+                let dx = (px as f32) + 0.5 - cx;
+                let d = (dx.hypot(dy) - radius).abs();
+                let cov = ((half + aa - d) / (2.0 * aa)).clamp(0.0, 1.0);
+                if cov > 0.004 {
+                    self.blend_px(px, py, c, cov * alpha);
+                }
+            }
+        }
+    }
+
+    /// Anti-aliased SDF filled disc.
+    fn fill_circle_aa(&mut self, cx: f32, cy: f32, radius: f32, c: Rgb8, alpha: f32) {
+        let aa = 0.65_f32;
+        let pad = (radius + aa + 1.0).ceil() as i32;
+        let x0 = (cx.floor() as i32 - pad).max(0);
+        let x1 = (cx.ceil() as i32 + pad).min(self.width as i32 - 1);
+        let y0 = (cy.floor() as i32 - pad).max(0);
+        let y1 = (cy.ceil() as i32 + pad).min(self.height as i32 - 1);
+
+        for py in y0..=y1 {
+            let dy = (py as f32) + 0.5 - cy;
+            for px in x0..=x1 {
+                let dx = (px as f32) + 0.5 - cx;
+                let d = dx.hypot(dy);
+                let cov = ((radius + aa - d) / (2.0 * aa)).clamp(0.0, 1.0);
+                if cov > 0.004 {
+                    self.blend_px(px, py, c, cov * alpha);
+                }
+            }
+        }
+    }
+
     fn hline(&mut self, x0: i32, x1: i32, y: i32, c: Rgb8) {
         let a = x0.min(x1);
         let b = x0.max(x1);
         for x in a..=b {
             self.set_px(x, y, c);
+        }
+    }
+
+    fn hline_alpha(&mut self, x0: i32, x1: i32, y: i32, c: Rgb8, alpha: f32) {
+        let a = x0.min(x1);
+        let b = x0.max(x1);
+        for x in a..=b {
+            self.blend_px(x, y, c, alpha);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hline_dashed_alpha(
+        &mut self,
+        x0: i32,
+        x1: i32,
+        y: i32,
+        dash: i32,
+        gap: i32,
+        c: Rgb8,
+        alpha: f32,
+    ) {
+        let a = x0.min(x1);
+        let b = x0.max(x1);
+        let period = (dash + gap).max(2);
+        for x in a..=b {
+            if ((x - a) % period) < dash {
+                self.blend_px(x, y, c, alpha);
+            }
         }
     }
 
@@ -179,19 +415,62 @@ impl FrameBuffer {
         }
     }
 
-    fn draw_text(&mut self, x: i32, y: i32, text: &str, color: Rgb8) {
-        let mut cx = x;
-        for ch in text.chars() {
-            let glyph = glyph_5x7(ch);
-            for (row, &bits) in glyph.iter().enumerate() {
-                for col in 0..5 {
-                    if (bits & (1 << (4 - col))) != 0 {
-                        self.set_px(cx + col, y + (row as i32), color);
-                    }
-                }
-            }
-            cx += 6;
+    fn vline_alpha(&mut self, x: i32, y0: i32, y1: i32, c: Rgb8, alpha: f32) {
+        let a = y0.min(y1);
+        let b = y0.max(y1);
+        for y in a..=b {
+            self.blend_px(x, y, c, alpha);
         }
+    }
+
+    fn stroke_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Rgb8) {
+        if w <= 1 || h <= 1 {
+            return;
+        }
+        self.hline(x, x + w - 1, y, c);
+        self.hline(x, x + w - 1, y + h - 1, c);
+        self.vline(x, y, y + h - 1, c);
+        self.vline(x + w - 1, y, y + h - 1, c);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_aa(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &str,
+        height_px: f32,
+        stroke_px: f32,
+        color: Rgb8,
+        alpha: f32,
+    ) {
+        draw_text_aa(
+            &mut self.rgb,
+            self.width,
+            self.height,
+            x,
+            y,
+            text,
+            height_px,
+            stroke_px,
+            color,
+            alpha,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_right_aa(
+        &mut self,
+        right_x: f32,
+        y: f32,
+        text: &str,
+        height_px: f32,
+        stroke_px: f32,
+        color: Rgb8,
+        alpha: f32,
+    ) {
+        let w = measure_text(text, height_px);
+        self.draw_text_aa(right_x - w, y, text, height_px, stroke_px, color, alpha);
     }
 
     /// Encode this framebuffer into a standards-compliant compressed PNG (pure Rust, 0 external crates).
@@ -217,8 +496,8 @@ impl FrameBuffer {
 #[must_use]
 pub fn plot_x_bounds(width: u32) -> (i32, i32) {
     let w = width as i32;
-    let pad_left = 56;
-    let pad_right = 24;
+    let pad_left = 68;
+    let pad_right = 76;
     let plot_w = (w - pad_left - pad_right).max(64);
     (pad_left, plot_w)
 }
@@ -289,24 +568,26 @@ pub fn render_instrument(
         return Err(CoreError::Render("invalid scale bounds".to_owned()));
     }
 
-    let lut = PaletteLut::build(config.palette);
+    let lut = PaletteLut::cached(config.palette);
     let mut fb = FrameBuffer::new(config.width, config.height, tokens::CHASSIS);
     let w = config.width as i32;
     let h = config.height as i32;
 
-    // Layout geometry: edge-to-edge plot + narrow 10px right colorbar legend, zero sidebars.
-    let status_h = 28;
-    let legend_w = 10;
+    // Studio-metrology layout geometry: balanced 1D optical cavity + deep 2D waterfall + calibrated right colorbar.
+    let status_h = 38;
     let (plot_x, plot_w) = plot_x_bounds(config.width);
-    let legend_x = plot_x + plot_w + 6;
-    let trace_y = status_h + 6;
-    let trace_h = ((h as f32) * 0.18).round().clamp(84.0, 148.0) as i32;
-    let divider_y = trace_y + trace_h + 4;
+    let trace_y = status_h + 18;
+    let trace_h = ((h as f32) * 0.24).round().clamp(108.0, 210.0) as i32;
+    let divider_y = trace_y + trace_h + 12;
     let wf_y = divider_y + 4;
-    let footer_h = 24;
-    let wf_h = (h - wf_y - footer_h).max(64);
+    let footer_h = 30;
+    let csi_strip_h = if config.csi_strip.is_some() { 26 } else { 0 };
+    let wf_h = (h - wf_y - footer_h - csi_strip_h).max(64);
+    let cbar_x = plot_x + plot_w + 14;
+    let cbar_w = 14;
 
-    // Filter sweeps/gaps up to freeze horizon if frozen.
+    // Filter sweeps/gaps up to active horizon (`freeze_at_ms` takes precedence over `playhead_ms`).
+    let horizon_ms = config.freeze_at_ms.or(config.playhead_ms);
     let mut sweeps: Vec<&SweepRow> = Vec::new();
     let mut gaps = Vec::new();
     let mut min_t_ns: Option<u64> = None;
@@ -316,8 +597,8 @@ pub fn render_instrument(
         match entry {
             TimelineEntry::Sweep(row) => {
                 let t_ns = row.timestamp().monotonic.as_ns();
-                if let Some(f_ms) = config.freeze_at_ms {
-                    if t_ns > f_ms.saturating_mul(1_000_000) {
+                if let Some(h_ms) = horizon_ms {
+                    if t_ns > h_ms.saturating_mul(1_000_000) {
                         continue;
                     }
                 }
@@ -326,9 +607,9 @@ pub fn render_instrument(
                 sweeps.push(row);
             }
             TimelineEntry::Gap(gap) => {
-                if let Some(f_ms) = config.freeze_at_ms {
-                    let f_ns = f_ms.saturating_mul(1_000_000);
-                    if gap.start().as_ns() >= f_ns {
+                if let Some(h_ms) = horizon_ms {
+                    let h_ns = h_ms.saturating_mul(1_000_000);
+                    if gap.start().as_ns() >= h_ns {
                         continue;
                     }
                 }
@@ -341,34 +622,55 @@ pub fn render_instrument(
     }
 
     let t_start_ns = min_t_ns.unwrap_or(0);
-    let t_end_ns = config
-        .freeze_at_ms
+    let t_end_ns = horizon_ms
         .map_or(max_t_ns, |ms| max_t_ns.max(ms.saturating_mul(1_000_000)))
         .max(t_start_ns + 1_000_000);
     let t_span_ns = (t_end_ns - t_start_ns).max(1);
 
-    // Palette-matched surface colors (strictly achromatic in Mono mode).
-    let (floor_color, underfill_color, gap_bg, gap_hatch, grid_color, accent, env_color) =
-        match config.palette {
-            PaletteKind::RadioLight => (
-                tokens::PLOT_FLOOR,
-                Rgb8::new(0x0A, 0x19, 0x28),
-                tokens::GAP_BG,
-                tokens::GAP_HATCH,
-                tokens::PLOT_GRID,
-                tokens::AMBER_ACCENT,
-                tokens::TRACE_ENVELOPE,
-            ),
-            PaletteKind::Mono => (
-                Rgb8::new(0x0A, 0x0A, 0x0A),
-                Rgb8::new(0x18, 0x18, 0x18),
-                Rgb8::new(0x25, 0x25, 0x25),
-                Rgb8::new(0x3D, 0x3D, 0x3D),
-                Rgb8::new(0x26, 0x26, 0x26),
-                tokens::TEXT_PRIMARY,
-                tokens::TRACE_ENVELOPE_MONO,
-            ),
-        };
+    // Palette-matched surface & instrumentation tokens (strictly achromatic in Mono mode).
+    let (
+        floor_color,
+        bezel_color,
+        gap_bg,
+        gap_hatch,
+        gap_rule,
+        grid_color,
+        accent,
+        env_color,
+        max_hold_color,
+        prov_fill,
+        prov_border,
+        frozen_fill,
+    ) = match config.palette {
+        PaletteKind::RadioLight => (
+            tokens::PLOT_FLOOR,
+            Rgb8::new(0x28, 0x31, 0x3E),
+            Rgb8::new(0x20, 0x24, 0x2B),
+            Rgb8::new(0x34, 0x3B, 0x47),
+            Rgb8::new(0x4A, 0x54, 0x64),
+            Rgb8::new(0x23, 0x30, 0x42),
+            tokens::AMBER_ACCENT,
+            tokens::TRACE_ENVELOPE,
+            Rgb8::new(0x7C, 0xB8, 0xCE),
+            Rgb8::new(0x18, 0x28, 0x36),
+            Rgb8::new(0x36, 0x57, 0x70),
+            Rgb8::new(0x30, 0x24, 0x12),
+        ),
+        PaletteKind::Mono => (
+            Rgb8::new(0x09, 0x09, 0x09),
+            Rgb8::new(0x32, 0x32, 0x32),
+            Rgb8::new(0x22, 0x22, 0x22),
+            Rgb8::new(0x38, 0x38, 0x38),
+            Rgb8::new(0x52, 0x52, 0x52),
+            Rgb8::new(0x28, 0x28, 0x28),
+            tokens::TEXT_PRIMARY,
+            tokens::TRACE_ENVELOPE_MONO,
+            Rgb8::new(0xA6, 0xA6, 0xA6),
+            Rgb8::new(0x24, 0x24, 0x24),
+            Rgb8::new(0x50, 0x50, 0x50),
+            Rgb8::new(0x2E, 0x2E, 0x2E),
+        ),
+    };
 
     // Resolve active zoomed frequency window (or full sweep range).
     let active_range = sweeps.first().map(|first| {
@@ -403,12 +705,27 @@ pub fn render_instrument(
         (start, end)
     };
 
-    // Draw top status strip.
-    fb.fill_rect(0, 0, w, status_h, tokens::BAR_BG);
-    fb.hline(0, w - 1, status_h - 1, tokens::HAIRLINE);
+    // Fast sampled median noise floor for colorbar caret & subtle reference cue.
+    let median_floor_db = estimate_median_floor_db(&sweeps);
 
-    let mode_word = if config.freeze_at_ms.is_some() {
+    // -------------------------------------------------------------------------
+    // 1. TOP ANODIZED CHROME BAR (38 px)
+    // -------------------------------------------------------------------------
+    for y in 0..status_h {
+        let t = (y as f32) / ((status_h - 1).max(1) as f32);
+        let r = (28.0 - 7.0 * t).round() as u8;
+        let g = (33.0 - 8.0 * t).round() as u8;
+        let b = (40.0 - 9.0 * t).round() as u8;
+        fb.hline(0, w - 1, y, Rgb8::new(r, g, b));
+    }
+    fb.hline(0, w - 1, 0, Rgb8::new(0x2A, 0x32, 0x3F)); // subtle 1px top specular bevel
+    fb.hline(0, w - 1, status_h - 1, bezel_color);
+
+    let is_frozen = config.freeze_at_ms.is_some();
+    let mode_word = if is_frozen {
         "FROZEN"
+    } else if timeline.source() == SourceKind::Live {
+        "LIVE-RUN"
     } else {
         "REPLAY"
     };
@@ -417,46 +734,284 @@ pub fn render_instrument(
         ((e - s) as f32) / (plot_w as f32)
     });
     let scale_tag = if config.scale.locked { "LOCK" } else { "AUTO" };
-    let status_text = format!(
-        "{} | {} | {} | DET:{} ({:.2} b/px) | {} {:.0}..{:.0} | GAPS:{} | {}",
-        timeline.source().badge(),
-        mode_word,
-        timeline.calibration().power_unit().display_label(),
-        config.detector.as_label(),
-        bins_per_px,
-        scale_tag,
-        config.scale.min_db,
-        config.scale.max_db,
-        gaps.len(),
-        config.palette.as_label(),
-    );
-    fb.draw_text(10, 10, &status_text, tokens::TEXT_PRIMARY);
 
-    // Draw 1D trace cavity and reference dB gridlines.
-    fb.fill_rect(plot_x, trace_y, plot_w, trace_h, floor_color);
-    for step in 0..=4 {
-        let frac = (step as f32) / 4.0;
-        let gy = trace_y + ((1.0 - frac) * ((trace_h - 1) as f32)).round() as i32;
-        fb.hline(plot_x, plot_x + plot_w - 1, gy, grid_color);
-        let db_val = config.scale.min_db + frac * (config.scale.max_db - config.scale.min_db);
-        let lbl = format!("{db_val:>5.0}");
-        fb.draw_text(
-            8,
-            (gy - 3).clamp(trace_y, trace_y + trace_h - 8),
-            &lbl,
+    let mut cur_x = 14.0_f32;
+    let pill_y = 8;
+    let pill_h = 22;
+
+    if w >= 960 {
+        fb.draw_text_aa(cur_x, 13.0, "SEEFI", 11.5, 1.5, tokens::TEXT_PRIMARY, 0.96);
+        cur_x += measure_text("SEEFI", 11.5) + 10.0;
+        fb.vline_alpha(cur_x as i32, 11, 27, tokens::TEXT_MUTED, 0.30);
+        cur_x += 11.0;
+    }
+
+    // Provenance pill (SYNTHETIC / REPLAY / LIVE)
+    let prov_label = timeline.source().badge();
+    let prov_tw = measure_text(prov_label, 10.0);
+    let prov_pw = (prov_tw + 16.0).round() as i32;
+    let (p_fill, p_border, p_text) = if timeline.source() == SourceKind::Live {
+        (frozen_fill, accent, accent)
+    } else {
+        (prov_fill, prov_border, tokens::TEXT_PRIMARY)
+    };
+    fb.fill_rounded_rect_aa(
+        cur_x as i32,
+        pill_y,
+        prov_pw,
+        pill_h,
+        4.5,
+        p_fill,
+        0.95,
+        Some((p_border, 0.90)),
+    );
+    fb.draw_text_aa(cur_x + 8.0, 14.0, prov_label, 10.0, 1.25, p_text, 0.98);
+    cur_x += (prov_pw as f32) + 8.0;
+
+    // Mode pill (REPLAY / LIVE-RUN / FROZEN)
+    let mode_tw = measure_text(mode_word, 10.0);
+    let mode_extra = if is_frozen { 12.0 } else { 0.0 };
+    let mode_pw = (mode_tw + 16.0 + mode_extra).round() as i32;
+    let (m_fill, m_border, m_text) = if is_frozen {
+        (frozen_fill, accent, accent)
+    } else {
+        (Rgb8::new(0x1C, 0x22, 0x2B), bezel_color, tokens::TEXT_MUTED)
+    };
+    fb.fill_rounded_rect_aa(
+        cur_x as i32,
+        pill_y,
+        mode_pw,
+        pill_h,
+        4.5,
+        m_fill,
+        0.95,
+        Some((m_border, 0.90)),
+    );
+    if is_frozen {
+        // Minimal pause bars icon inside FROZEN pill
+        let ix = (cur_x as i32) + 8;
+        fb.fill_rect(ix, 14, 2, 10, accent);
+        fb.fill_rect(ix + 4, 14, 2, 10, accent);
+    }
+    fb.draw_text_aa(
+        cur_x + 8.0 + mode_extra,
+        14.0,
+        mode_word,
+        10.0,
+        1.25,
+        m_text,
+        0.98,
+    );
+    cur_x += (mode_pw as f32) + 12.0;
+
+    // Inline metrological telemetry (adaptive density for 800px vs 1440px)
+    let telemetry = if w >= 1120 {
+        format!(
+            "{}  ·  {} ({:.2} b/px)  ·  {} {:.0}..{:.0} dB  ·  GAPS {}  ·  {}",
+            timeline.calibration().power_unit().display_label(),
+            config.detector.as_label(),
+            bins_per_px,
+            scale_tag,
+            config.scale.min_db,
+            config.scale.max_db,
+            gaps.len(),
+            config.palette.as_label(),
+        )
+    } else {
+        format!(
+            "{} · {} · {:.0}..{:.0} · GAPS {}",
+            timeline.calibration().power_unit().display_label(),
+            config.detector.as_label(),
+            config.scale.min_db,
+            config.scale.max_db,
+            gaps.len(),
+        )
+    };
+    let tel_h = if w >= 1120 { 10.5 } else { 9.5 };
+    let tel_w = measure_text(&telemetry, tel_h);
+
+    // Right-aligned tactile rounded control pills: [SPACE] FREEZE/RESUME + [?] HELP
+    let freeze_btn = if is_frozen {
+        "[SPACE] RESUME"
+    } else {
+        "[SPACE] FREEZE"
+    };
+    let help_btn = "[?] HELP";
+    let btn_h_px = 9.5_f32;
+    let help_pw = (measure_text(help_btn, btn_h_px) + 16.0).round() as i32;
+    let freeze_pw = (measure_text(freeze_btn, btn_h_px) + 16.0).round() as i32;
+    let help_x = w - 12 - help_pw;
+    let freeze_x = help_x - 8 - freeze_pw;
+
+    if (cur_x + tel_w + 14.0) < (freeze_x as f32) {
+        fb.draw_text_aa(
+            cur_x,
+            13.8,
+            &telemetry,
+            tel_h,
+            1.15,
             tokens::TEXT_MUTED,
+            0.96,
         );
     }
 
-    // Draw active 1D frequency trace (latest sweep at horizon) with subtle optical underfill,
-    // M4 [min, max] spread bar, and crisp contour.
+    if freeze_x > (cur_x as i32) + 8 {
+        let (f_fill, f_border, f_txt) = if is_frozen {
+            (frozen_fill, accent, accent)
+        } else {
+            (
+                Rgb8::new(0x1E, 0x24, 0x2E),
+                Rgb8::new(0x36, 0x41, 0x52),
+                tokens::TEXT_PRIMARY,
+            )
+        };
+        fb.fill_rounded_rect_aa(
+            freeze_x,
+            pill_y,
+            freeze_pw,
+            pill_h,
+            4.5,
+            f_fill,
+            0.95,
+            Some((f_border, 0.90)),
+        );
+        fb.draw_text_aa(
+            (freeze_x as f32) + 8.0,
+            14.2,
+            freeze_btn,
+            btn_h_px,
+            1.15,
+            f_txt,
+            0.96,
+        );
+
+        let (h_fill, h_border, h_txt) = if config.show_help_overlay {
+            (frozen_fill, accent, accent)
+        } else {
+            (Rgb8::new(0x1B, 0x20, 0x29), bezel_color, tokens::TEXT_MUTED)
+        };
+        fb.fill_rounded_rect_aa(
+            help_x,
+            pill_y,
+            help_pw,
+            pill_h,
+            4.5,
+            h_fill,
+            0.95,
+            Some((h_border, 0.90)),
+        );
+        fb.draw_text_aa(
+            (help_x as f32) + 8.0,
+            14.2,
+            help_btn,
+            btn_h_px,
+            1.15,
+            h_txt,
+            0.95,
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. 1D FREQUENCY SPECTRUM OPTICAL CAVITY
+    // -------------------------------------------------------------------------
+    fb.fill_rect(plot_x, trace_y, plot_w, trace_h, floor_color);
+
+    // Subtle horizontal dB graticule + exterior left ticks + right-aligned tabular labels
+    let major_x_divs: usize = if w >= 1000 { 8 } else { 4 };
+    for step in 0..=4 {
+        let frac = (step as f32) / 4.0;
+        let gy = trace_y + ((1.0 - frac) * ((trace_h - 1) as f32)).round() as i32;
+        if step > 0 && step < 4 {
+            fb.hline_dashed_alpha(plot_x + 1, plot_x + plot_w - 2, gy, 3, 4, grid_color, 0.80);
+        }
+        // Crisp 4px exterior tick
+        fb.hline(plot_x - 5, plot_x - 1, gy, tokens::TEXT_MUTED);
+        let db_val = config.scale.min_db + frac * (config.scale.max_db - config.scale.min_db);
+        let lbl = format!("{db_val:.0}");
+        fb.draw_text_right_aa(
+            (plot_x - 9) as f32,
+            (gy as f32 - 5.0).clamp(trace_y as f32, (trace_y + trace_h - 11) as f32),
+            &lbl,
+            10.0,
+            1.15,
+            tokens::TEXT_MUTED,
+            0.92,
+        );
+    }
+    // Subtle unit micro-header above the left dB axis
+    let short_unit = match timeline.calibration().power_unit() {
+        crate::units::PowerUnit::CalibratedDbm => "dBm",
+        crate::units::PowerUnit::UncalibratedDbfsRel => "dBFS",
+    };
+    fb.draw_text_right_aa(
+        (plot_x - 9) as f32,
+        (trace_y - 14) as f32,
+        short_unit,
+        8.5,
+        1.05,
+        tokens::TEXT_MUTED,
+        0.78,
+    );
+
+    // Subtle vertical MHz guide hairlines inside 1D cavity (aligned identically with footer ticks)
+    for step in 1..major_x_divs {
+        let frac = (step as f64) / (major_x_divs as f64);
+        let fx = plot_x + (frac * ((plot_w - 1) as f64)).round() as i32;
+        fb.vline_alpha(fx, trace_y + 1, trace_y + trace_h - 2, grid_color, 0.48);
+    }
+
+    // Compute honest derived Max-Hold in bin space across visible sweeps (O(N_bins) cache-friendly),
+    // then map once into pixel columns for fast Gate G2 performance.
+    let plot_w_us = plot_w as usize;
+    let mut max_hold_db = vec![f32::NEG_INFINITY; plot_w_us];
+    if sweeps.len() >= 2
+        && let Some(first_row) = sweeps.first()
+    {
+        let (ws, we) = bin_window(first_row);
+        let n_vis = we.saturating_sub(ws);
+        if n_vis > 0 {
+            let mut max_hold_bins = vec![f32::NEG_INFINITY; n_vis];
+            let stride = (sweeps.len() / 96).max(1);
+            for (idx, row) in sweeps.iter().enumerate() {
+                if idx % stride != 0 && idx + 1 != sweeps.len() {
+                    continue;
+                }
+                let bins = row.bins();
+                if we <= bins.len() {
+                    for (dst, &s) in max_hold_bins.iter_mut().zip(&bins[ws..we]) {
+                        if let Some(v) = s.as_finite_db()
+                            && v > *dst
+                        {
+                            *dst = v;
+                        }
+                    }
+                }
+            }
+            for (px, slot) in max_hold_db.iter_mut().enumerate().take(plot_w_us) {
+                let (b0, b1) = pixel_bin_range(px, plot_w_us, n_vis);
+                let mut m = f32::NEG_INFINITY;
+                for &v in &max_hold_bins[b0..b1] {
+                    if v > m {
+                        m = v;
+                    }
+                }
+                *slot = m;
+            }
+        }
+    }
+
+    // Draw 1D live spectrum trace: smooth vertical optical underfill, M4 spread, Max-Hold whisper,
+    // and anti-aliased SDF capsule live contour.
     let trace_bottom = trace_y + trace_h - 1;
+    let mut live_y_per_px: Vec<Option<(f32, f32, bool)>> = vec![None; plot_w_us];
+
     if let Some(latest) = sweeps.last() {
         let (ws, we) = bin_window(latest);
         let visible_bins = &latest.bins()[ws..we];
-        let mut prev_y: Option<i32> = None;
-        for px in 0..plot_w {
-            let (b0, b1) = pixel_bin_range(px as usize, plot_w as usize, visible_bins.len());
+
+        // Pass 1: optical gradient underfill + M4 [min, max] envelope + whisper fill
+        for (px, slot) in live_y_per_px.iter_mut().enumerate().take(plot_w_us) {
+            let (b0, b1) = pixel_bin_range(px, plot_w_us, visible_bins.len());
             let slice = &visible_bins[b0..b1];
             let mut min_v = f32::INFINITY;
             let mut max_v = f32::NEG_INFINITY;
@@ -471,43 +1026,142 @@ pub fn render_instrument(
                 }
             }
             if max_v.is_finite() && min_v.is_finite() {
-                let y_max = db_to_y(max_v, config.scale, trace_y, trace_h);
-                let y_min = db_to_y(min_v, config.scale, trace_y, trace_h);
-                if y_min < trace_bottom {
-                    fb.vline(plot_x + px, y_min, trace_bottom, underfill_color);
-                }
-                if y_min > y_max {
-                    fb.vline(plot_x + px, y_max, y_min, env_color);
-                }
+                let y_max_f = db_to_y_f32(max_v, config.scale, trace_y, trace_h);
+                let y_max_i = y_max_f.round() as i32;
+                let y_min_i = db_to_y_f32(min_v, config.scale, trace_y, trace_h).round() as i32;
                 let v_norm = normalize_db(max_v, config.scale);
+                let base_col = lut.sample((v_norm + 0.08).min(1.0));
+                let x_px = plot_x + (px as i32);
+
+                // Subtle Max-Hold vertical whisper tint strictly between max_hold and live
+                let mh = max_hold_db[px];
+                if mh.is_finite() && mh > max_v + 0.8 {
+                    let y_mh = db_to_y_f32(mh, config.scale, trace_y, trace_h).round() as i32;
+                    let top_mh = y_mh.max(trace_y + 1);
+                    let bot_mh = y_max_i.min(trace_bottom);
+                    for py in top_mh..bot_mh {
+                        fb.blend_px(x_px, py, max_hold_color, 0.065);
+                    }
+                }
+
+                // Smooth vertical optical gradient underfill beneath live trace (x^1.5 fast sqrt)
+                let inv_col_h = 1.0 / ((trace_bottom - y_min_i).max(1) as f32);
+                let start_y = y_min_i.max(trace_y + 1);
+                let energy_scale = 0.45 + 0.55 * v_norm;
+                for py in start_y..trace_bottom {
+                    let rem = (1.0 - ((py - y_min_i) as f32) * inv_col_h).clamp(0.0, 1.0);
+                    let a = (0.30 * rem * rem.sqrt() + 0.025) * energy_scale;
+                    fb.blend_px(x_px, py, base_col, a);
+                }
+
+                // M4 [min, max] spread column when multiple bins map onto one pixel
+                if y_min_i > y_max_i {
+                    fb.vline_alpha(x_px, y_max_i, y_min_i, env_color, 0.85);
+                }
+                if clipped {
+                    fb.fill_rect(x_px, trace_y + 1, 1, 4, tokens::CLIPPED_PEAK);
+                }
+                *slot = Some((y_max_f, v_norm, clipped));
+            }
+        }
+
+        // Pass 2: anti-aliased Max-Hold whisper polyline (honest memory of pre-hop & burst peaks)
+        if sweeps.len() >= 2 {
+            let mut prev_mh: Option<(f32, f32)> = None;
+            for (px, &mh) in max_hold_db.iter().enumerate().take(plot_w_us) {
+                if mh.is_finite() {
+                    let x = (plot_x as f32) + (px as f32) + 0.5;
+                    let y = db_to_y_f32(mh, config.scale, trace_y, trace_h);
+                    if let Some((px0, py0)) = prev_mh {
+                        fb.draw_line_aa(px0, py0, x, y, 1.05, max_hold_color, 0.44);
+                    }
+                    prev_mh = Some((x, y));
+                } else {
+                    prev_mh = None;
+                }
+            }
+        }
+
+        // Pass 3: crisp anti-aliased SDF capsule live 1D spectrum contour
+        let mut prev_live: Option<(f32, f32)> = None;
+        for (px, item) in live_y_per_px.iter().enumerate().take(plot_w_us) {
+            if let Some((y_f, v_norm, clipped)) = *item {
+                let x = (plot_x as f32) + (px as f32) + 0.5;
                 let contour_c = if clipped {
                     tokens::CLIPPED_PEAK
                 } else {
                     lut.sample((v_norm + 0.16).min(1.0))
                 };
-                if let Some(py) = prev_y {
-                    fb.vline(plot_x + px, py, y_max, contour_c);
+                if let Some((px0, py0)) = prev_live {
+                    fb.draw_line_aa(px0, py0, x, y_f, 1.75, contour_c, 0.98);
+                    if v_norm > 0.65 && !clipped {
+                        fb.draw_line_aa(px0, py0, x, y_f, 0.85, tokens::CLIPPED_PEAK, 0.30);
+                    }
                 } else {
-                    fb.set_px(plot_x + px, y_max, contour_c);
+                    fb.fill_circle_aa(x, y_f, 0.9, contour_c, 0.98);
                 }
-                if clipped {
-                    fb.fill_rect(plot_x + px, trace_y, 1, 3, tokens::CLIPPED_PEAK);
-                }
-                prev_y = Some(y_max);
+                prev_live = Some((x, y_f));
             } else {
-                prev_y = None;
+                prev_live = None;
             }
         }
     }
 
-    // Divider hairline between 1D trace and 2D waterfall.
-    fb.hline(plot_x, plot_x + plot_w - 1, divider_y, tokens::HAIRLINE);
+    // Subtle recessed 1px bezel around 1D optical cavity
+    fb.stroke_rect(
+        plot_x - 1,
+        trace_y - 1,
+        plot_w + 2,
+        trace_h + 2,
+        bezel_color,
+    );
 
-    // Draw 2D time-faithful waterfall with packed RGB byte-row caching + `copy_from_slice`
-    // so repeated vertical rows blit at memcpy speed without per-pixel bounds checks.
+    // Compact top-left trace legend pill (LIVE + MAX-HOLD) inside 1D cavity
+    if plot_w >= 260 {
+        let leg_w = if sweeps.len() >= 2 { 132 } else { 54 };
+        let leg_x = plot_x + 8;
+        let leg_y = trace_y + 7;
+        fb.fill_rounded_rect_aa(
+            leg_x,
+            leg_y,
+            leg_w,
+            18,
+            3.5,
+            Rgb8::new(0x0B, 0x10, 0x18),
+            0.78,
+            Some((bezel_color, 0.65)),
+        );
+        let live_sw = lut.sample(0.76);
+        fb.hline(leg_x + 7, leg_x + 15, leg_y + 9, live_sw);
+        fb.hline(leg_x + 7, leg_x + 15, leg_y + 10, live_sw);
+        fb.draw_text_aa(
+            (leg_x + 20) as f32,
+            (leg_y + 5) as f32,
+            "LIVE",
+            8.5,
+            1.1,
+            tokens::TEXT_PRIMARY,
+            0.90,
+        );
+        if sweeps.len() >= 2 {
+            fb.hline_alpha(leg_x + 56, leg_x + 64, leg_y + 9, max_hold_color, 0.72);
+            fb.draw_text_aa(
+                (leg_x + 69) as f32,
+                (leg_y + 5) as f32,
+                "MAX-HOLD",
+                8.5,
+                1.05,
+                max_hold_color,
+                0.85,
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. 2D TIME-FAITHFUL WATERFALL (packed byte-row memcpy cache)
+    // -------------------------------------------------------------------------
     let cadence_ns = estimate_cadence_ns(&sweeps).max(1_000_000);
     let max_row_hold_ns = cadence_ns.saturating_mul(2);
-    let plot_w_us = plot_w as usize;
     let row_byte_len = plot_w_us * 3;
     let mut cached_sweep_ptr: usize = 0;
     let mut cached_row_bytes = vec![0u8; row_byte_len];
@@ -524,11 +1178,8 @@ pub fn render_instrument(
             .find(|g| row_t_ns >= g.start().as_ns() && row_t_ns < g.end().as_ns());
         if active_gap.is_some() {
             for px in 0..plot_w_us {
-                let c = if ((px as i32 + py) % 8) == 0 {
-                    gap_hatch
-                } else {
-                    gap_bg
-                };
+                let phase = ((px as i32) + py).rem_euclid(10);
+                let c = if phase == 0 { gap_hatch } else { gap_bg };
                 let o = px * 3;
                 gap_row_bytes[o] = c.r;
                 gap_row_bytes[o + 1] = c.g;
@@ -543,13 +1194,24 @@ pub fn render_instrument(
             if ptr_id != cached_sweep_ptr {
                 let (ws, we) = bin_window(sweep);
                 let visible_bins = &sweep.bins()[ws..we];
+                let n_vis = visible_bins.len();
+                let inv_span_db = 1.0 / (config.scale.max_db - config.scale.min_db);
+                let min_db = config.scale.min_db;
+                let lut_entries = lut.entries();
                 for px in 0..plot_w_us {
-                    let (b0, b1) = pixel_bin_range(px, plot_w_us, visible_bins.len());
-                    let reduced = config.detector.reduce(&visible_bins[b0..b1]);
+                    let (b0, b1) = pixel_bin_range(px, plot_w_us, n_vis);
+                    let reduced = if b1 == b0 + 1 {
+                        visible_bins[b0]
+                    } else {
+                        config.detector.reduce(&visible_bins[b0..b1])
+                    };
                     let c = match reduced {
                         BinSample::Missing => tokens::MISSING_BIN,
                         BinSample::Clipped(_) => tokens::CLIPPED_PEAK,
-                        BinSample::Value(db) => lut.sample(normalize_db(db, config.scale)),
+                        BinSample::Value(db) => {
+                            let v = ((db - min_db) * inv_span_db).clamp(0.0, 1.0);
+                            lut_entries[((v * 255.0).round() as usize).min(255)]
+                        }
                     };
                     let o = px * 3;
                     cached_row_bytes[o] = c.r;
@@ -561,11 +1223,8 @@ pub fn render_instrument(
             dst_slice.copy_from_slice(&cached_row_bytes);
         } else {
             for px in 0..plot_w_us {
-                let c = if ((px as i32 + py) % 8) == 0 {
-                    gap_hatch
-                } else {
-                    gap_bg
-                };
+                let phase = ((px as i32) + py).rem_euclid(10);
+                let c = if phase == 0 { gap_hatch } else { gap_bg };
                 let o = px * 3;
                 gap_row_bytes[o] = c.r;
                 gap_row_bytes[o + 1] = c.g;
@@ -575,39 +1234,21 @@ pub fn render_instrument(
         }
     }
 
-    // Value-tied vertical colorbar legend aligned to the 1D trace height (so dB ticks on left
-    // match the exact top-to-bottom luminance gradient!) plus a hairline border.
-    for dy in 0..trace_h {
-        let v = 1.0 - (dy as f32) / ((trace_h - 1).max(1) as f32);
-        let c = lut.sample(v);
-        fb.hline(legend_x, legend_x + legend_w - 1, trace_y + dy, c);
+    // Subtle translucent vertical MHz alignment hairlines over waterfall
+    let wf_guide_c = match config.palette {
+        PaletteKind::RadioLight => Rgb8::new(0x9A, 0xB4, 0xCC),
+        PaletteKind::Mono => Rgb8::new(0xA0, 0xA0, 0xA0),
+    };
+    for step in 1..major_x_divs {
+        let frac = (step as f64) / (major_x_divs as f64);
+        let fx = plot_x + (frac * ((plot_w - 1) as f64)).round() as i32;
+        fb.vline_alpha(fx, wf_y, wf_y + wf_h - 1, wf_guide_c, 0.085);
     }
-    fb.hline(
-        legend_x - 1,
-        legend_x + legend_w,
-        trace_y - 1,
-        tokens::HAIRLINE,
-    );
-    fb.hline(
-        legend_x - 1,
-        legend_x + legend_w,
-        trace_y + trace_h,
-        tokens::HAIRLINE,
-    );
-    fb.vline(
-        legend_x - 1,
-        trace_y - 1,
-        trace_y + trace_h,
-        tokens::HAIRLINE,
-    );
-    fb.vline(
-        legend_x + legend_w,
-        trace_y - 1,
-        trace_y + trace_h,
-        tokens::HAIRLINE,
-    );
 
-    // Inline left-aligned labels on explicit gap bands when tall enough (>= 12 px).
+    // Crisp recessed bezel around 2D waterfall
+    fb.stroke_rect(plot_x - 1, wf_y - 1, plot_w + 2, wf_h + 2, bezel_color);
+
+    // Explicit gap boundary rules, warm-amber left gutter markers, and glass-dark gap pills
     for gap in &gaps {
         let y_top = time_to_wf_y(
             gap.end().as_ns().min(t_end_ns),
@@ -623,147 +1264,472 @@ pub fn render_instrument(
             wf_y,
             wf_h,
         );
-        let band_h = y_bot - y_top;
-        fb.fill_rect(plot_x - 6, y_top, 4, band_h.max(2), accent);
-        if band_h >= 12 {
+        let band_h = (y_bot - y_top).max(2);
+        fb.hline(plot_x, plot_x + plot_w - 1, y_top, gap_rule);
+        fb.hline(
+            plot_x,
+            plot_x + plot_w - 1,
+            y_bot.min(wf_y + wf_h - 1),
+            gap_rule,
+        );
+        fb.fill_rect(plot_x - 7, y_top, 3, band_h, accent);
+
+        if band_h >= 18 {
             let dur_s = (gap.duration_ns() as f64) / 1_000_000_000.0;
             let label = format!(
-                "GAP  {dur_s:.2} s  {}  (NO SAMPLES)",
+                "GAP  ·  {dur_s:.2} s  ·  {}  ·  NO SAMPLES",
                 gap.reason().as_label()
             );
-            let label_y = y_top + (band_h - 7) / 2;
-            fb.draw_text(plot_x + 10, label_y, &label, tokens::TEXT_PRIMARY);
-        }
-    }
-
-    // Left time-axis ticks along waterfall.
-    for step in 0..=4 {
-        let frac = (step as f64) / 4.0;
-        let ty = wf_y + (frac * ((wf_h - 1) as f64)).round() as i32;
-        let t_s = (t_end_ns.saturating_sub((frac * (t_span_ns as f64)).round() as u64) as f64)
-            / 1_000_000_000.0;
-        let lbl = format!("{t_s:>5.1}s");
-        fb.draw_text(
-            6,
-            (ty - 3).clamp(wf_y, wf_y + wf_h - 8),
-            &lbl,
-            tokens::TEXT_MUTED,
-        );
-    }
-
-    // Footer frequency axis ticks (tracks active zoomed range).
-    let footer_y = wf_y + wf_h;
-    fb.fill_rect(0, footer_y, w, footer_h, tokens::BAR_BG);
-    fb.hline(0, w - 1, footer_y, tokens::HAIRLINE);
-    if let (Some(first), Some(view)) = (sweeps.first(), active_range) {
-        let lo = view.low().as_hz();
-        let span = view.span().as_hz();
-        let full_lo = first.range().low().as_hz();
-        for step in 0..=4 {
-            let frac = (step as f64) / 4.0;
-            let fx = plot_x + (frac * ((plot_w - 1) as f64)).round() as i32;
-            fb.vline(fx, footer_y, footer_y + 4, tokens::TEXT_MUTED);
-            let mhz = ((lo as f64) + frac * (span as f64)) / 1_000_000.0;
-            let lbl = format!("{mhz:.1} MHz");
-            let lx = (fx - (lbl.len() as i32 * 3)).clamp(plot_x, w - (lbl.len() as i32 * 6) - 4);
-            fb.draw_text(lx, footer_y + 8, &lbl, tokens::TEXT_MUTED);
-        }
-
-        // Shared pixel-locked hairline crosshair cursor + compact tabular readout pill.
-        if let Some(cur_hz) = config.cursor_freq_hz {
-            if view.contains(Hz::from_hz(cur_hz)) {
-                let frac = ((cur_hz - lo) as f64) / (span.max(1) as f64);
-                let cx = plot_x + (frac * ((plot_w - 1) as f64)).round() as i32;
-                fb.vline(cx, trace_y, wf_y + wf_h - 1, accent);
-
-                let bin_idx = (((cur_hz.saturating_sub(full_lo)) as f64)
-                    / (first.bin_width().as_hz().max(1) as f64))
-                    .round() as usize;
-                let level_str = sweeps
-                    .last()
-                    .and_then(|s| s.bins().get(bin_idx))
-                    .and_then(|b| b.as_finite_db())
-                    .map_or_else(|| "MISSING".to_owned(), |v| format!("{v:.2}"));
-                let readout = format!(
-                    "CUR {:.3} MHz | t={:.2}s | {} {}",
-                    (cur_hz as f64) / 1_000_000.0,
-                    (t_end_ns as f64) / 1_000_000_000.0,
-                    level_str,
-                    timeline.calibration().power_unit().display_label(),
+            let txt_h = 9.5_f32;
+            let tw = measure_text(&label, txt_h);
+            let pill_w = (tw + 24.0).round() as i32;
+            let gp_h = 19;
+            let gx = plot_x + 12;
+            let gy = y_top + (band_h - gp_h) / 2;
+            if gx + pill_w < plot_x + plot_w - 8 {
+                fb.fill_rounded_rect_aa(
+                    gx,
+                    gy,
+                    pill_w,
+                    gp_h,
+                    4.0,
+                    Rgb8::new(0x13, 0x17, 0x1E),
+                    0.92,
+                    Some((gap_rule, 0.90)),
                 );
-                let pill_w = (readout.len() as i32) * 6 + 12;
-                let pill_x = if cx + 8 + pill_w < plot_x + plot_w {
-                    cx + 8
-                } else {
-                    (cx - pill_w - 8).max(plot_x + 4)
-                };
-                let pill_y = trace_y + 6;
-                fb.fill_rect(pill_x, pill_y, pill_w, 17, tokens::BAR_BG);
-                fb.hline(pill_x, pill_x + pill_w - 1, pill_y, accent);
-                fb.hline(pill_x, pill_x + pill_w - 1, pill_y + 16, tokens::HAIRLINE);
-                fb.draw_text(pill_x + 6, pill_y + 5, &readout, tokens::TEXT_PRIMARY);
+                fb.fill_rect(gx + 1, gy + 3, 2, gp_h - 6, accent);
+                fb.draw_text_aa(
+                    (gx + 10) as f32,
+                    (gy + 5) as f32,
+                    &label,
+                    txt_h,
+                    1.15,
+                    tokens::TEXT_PRIMARY,
+                    0.95,
+                );
             }
         }
     }
 
-    // Optional keyboard help overlay (hidden by default; triggered by '?' or 'H').
-    if config.show_help_overlay {
-        let lines = [
-            "SEEFI KEYBOARD CONTROLS (? OR H TO CLOSE)",
-            "-----------------------------------------",
-            "SPACE        FREEZE / RESUME REPLAY",
-            "M            TOGGLE RADIO-LIGHT / MONO",
-            "D            TOGGLE DETECTOR PEAK / RMS",
-            "L            TOGGLE SCALE LOCK",
-            "+ / -        ZOOM FREQUENCY SPAN IN / OUT",
-            "LEFT / RIGHT PAN ZOOMED BAND",
-            "[ / ]        SHIFT DISPLAY FLOOR +/- 5 DB",
-            "S            SAVE BIT-EXACT PNG STILL",
-            "R            RESET VIEW & SCALE",
-            "Q / ESC      QUIT",
-        ];
-        let box_w = 276;
-        let box_h = (lines.len() as i32) * 14 + 20;
-        let bx = (w - box_w) / 2;
-        let by = wf_y + ((wf_h - box_h) / 2).max(8);
-        fb.fill_rect(bx, by, box_w, box_h, tokens::BAR_BG);
-        fb.hline(bx, bx + box_w - 1, by, accent);
-        fb.hline(bx, bx + box_w - 1, by + box_h - 1, tokens::HAIRLINE);
-        fb.vline(bx, by, by + box_h - 1, tokens::HAIRLINE);
-        fb.vline(bx + box_w - 1, by, by + box_h - 1, tokens::HAIRLINE);
-        for (idx, line) in lines.iter().enumerate() {
-            let color = if idx == 0 {
-                accent
+    // Left time-axis exterior ticks & right-aligned tabular timestamps
+    let time_divs: usize = if wf_h >= 420 { 4 } else { 3 };
+    for step in 0..=time_divs {
+        let frac = (step as f64) / (time_divs as f64);
+        let ty = wf_y + (frac * ((wf_h - 1) as f64)).round() as i32;
+        fb.hline(plot_x - 5, plot_x - 1, ty, tokens::TEXT_MUTED);
+        let t_s = (t_end_ns.saturating_sub((frac * (t_span_ns as f64)).round() as u64) as f64)
+            / 1_000_000_000.0;
+        let t_rounded = (t_s * 10.0).round() / 10.0;
+        let lbl = format!("{t_rounded:.1}s");
+        fb.draw_text_right_aa(
+            (plot_x - 9) as f32,
+            (ty as f32 - 5.0).clamp(wf_y as f32, (wf_y + wf_h - 11) as f32),
+            &lbl,
+            10.0,
+            1.15,
+            tokens::TEXT_MUTED,
+            0.92,
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. RIGHT-MARGIN CALIBRATED COLORBAR WITH NOISE-FLOOR CARET
+    // -------------------------------------------------------------------------
+    for dy in 0..wf_h {
+        let v = 1.0 - (dy as f32) / ((wf_h - 1).max(1) as f32);
+        let c = lut.sample(v);
+        fb.hline(cbar_x, cbar_x + cbar_w - 1, wf_y + dy, c);
+    }
+    fb.stroke_rect(cbar_x - 1, wf_y - 1, cbar_w + 2, wf_h + 2, bezel_color);
+    fb.draw_text_aa(
+        (cbar_x - 2) as f32,
+        (wf_y - 15) as f32,
+        short_unit,
+        8.5,
+        1.05,
+        tokens::TEXT_MUTED,
+        0.78,
+    );
+
+    for step in 0..=4 {
+        let frac = (step as f32) / 4.0;
+        let cy = wf_y + ((1.0 - frac) * ((wf_h - 1) as f32)).round() as i32;
+        fb.hline(
+            cbar_x + cbar_w + 1,
+            cbar_x + cbar_w + 4,
+            cy,
+            tokens::TEXT_MUTED,
+        );
+        let db_val = config.scale.min_db + frac * (config.scale.max_db - config.scale.min_db);
+        let lbl = format!("{db_val:.0}");
+        fb.draw_text_aa(
+            (cbar_x + cbar_w + 7) as f32,
+            (cy as f32 - 4.8).clamp(wf_y as f32, (wf_y + wf_h - 10) as f32),
+            &lbl,
+            9.5,
+            1.1,
+            tokens::TEXT_MUTED,
+            0.92,
+        );
+    }
+
+    // Measured median noise-floor caret on left edge of colorbar
+    if let Some(floor_db) = median_floor_db {
+        let v = normalize_db(floor_db, config.scale);
+        let fy = wf_y + ((1.0 - v) * ((wf_h - 1) as f32)).round() as i32;
+        let tip_x = cbar_x - 2;
+        for d in 0..=3 {
+            let span_y = 3 - d;
+            fb.vline(tip_x - d, fy - span_y, fy + span_y, tokens::TEXT_PRIMARY);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. FOOTER FREQUENCY AXIS & BAND-SPAN TELEMETRY
+    // -------------------------------------------------------------------------
+    let footer_y = wf_y + wf_h + 1;
+    fb.fill_rect(0, footer_y, w, footer_h, tokens::BAR_BG);
+    fb.hline(0, w - 1, footer_y, bezel_color);
+
+    if let (Some(first), Some(view)) = (sweeps.first(), active_range) {
+        let lo = view.low().as_hz();
+        let span = view.span().as_hz();
+        let full_lo = first.range().low().as_hz();
+
+        // Minor intermediate ticks
+        let minor_divs = major_x_divs * 2;
+        for step in 0..=minor_divs {
+            let frac = (step as f64) / (minor_divs as f64);
+            let fx = plot_x + (frac * ((plot_w - 1) as f64)).round() as i32;
+            let tick_len = if step % 2 == 0 { 5 } else { 3 };
+            let tick_a = if step % 2 == 0 { 0.85 } else { 0.40 };
+            fb.vline_alpha(
+                fx,
+                footer_y + 1,
+                footer_y + tick_len,
+                tokens::TEXT_MUTED,
+                tick_a,
+            );
+        }
+
+        for step in 0..=major_x_divs {
+            let frac = (step as f64) / (major_x_divs as f64);
+            let fx = plot_x + (frac * ((plot_w - 1) as f64)).round() as i32;
+            let mhz = ((lo as f64) + frac * (span as f64)) / 1_000_000.0;
+            let lbl = if step == 0 || step == major_x_divs {
+                format!("{mhz:.1} MHz")
             } else {
-                tokens::TEXT_PRIMARY
+                format!("{mhz:.1}")
             };
-            fb.draw_text(bx + 12, by + 10 + (idx as i32) * 14, line, color);
+            let tw = measure_text(&lbl, 10.0);
+            let lx = ((fx as f32) - tw * 0.5).clamp(plot_x as f32, (plot_x + plot_w) as f32 - tw);
+            fb.draw_text_aa(
+                lx,
+                (footer_y + 11) as f32,
+                &lbl,
+                10.0,
+                1.15,
+                tokens::TEXT_MUTED,
+                0.95,
+            );
+        }
+
+        // Subtle right-margin RBW caption in footer gutter
+        let rbw_khz = (first.bin_width().as_hz() as f64) / 1_000.0;
+        let rbw_lbl = format!("{rbw_khz:.0} kHz");
+        fb.draw_text_right_aa(
+            (w - 10) as f32,
+            (footer_y + 11) as f32,
+            &rbw_lbl,
+            9.0,
+            1.05,
+            tokens::TEXT_MUTED,
+            0.65,
+        );
+
+        // ---------------------------------------------------------------------
+        // 6. SHARED TRANSLUCENT CROSSHAIR, 1D TARGET RETICLE & READOUT CARD
+        // ---------------------------------------------------------------------
+        if let Some(cur_hz) = config.cursor_freq_hz {
+            if view.contains(Hz::from_hz(cur_hz)) {
+                let frac = ((cur_hz - lo) as f64) / (span.max(1) as f64);
+                let cx = plot_x + (frac * ((plot_w - 1) as f64)).round() as i32;
+
+                // Translucent vertical hairline across both 1D cavity and 2D waterfall
+                fb.vline_alpha(cx, trace_y, trace_y + trace_h - 1, accent, 0.72);
+                fb.vline_alpha(cx, wf_y, wf_y + wf_h - 1, accent, 0.62);
+                // Crisp divider & footer anchor pip
+                fb.fill_rect(cx - 1, divider_y - 1, 3, 4, accent);
+                fb.fill_rect(cx - 1, footer_y, 3, 4, accent);
+
+                let bin_idx = (((cur_hz.saturating_sub(full_lo)) as f64)
+                    / (first.bin_width().as_hz().max(1) as f64))
+                    .round() as usize;
+                let cur_db = sweeps
+                    .last()
+                    .and_then(|s| s.bins().get(bin_idx))
+                    .and_then(|b| b.as_finite_db());
+
+                // Precision SDF target reticle snapped onto the 1D live spectrum trace
+                if let Some(db) = cur_db {
+                    let cy_f = db_to_y_f32(db, config.scale, trace_y, trace_h);
+                    let cx_f = (cx as f32) + 0.5;
+                    fb.fill_circle_aa(cx_f, cy_f, 6.2, Rgb8::new(0x05, 0x0A, 0x13), 0.75);
+                    fb.draw_circle_ring_aa(cx_f, cy_f, 5.0, 1.45, accent, 0.98);
+                    fb.fill_circle_aa(cx_f, cy_f, 1.7, tokens::CLIPPED_PEAK, 0.98);
+                }
+
+                // Glass-dark 2-line floating readout card with warm-amber left accent bar
+                let line1 = format!("{:.3} MHz", (cur_hz as f64) / 1_000_000.0);
+                let level_str = cur_db.map_or_else(|| "MISSING".to_owned(), |v| format!("{v:.2}"));
+                let line2 = format!(
+                    "{level_str} {} · t = {:.2} s",
+                    timeline.calibration().power_unit().display_label(),
+                    (t_end_ns as f64) / 1_000_000_000.0,
+                );
+                let w1 = measure_text(&line1, 11.5);
+                let w2 = measure_text(&line2, 9.5);
+                let card_w = (w1.max(w2) + 26.0).round() as i32;
+                let card_h = 40;
+                // Avoid colliding with the top-left LIVE/MAX-HOLD micro-legend
+                let prefer_right = cx + 12 + card_w < plot_x + plot_w - 6;
+                let mut card_x = if prefer_right {
+                    cx + 12
+                } else {
+                    (cx - card_w - 12).max(plot_x + 6)
+                };
+                let card_y = if card_x < plot_x + 148 {
+                    trace_y + 30
+                } else {
+                    trace_y + 8
+                };
+                card_x = card_x.clamp(plot_x + 6, (plot_x + plot_w - card_w - 6).max(plot_x + 6));
+
+                fb.fill_rounded_rect_aa(
+                    card_x,
+                    card_y,
+                    card_w,
+                    card_h,
+                    5.0,
+                    Rgb8::new(0x10, 0x15, 0x1D),
+                    0.91,
+                    Some((Rgb8::new(0x36, 0x43, 0x55), 0.90)),
+                );
+                fb.fill_rect(card_x + 1, card_y + 5, 3, card_h - 10, accent);
+                fb.draw_text_aa(
+                    (card_x + 12) as f32,
+                    (card_y + 7) as f32,
+                    &line1,
+                    11.5,
+                    1.40,
+                    tokens::TEXT_PRIMARY,
+                    0.98,
+                );
+                fb.draw_text_aa(
+                    (card_x + 12) as f32,
+                    (card_y + 23) as f32,
+                    &line2,
+                    9.5,
+                    1.10,
+                    tokens::TEXT_MUTED,
+                    0.95,
+                );
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. OPTIONAL SEPARATE TEXT-ONLY TRACK 2 CSI STATUS STRIP
+    // -------------------------------------------------------------------------
+    if let Some(csi) = config.csi_strip {
+        let strip_y = footer_y + footer_h;
+        fb.fill_rect(0, strip_y, w, csi_strip_h, tokens::CHASSIS);
+        fb.hline(0, w - 1, strip_y, bezel_color);
+        let qual_tag = if csi.qualified {
+            "QUALIFIED"
+        } else {
+            "UNQUALIFIED"
+        };
+        let detail = match csi.verdict {
+            MotionVerdict::ChangeDetected { score, baseline_id } => {
+                format!("CHANGE DETECTED ({baseline_id}, SCORE={score:.2})")
+            }
+            MotionVerdict::NoChangeDetected { score, baseline_id } => {
+                format!("NO CHANGE DETECTED ({baseline_id}, SCORE={score:.2} - NOT EMPTY)")
+            }
+            MotionVerdict::Abstain(reason) => {
+                format!("UNAVAILABLE ({})", reason.as_label().to_ascii_uppercase())
+            }
+        };
+        let csi_line = format!(
+            "CSI LINK [{} / {}]: {}",
+            csi.source.badge(),
+            qual_tag,
+            detail
+        );
+        let text_c = match csi.verdict {
+            MotionVerdict::ChangeDetected { .. } => accent,
+            MotionVerdict::NoChangeDetected { .. } => tokens::TEXT_PRIMARY,
+            MotionVerdict::Abstain(_) => tokens::TEXT_MUTED,
+        };
+        fb.draw_text_aa(
+            14.0,
+            (strip_y + 8) as f32,
+            &csi_line,
+            10.0,
+            1.15,
+            text_c,
+            0.95,
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. KEYBOARD HELP OVERLAY (? OR H)
+    // -------------------------------------------------------------------------
+    if config.show_help_overlay {
+        // Subtle dark backdrop scrim over plot canvas
+        fb.fill_rect_alpha(
+            0,
+            status_h,
+            w,
+            h - status_h,
+            Rgb8::new(0x08, 0x0B, 0x10),
+            0.56,
+        );
+
+        let bindings: [(&str, &str); 11] = [
+            ("SPACE", "Freeze / resume timeline"),
+            ("UP / DOWN", "Scrub frozen time +/- 200 ms"),
+            ("M", "Toggle Radio-Light / Mono palette"),
+            ("D", "Toggle Peak / Linear RMS detector"),
+            ("L", "Toggle dB scale lock"),
+            ("+ / - / WHL", "Zoom frequency span in / out"),
+            ("LEFT / RIGHT", "Pan zoomed frequency band"),
+            ("[ / ]", "Shift display floor +/- 5 dB"),
+            ("S", "Save bit-exact PNG still"),
+            ("R", "Reset zoom & scale"),
+            ("Q / ESC", "Close help or quit"),
+        ];
+
+        let box_w = 436.min(w - 32);
+        let row_h = 24;
+        let box_h = 46 + (bindings.len() as i32) * row_h + 14;
+        let bx = (w - box_w) / 2;
+        let by = (status_h + ((h - status_h - box_h) / 2)).max(status_h + 10);
+
+        fb.fill_rounded_rect_aa(
+            bx,
+            by,
+            box_w,
+            box_h,
+            8.0,
+            Rgb8::new(0x15, 0x1A, 0x22),
+            0.96,
+            Some((Rgb8::new(0x38, 0x45, 0x57), 0.95)),
+        );
+        fb.fill_rect(bx + 12, by + 1, box_w - 24, 2, accent);
+        fb.draw_text_aa(
+            (bx + 18) as f32,
+            (by + 15) as f32,
+            "SEEFI KEYBOARD CONTROLS",
+            11.5,
+            1.40,
+            accent,
+            0.98,
+        );
+        fb.draw_text_right_aa(
+            (bx + box_w - 18) as f32,
+            (by + 16) as f32,
+            "? OR ESC TO CLOSE",
+            9.0,
+            1.10,
+            tokens::TEXT_MUTED,
+            0.85,
+        );
+        fb.hline_alpha(bx + 16, bx + box_w - 16, by + 35, bezel_color, 0.90);
+
+        for (idx, (key, desc)) in bindings.iter().enumerate() {
+            let ry = by + 44 + (idx as i32) * row_h;
+            let key_w = 104;
+            fb.fill_rounded_rect_aa(
+                bx + 18,
+                ry,
+                key_w,
+                19,
+                3.5,
+                Rgb8::new(0x1E, 0x25, 0x30),
+                0.95,
+                Some((Rgb8::new(0x36, 0x42, 0x52), 0.90)),
+            );
+            let ktw = measure_text(key, 9.2);
+            fb.draw_text_aa(
+                (bx + 18) as f32 + ((key_w as f32) - ktw) * 0.5,
+                (ry + 5) as f32,
+                key,
+                9.2,
+                1.15,
+                tokens::TEXT_PRIMARY,
+                0.95,
+            );
+            fb.draw_text_aa(
+                (bx + 136) as f32,
+                (ry + 4) as f32,
+                desc,
+                10.5,
+                1.15,
+                tokens::TEXT_PRIMARY,
+                0.92,
+            );
         }
     }
 
     Ok(fb)
 }
 
-/// Export a clean vector SVG of the 1D frequency trace, peak markers, and metadata header.
+/// Export a publication-grade vector SVG of the 1D frequency trace, Max-Hold envelope, and peak markers.
 pub fn render_trace_svg(
     timeline: &SpectrumTimeline,
     config: RenderConfig,
 ) -> Result<String, CoreError> {
     let summary = WindowSummary::from_timeline(timeline);
-    let w = config.width.max(480);
-    let h = 260u32;
-    let pad_l = 64.0_f64;
-    let pad_r = 20.0_f64;
-    let pad_t = 40.0_f64;
-    let pad_b = 34.0_f64;
+    let w = config.width.max(640);
+    let h = 340u32;
+    let pad_l = 68.0_f64;
+    let pad_r = 28.0_f64;
+    let pad_t = 48.0_f64;
+    let pad_b = 42.0_f64;
     let pw = f64::from(w) - pad_l - pad_r;
     let ph = f64::from(h) - pad_t - pad_b;
+
+    let stroke = match config.palette {
+        PaletteKind::RadioLight => tokens::AMBER_ACCENT.to_hex(),
+        PaletteKind::Mono => tokens::TEXT_PRIMARY.to_hex(),
+    };
+    let mh_stroke = match config.palette {
+        PaletteKind::RadioLight => "#7CB8CE",
+        PaletteKind::Mono => "#A6A6A6",
+    };
 
     let mut svg = String::new();
     let _ = writeln!(
         svg,
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">"
     );
+    let _ = writeln!(svg, "  <defs>");
+    let _ = writeln!(
+        svg,
+        "    <linearGradient id=\"seefiUnderfill\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\">"
+    );
+    let _ = writeln!(
+        svg,
+        "      <stop offset=\"0%\" stop-color=\"{stroke}\" stop-opacity=\"0.28\"/>"
+    );
+    let _ = writeln!(
+        svg,
+        "      <stop offset=\"100%\" stop-color=\"{stroke}\" stop-opacity=\"0.02\"/>"
+    );
+    let _ = writeln!(svg, "    </linearGradient>");
+    let _ = writeln!(svg, "  </defs>");
     let _ = writeln!(
         svg,
         "  <rect width=\"100%\" height=\"100%\" fill=\"{}\"/>",
@@ -771,12 +1737,12 @@ pub fn render_trace_svg(
     );
     let _ = writeln!(
         svg,
-        "  <rect x=\"{pad_l}\" y=\"{pad_t}\" width=\"{pw}\" height=\"{ph}\" fill=\"{}\" stroke=\"{}\"/>",
+        "  <rect x=\"{pad_l}\" y=\"{pad_t}\" width=\"{pw}\" height=\"{ph}\" fill=\"{}\" stroke=\"#28313E\"/>",
         tokens::PLOT_FLOOR.to_hex(),
-        tokens::HAIRLINE.to_hex()
     );
+
     let header = format!(
-        "{} | {} | SWEEPS:{} | GAPS:{} | SCALE:{:.0}..{:.0}",
+        "SEEFI  |  {}  |  {}  |  SWEEPS {}  |  GAPS {}  |  SCALE {:.0}..{:.0} dB",
         summary.source.badge(),
         summary.unit.display_label(),
         summary.sweep_count,
@@ -786,33 +1752,119 @@ pub fn render_trace_svg(
     );
     let _ = writeln!(
         svg,
-        "  <text x=\"{pad_l}\" y=\"24\" fill=\"{}\" font-family=\"monospace\" font-size=\"12\">{header}</text>",
+        "  <text x=\"{pad_l}\" y=\"29\" fill=\"{}\" font-family=\"ui-monospace,SFMono-Regular,Consolas,monospace\" font-size=\"12\" font-weight=\"600\">{header}</text>",
         tokens::TEXT_PRIMARY.to_hex()
     );
 
-    if let Some(TimelineEntry::Sweep(last)) = timeline
+    // Horizontal dB graticule & labels
+    for step in 0..=4 {
+        let frac = f64::from(step) / 4.0;
+        let gy = pad_t + (1.0 - frac) * ph;
+        let db = f64::from(config.scale.min_db)
+            + frac * f64::from(config.scale.max_db - config.scale.min_db);
+        if step > 0 && step < 4 {
+            let _ = writeln!(
+                svg,
+                "  <line x1=\"{pad_l}\" y1=\"{gy:.1}\" x2=\"{:.1}\" y2=\"{gy:.1}\" stroke=\"#233042\" stroke-dasharray=\"3,4\"/>",
+                pad_l + pw
+            );
+        }
+        let _ = writeln!(
+            svg,
+            "  <text x=\"{:.1}\" y=\"{:.1}\" fill=\"{}\" font-family=\"ui-monospace,Consolas,monospace\" font-size=\"11\" text-anchor=\"end\">{db:.0}</text>",
+            pad_l - 8.0,
+            gy + 4.0,
+            tokens::TEXT_MUTED.to_hex()
+        );
+    }
+
+    let sweeps: Vec<&SweepRow> = timeline
         .entries()
         .iter()
-        .rev()
-        .find(|e| matches!(e, TimelineEntry::Sweep(_)))
-    {
-        let mut pts = String::new();
+        .filter_map(|e| match e {
+            TimelineEntry::Sweep(r) => Some(r),
+            TimelineEntry::Gap(_) => None,
+        })
+        .collect();
+
+    if let Some(last) = sweeps.last() {
         let n = last.bins().len().max(1);
+        let lo_mhz = (last.range().low().as_hz() as f64) / 1_000_000.0;
+        let span_mhz = (last.range().span().as_hz() as f64) / 1_000_000.0;
+
+        // Vertical MHz graticule & labels
+        for step in 0..=8 {
+            let frac = f64::from(step) / 8.0;
+            let fx = pad_l + frac * pw;
+            let mhz = lo_mhz + frac * span_mhz;
+            if step > 0 && step < 8 {
+                let _ = writeln!(
+                    svg,
+                    "  <line x1=\"{fx:.1}\" y1=\"{pad_t}\" x2=\"{fx:.1}\" y2=\"{:.1}\" stroke=\"#1C2634\"/>",
+                    pad_t + ph
+                );
+            }
+            let lbl = if step == 0 || step == 8 {
+                format!("{mhz:.1} MHz")
+            } else {
+                format!("{mhz:.1}")
+            };
+            let _ = writeln!(
+                svg,
+                "  <text x=\"{fx:.1}\" y=\"{:.1}\" fill=\"{}\" font-family=\"ui-monospace,Consolas,monospace\" font-size=\"11\" text-anchor=\"middle\">{lbl}</text>",
+                pad_t + ph + 20.0,
+                tokens::TEXT_MUTED.to_hex()
+            );
+        }
+
+        // Honest derived Max-Hold polyline across all sweeps
+        if sweeps.len() >= 2 {
+            let mut mh_bins = vec![f32::NEG_INFINITY; n];
+            for row in &sweeps {
+                for (i, &s) in row.bins().iter().enumerate().take(n) {
+                    if let Some(db) = s.as_finite_db()
+                        && db > mh_bins[i]
+                    {
+                        mh_bins[i] = db;
+                    }
+                }
+            }
+            let mut mh_pts = String::new();
+            for (i, &db) in mh_bins.iter().enumerate() {
+                if db.is_finite() {
+                    let x = pad_l + (i as f64 / (n.saturating_sub(1).max(1) as f64)) * pw;
+                    let v = f64::from(normalize_db(db, config.scale));
+                    let y = pad_t + (1.0 - v) * ph;
+                    let _ = write!(mh_pts, "{x:.1},{y:.1} ");
+                }
+            }
+            let _ = writeln!(
+                svg,
+                "  <polyline fill=\"none\" stroke=\"{mh_stroke}\" stroke-opacity=\"0.55\" stroke-width=\"1.2\" points=\"{mh_pts}\"/>"
+            );
+        }
+
+        // Optical gradient underfill + live trace polyline
+        let mut pts = String::new();
+        let mut area_pts = String::new();
+        let _ = write!(area_pts, "{pad_l:.1},{:.1} ", pad_t + ph);
         for (i, &sample) in last.bins().iter().enumerate() {
             if let Some(db) = sample.as_finite_db() {
                 let x = pad_l + (i as f64 / (n.saturating_sub(1).max(1) as f64)) * pw;
                 let v = f64::from(normalize_db(db, config.scale));
                 let y = pad_t + (1.0 - v) * ph;
                 let _ = write!(pts, "{x:.1},{y:.1} ");
+                let _ = write!(area_pts, "{x:.1},{y:.1} ");
             }
         }
-        let stroke = match config.palette {
-            PaletteKind::RadioLight => tokens::AMBER_ACCENT.to_hex(),
-            PaletteKind::Mono => tokens::TEXT_PRIMARY.to_hex(),
-        };
+        let _ = write!(area_pts, "{:.1},{:.1}", pad_l + pw, pad_t + ph);
         let _ = writeln!(
             svg,
-            "  <polyline fill=\"none\" stroke=\"{stroke}\" stroke-width=\"1.5\" points=\"{pts}\"/>"
+            "  <polygon fill=\"url(#seefiUnderfill)\" points=\"{area_pts}\"/>"
+        );
+        let _ = writeln!(
+            svg,
+            "  <polyline fill=\"none\" stroke=\"{stroke}\" stroke-width=\"1.7\" points=\"{pts}\"/>"
         );
     }
 
@@ -910,9 +1962,32 @@ fn normalize_db(db: f32, scale: ScaleBounds) -> f32 {
     ((db - scale.min_db) / (scale.max_db - scale.min_db)).clamp(0.0, 1.0)
 }
 
-fn db_to_y(db: f32, scale: ScaleBounds, trace_y: i32, trace_h: i32) -> i32 {
+fn db_to_y_f32(db: f32, scale: ScaleBounds, trace_y: i32, trace_h: i32) -> f32 {
     let v = normalize_db(db, scale);
-    trace_y + ((1.0 - v) * ((trace_h - 1) as f32)).round() as i32
+    (trace_y as f32) + (1.0 - v) * ((trace_h - 1).max(1) as f32)
+}
+
+/// Fast subsampled median noise-floor estimate across visible sweeps for the colorbar caret.
+fn estimate_median_floor_db(sweeps: &[&SweepRow]) -> Option<f32> {
+    if sweeps.is_empty() {
+        return None;
+    }
+    let row_step = (sweeps.len() / 24).max(1);
+    let mut vals = Vec::with_capacity(2048);
+    for row in sweeps.iter().step_by(row_step) {
+        let bins = row.bins();
+        let bin_step = (bins.len() / 64).max(1);
+        for s in bins.iter().step_by(bin_step) {
+            if let Some(v) = s.as_finite_db() {
+                vals.push(v);
+            }
+        }
+    }
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(f32::total_cmp);
+    vals.get(vals.len() / 2).copied()
 }
 
 fn time_to_wf_y(t_ns: u64, t_start_ns: u64, t_end_ns: u64, wf_y: i32, wf_h: i32) -> i32 {
@@ -974,13 +2049,19 @@ fn find_nearest_sweep<'a>(
     best.map(|(r, _)| r)
 }
 
-/// Zero-dependency RFC 2083 PNG encoder using Sub scanline filtering + RFC 1951 fixed-Huffman LZ77.
+/// Zero-dependency RFC 2083 PNG encoder using adaptive Sub/Up filtering + RFC 1951 fixed-Huffman LZ77.
 fn encode_png_rgb24(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
     let row_bytes = (width as usize) * 3;
     let mut filtered = Vec::with_capacity((row_bytes + 1) * (height as usize));
+    let mut sub_row = vec![0u8; row_bytes];
+    let mut up_row = vec![0u8; row_bytes];
+
     for y in 0..(height as usize) {
-        filtered.push(1u8); // Filter type 1 (Sub: byte - left_pixel_same_channel)
         let row_start = y * row_bytes;
+        let prev_start = y.saturating_sub(1) * row_bytes;
+
+        let mut sub_score: u64 = 0;
+        let mut up_score: u64 = 0;
         for i in 0..row_bytes {
             let cur = rgb.get(row_start + i).copied().unwrap_or(0);
             let left = if i >= 3 {
@@ -988,7 +2069,25 @@ fn encode_png_rgb24(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
             } else {
                 0
             };
-            filtered.push(cur.wrapping_sub(left));
+            let up = if y > 0 {
+                rgb.get(prev_start + i).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            let ds = cur.wrapping_sub(left);
+            let du = cur.wrapping_sub(up);
+            sub_row[i] = ds;
+            up_row[i] = du;
+            sub_score += u64::from(ds.min(ds.wrapping_neg()));
+            up_score += u64::from(du.min(du.wrapping_neg()));
+        }
+
+        if y > 0 && up_score <= sub_score {
+            filtered.push(2u8); // Filter type 2 (Up: collapses repeated waterfall rows to 0x00)
+            filtered.extend_from_slice(&up_row);
+        } else {
+            filtered.push(1u8); // Filter type 1 (Sub: byte - left_pixel_same_channel)
+            filtered.extend_from_slice(&sub_row);
         }
     }
 
@@ -1212,65 +2311,6 @@ fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(!crc).to_be_bytes());
 }
 
-/// Crisp embedded 5x7 tabular pixel bitmap font (uppercase + digits + instrument punctuation).
-fn glyph_5x7(ch: char) -> [u8; 7] {
-    match ch.to_ascii_uppercase() {
-        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
-        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
-        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-        '6' => [0x0E, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E],
-        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x1C],
-        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
-        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
-        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0E],
-        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
-        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
-        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
-        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
-        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
-        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
-        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
-        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
-        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
-        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
-        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x06],
-        ':' => [0x00, 0x06, 0x06, 0x00, 0x06, 0x06, 0x00],
-        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
-        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
-        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
-        '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
-        '%' => [0x19, 0x1A, 0x02, 0x04, 0x08, 0x0B, 0x13],
-        '?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
-        '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
-        ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
-        '&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
-        ',' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x08],
-        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
-        _ => [0x00; 7],
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -1296,10 +2336,10 @@ mod tests {
         let png1 = fb1.to_png_bytes();
         let png2 = fb2.to_png_bytes();
 
-        // Valid PNG signature, meaningful LZ77 compression (< 400 KB vs 1.44 MB raw), bit-exact determinism.
+        // Valid PNG signature, meaningful LZ77 compression (< 600 KB vs 1.44 MB raw), bit-exact determinism.
         assert_eq!(&png1[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         assert!(
-            png1.len() < 400_000,
+            png1.len() < 600_000,
             "expected compressed PNG, got {} bytes",
             png1.len()
         );
@@ -1319,5 +2359,29 @@ mod tests {
         assert!(svg.starts_with("<svg ") && svg.contains("SYNTHETIC"));
         let ascii = render_ascii_preview(&tl, 48, 16, cfg.scale);
         assert!(ascii.contains("GAP"));
+
+        // Opt-in separate text-only Track 2 CSI status strip renders cleanly across all 3 verdicts.
+        for verdict in [
+            crate::csi::MotionVerdict::ChangeDetected {
+                score: 4.5,
+                baseline_id: "b1-espectre-mvs",
+            },
+            crate::csi::MotionVerdict::NoChangeDetected {
+                score: 0.4,
+                baseline_id: "b1-espectre-mvs",
+            },
+            crate::csi::MotionVerdict::Abstain(crate::csi::AbstainReason::InsufficientPacketRate),
+        ] {
+            let strip_cfg = RenderConfig {
+                csi_strip: Some(super::CsiStripStatus {
+                    source: crate::provenance::SourceKind::Synthetic,
+                    qualified: false,
+                    verdict,
+                }),
+                ..cfg
+            };
+            let strip_png = render_instrument(&tl, strip_cfg).unwrap().to_png_bytes();
+            assert_eq!(&strip_png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        }
     }
 }

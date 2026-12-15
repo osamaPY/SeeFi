@@ -17,6 +17,7 @@ pub mod csi_fixture;
 pub mod csi_frame;
 pub mod error;
 pub mod fixture;
+pub mod font;
 pub mod hackrf_sweep;
 pub mod live_csi;
 pub mod live_hackrf;
