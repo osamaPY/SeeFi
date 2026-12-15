@@ -1,0 +1,27 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+
+# Editor / OS junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Ephemeral / local experiment artifacts (never commit raw RF/packet captures)
+*.iq
+*.cfile
+*.cf32
+*.cs8
+*.cu8
+*.cs16
+*.sc16
+*.raw
+*.pcap
+*.pcapng
+*.cap
+*.sigmf-data
+local-captures/
+scratch/

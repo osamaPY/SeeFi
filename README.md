@@ -5,6 +5,6 @@
 - **Spectrum:** see signal energy over time with recorded/synthetic input first, optional receive-only HackRF Pro later.
 - **Motion:** separately test Wi-Fi channel measurements on a consented lab link. Report uncertainty, not an X-ray view or a claim that a quiet room is empty.
 
-Start with a small Rust core and CLI replay. Add desktop only when the waterfall makes the data easier to understand. No account, telemetry, background capture, sharing, or dependency on a research project. [Research and test plan](docs/research.md) · [Visual direction](docs/visual-direction.md).
+Start with a small Rust core and CLI replay. Add desktop only when the waterfall makes the data easier to understand. No account, telemetry, background capture, sharing, or dependency on a research project. [Research and test plan](docs/research.md) · [Visual direction](docs/visual-direction.md) · [Foundational library](docs/foundations/README.md) · [Roadmap](docs/roadmap.md).
 
 Status: design and issue backlog only. No SDR capture, hardware confirmation, sensing result, or app release yet.

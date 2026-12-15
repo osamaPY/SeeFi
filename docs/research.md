@@ -1,6 +1,6 @@
 # SeeFi research notes
 
-[How Wi-Fi sensing works](how-wifi-sensing-works.md): what the radio measures, what lab demos showed, and what not to infer.
+[How Wi-Fi sensing works](how-wifi-sensing-works.md): what the radio measures, what lab demos showed, and what not to infer. [Engineering roadmap](roadmap.md): locked architectural decisions and gated milestones across Issues `#1`–`#3`.
 
 Design-stage only. No radio or motion sensing has been run. SeeFi is the working app title, not a cleared public name. The private repository currently uses the Roomwave slug; a Wi-Fi heatmap app already uses [Roomwave](https://apps.apple.com/au/app/roomwave/id6845715900), and [SeeFi](https://github.com/KuntaHu/SeeFi) has been used in unrelated software.
 
@@ -24,3 +24,18 @@ The [hardware documentation](https://hackrf.readthedocs.io/en/latest/hackrf_pro.
 2. **Motion, only on a consented lab link.** Use a separate CSI input from compatible, owned radios. Start with deliberately labelled controlled sessions, including empty, still, fixture motion, and non-target changes. Freeze a simple signal-change baseline, keep complete runs/days together when splitting train and test, and report false alarms per hour, miss rate, latency and unknown rate. Compare against the simple baseline before adding a model. Scope off-session or out-of-zone activity as a privacy boundary: if it can influence results in a way we cannot bound, mark the setup unqualified. Stillness must not be labelled empty. No person identification, body-pose or vital-sign collection, hidden monitoring, remote dashboard, continuous background operation, or testing through shared/neighbor walls. A partition comparison, if ever approved, is exclusively inside the controlled lab using a non-person fixture.
 
 Nothing is captured automatically. Visible start/stop, ephemeral live session, explicit retention for shareable aggregate experiment receipts only. No cloud, new recurring cost, or required dependency for the first CLI replay. Never treat “private repo” as permission to sense people.
+
+## PhD-level foundational library
+
+Deep theoretical, mathematical, physical, historical, open-source, and systems-architecture reference monographs live in [docs/foundations/](foundations/README.md):
+
+1. [RF Channel Physics & Inverse-Problem Limits](foundations/01-rf-channel-physics-and-inverse-limits.md) — multipath, Fresnel blind spots, wall attenuation, CRLB, and phase loss.
+2. [SDR Spectral Estimation & HackRF Pro Interface](foundations/02-sdr-spectral-estimation-and-hackrf.md) — windowing, stepped-sweep POI, verified HackRF Pro specs, `hackrf_sweep` parser traps, and synthetic fixture math.
+3. [Wi-Fi PHY, Commodity CSI Hardware & Impairments](foundations/03-wifi-csi-hardware-and-impairments.md) — OFDM grids, AGC/PDD/SFO/CFO/PLL models, ESP32/AX210/Nexmon comparison, and IEEE 802.11bf-2025 vs. OS driver reality.
+4. [Statistical Detection, Evaluation & Privacy Boundaries](foundations/04-statistical-detection-and-evaluation.md) — three-way abstention theory, frozen non-ML baselines, temporal-leakage audits, exact Poisson/Binomial CIs, and passive-RF threat modeling.
+5. [Perceptual Visualization & Rust Instrument Architecture](foundations/05-perceptual-visualization-and-rust-instrument.md) — Oklab `seefi-radio-light` + CIE-$Y$ monochrome palettes, CVD monotonicity, M4/peak-pool resampling, and native Rust rendering budgets.
+6. [Mathematics: Time-Frequency, Super-Resolution & Random Matrices](foundations/06-mathematics-time-frequency-and-inverse-theory.md) — Heisenberg–Gabor/Balian–Low, WVD cross-terms, MUSIC/CS hallucination limits, evanescent SVD decay, and Marchenko–Pastur/BBP/Tracy–Widom thresholds.
+7. [Electromagnetism, Scattering & Noise Physics](foundations/07-electromagnetism-scattering-and-noise-physics.md) — Lippmann–Schwinger multiple scattering, Mie-regime mechanical fixture RCS, polarization, bistatic $1/(R_T^2 R_R^2)$ cliff, thermal floor, and reciprocal mixing.
+8. [Art in Technology & Honest Instrument Design](foundations/08-art-in-technology-and-instrument-design.md) — history of visualizing invisible fields, Rams/Tufte/Bertin/Victor lineages, FUI critique, aesthetics of silence/gaps, and Issue `#3` rubric.
+9. [Open-Source SDR & Wi-Fi CSI Landscape](foundations/09-open-source-landscape-and-patterns.md) — teardown of 17 repositories (`inspectrum`, `SDR++`, `QSpectrumAnalyzer`, `francescopace/espectre`, `esp-csi`, `RuView`, `FeitCSI`, `PicoScenes`, `CSIKit`, Rust SDR crates) with patterns to adopt and reject.
+10. [Language Stack & Minimal-Dependency Architecture](foundations/10-language-stack-and-minimal-dependency-architecture.md) — Rust vs. C/Zig/C++/Python analysis, compile-time epistemic types, 0-dep core/CLI blueprint, and minimal native UI ceilings.

@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  repo-integrity:
+    name: Repo Integrity ($0 Private Runner)
+    runs-on: [self-hosted, pueo-linux]
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify private-runner policy, doc links, LaTeX balance, and privacy guards
+        run: python3 scripts/check_repo.py
