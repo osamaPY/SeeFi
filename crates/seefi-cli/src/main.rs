@@ -21,6 +21,7 @@ use seefi_core::fixture::{generate_canonical_v1, generate_faults_v1};
 use seefi_core::hackrf_sweep::{HackRfSweepImportConfig, import_hackrf_sweep_csv};
 use seefi_core::live_csi::{format_csi_bench_receipt_json, ingest_esp_csi_stream};
 use seefi_core::live_hackrf::{HackRfSweepArgs, LiveSessionOptions, LiveSweepSession};
+use seefi_core::localize::run_canonical_localization;
 use seefi_core::palette::PaletteKind;
 use seefi_core::provenance::{DetectorMode, GainConfig, SourceKind};
 use seefi_core::render::{
@@ -28,6 +29,8 @@ use seefi_core::render::{
 };
 use seefi_core::replay::{read_paired_replay, write_paired_replay};
 use seefi_core::rti::{RtiRoomGeometry, RtiSolver, canonical_rti_scatterers};
+use seefi_core::scene_fresnel::{Fresnel3DConfig, render_canonical_fresnel_3d};
+use seefi_core::scene_localize::{Localize3DConfig, render_canonical_emitters_3d};
 use seefi_core::scene_rti::{Rti3DConfig, render_canonical_rti_3d};
 use seefi_core::scene_terrain::{Terrain3DConfig, render_terrain_3d};
 use seefi_core::sha256::sha256_hex;
@@ -76,13 +79,16 @@ fn print_help() {
     println!(
         "                                          Render bit-exact headless instrument still"
     );
+    println!("  render-3d <terrain|rti|emitters|fresnel> --out <FILE.png> [--meta <META_JSON>]");
     println!(
-        "  render-3d <terrain|rti> --out <FILE.png> [--meta <META_JSON>] [--yaw DEG] [--pitch DEG]"
+        "            [--yaw DEG] [--pitch DEG] [--time-s SEC] [--width W] [--height H] [--mono]"
     );
-    println!("            [--time-s SEC] [--width W] [--height H] [--mono]");
     println!("                                          Render pure-Rust 3D visualization still");
     println!(
         "  rti-verify                              Verify multi-node through-wall RTI inverse solver"
+    );
+    println!(
+        "  localize-verify                         Verify 3D FTM multilateration + 4-antenna MUSIC AoA"
     );
     println!("  verify [--out-dir <DIR>]                Run full Gate G1 offline acceptance suite");
     println!("  live-hackrf --low-mhz <M> --high-mhz <M> [--bin-hz <W>] [--lna <DB>] [--vga <DB>]");
@@ -516,9 +522,43 @@ fn cmd_render_3d(args: &[String]) -> Result<(), String> {
             }
             render_canonical_rti_3d(cfg).map_err(|e| e.to_string())?.1
         }
+        "emitters" => {
+            let mut cfg = Localize3DConfig {
+                width,
+                height,
+                palette,
+                time_sec,
+                ..Localize3DConfig::default()
+            };
+            if let Some(y) = yaw_opt {
+                cfg.camera.yaw_deg = y;
+            }
+            if let Some(p) = pitch_opt {
+                cfg.camera.pitch_deg = p;
+            }
+            render_canonical_emitters_3d(cfg)
+                .map_err(|e| e.to_string())?
+                .1
+        }
+        "fresnel" => {
+            let mut cfg = Fresnel3DConfig {
+                width,
+                height,
+                palette,
+                time_sec,
+                ..Fresnel3DConfig::default()
+            };
+            if let Some(y) = yaw_opt {
+                cfg.camera.yaw_deg = y;
+            }
+            if let Some(p) = pitch_opt {
+                cfg.camera.pitch_deg = p;
+            }
+            render_canonical_fresnel_3d(cfg).map_err(|e| e.to_string())?
+        }
         other => {
             return Err(format!(
-                "unknown 3D mode '{other}' (expected 'terrain' or 'rti')"
+                "unknown 3D mode '{other}' (expected 'terrain', 'rti', 'emitters', or 'fresnel')"
             ));
         }
     };
@@ -586,6 +626,47 @@ fn run_rti_verify() -> Result<(), String> {
         solver.links.iter().filter(|l| l.crosses_wall).count(),
         recon.hotspots.len(),
         worst_err,
+    );
+    Ok(())
+}
+
+fn run_localize_verify() -> Result<(), String> {
+    let frame = run_canonical_localization(0.0, 0.14).map_err(|e| e.to_string())?;
+    let mut worst_pos_err = 0.0_f32;
+    for em in &frame.emitters {
+        let err = em.true_error_m.unwrap_or(f32::INFINITY);
+        worst_pos_err = worst_pos_err.max(err);
+    }
+    if worst_pos_err >= 0.45 {
+        return Err(format!(
+            "3D FTM worst emitter error {worst_pos_err:.3} m >= 0.45 m"
+        ));
+    }
+    let mut worst_aoa_err = 0.0_f32;
+    for em in frame.emitters.iter().take(2) {
+        let best = frame
+            .music
+            .peak_bearings_deg
+            .iter()
+            .map(|&p| {
+                let d = (p - em.uca_bearing_deg).abs();
+                d.min(360.0 - d)
+            })
+            .fold(f32::INFINITY, f32::min);
+        worst_aoa_err = worst_aoa_err.max(best);
+    }
+    if worst_aoa_err >= 6.0 {
+        return Err(format!(
+            "MUSIC AoA worst bearing error {worst_aoa_err:.2} deg >= 6.0 deg"
+        ));
+    }
+    println!(
+        "PASS: 3D FTM + 4-antenna MUSIC AoA verified (anchors={}, emitters={}, max_3d_err={:.3}m, music_peaks={}, max_aoa_err={:.2}deg)",
+        frame.anchors.len(),
+        frame.emitters.len(),
+        worst_pos_err,
+        frame.music.peak_bearings_deg.len(),
+        worst_aoa_err,
     );
     Ok(())
 }
@@ -1240,6 +1321,13 @@ fn main() -> ExitCode {
             }
         },
         Some("rti-verify") => match run_rti_verify() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("FAIL: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("localize-verify") => match run_localize_verify() {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("FAIL: {err}");
