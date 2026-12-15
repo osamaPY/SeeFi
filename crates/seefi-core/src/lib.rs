@@ -30,6 +30,7 @@ pub mod render;
 pub mod render3d;
 pub mod replay;
 pub mod rti;
+pub mod rti_ingest;
 pub mod scene_fresnel;
 pub mod scene_holography;
 pub mod scene_localize;
@@ -39,6 +40,7 @@ pub mod sha256;
 pub mod spectrum;
 pub mod summary;
 pub mod units;
+pub mod wifi_scan;
 
 /// Semantic version of the `seefi-core` epistemic data schema.
 pub const CORE_SCHEMA_VERSION: &str = "0.1.0-phase1";

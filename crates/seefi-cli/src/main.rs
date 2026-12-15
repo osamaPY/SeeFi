@@ -30,10 +30,13 @@ use seefi_core::render::{
 };
 use seefi_core::replay::{read_paired_replay, write_paired_replay};
 use seefi_core::rti::{RtiRoomGeometry, RtiSolver, canonical_rti_scatterers};
+use seefi_core::rti_ingest::{
+    generate_mock_rti_mesh_lines, ingest_rti_mesh_stream, parse_room_topology_json,
+};
 use seefi_core::scene_fresnel::{Fresnel3DConfig, render_canonical_fresnel_3d};
 use seefi_core::scene_holography::{Holography3DConfig, render_canonical_holography_3d};
 use seefi_core::scene_localize::{Localize3DConfig, render_canonical_emitters_3d};
-use seefi_core::scene_rti::{Rti3DConfig, render_canonical_rti_3d};
+use seefi_core::scene_rti::{Rti3DConfig, render_canonical_rti_3d, render_rti_3d};
 use seefi_core::scene_terrain::{Terrain3DConfig, render_terrain_3d};
 use seefi_core::sha256::sha256_hex;
 use seefi_core::spectrum::{
@@ -42,6 +45,9 @@ use seefi_core::spectrum::{
 use seefi_core::summary::WindowSummary;
 use seefi_core::units::{
     CalibrationState, FrequencyRange, Hz, MonotonicNs, TimestampPair, TimestampProvenance,
+};
+use seefi_core::wifi_scan::{
+    WifiBand, scan_live_os_wifi, verify_wifi_scan_suite, wifi_snapshots_to_timeline,
 };
 
 fn print_help() {
@@ -120,6 +126,22 @@ fn print_help() {
     );
     println!(
         "  verify-csi-stream                       Verify streaming ESP-CSI ingestion & MAC scrubbing"
+    );
+    println!(
+        "  live-rti --source-file <PATH|-> [--room <JSON>] [--max-packets <N>] [--render-out <PNG>]"
+    );
+    println!(
+        "                                          Stream multi-node ESP32 RTI mesh (masked GP solver)"
+    );
+    println!(
+        "  verify-rti-stream                       Verify live RTI mesh stream & 25% link-drop masking"
+    );
+    println!("  scan-wifi [--band 2.4|5|all] [--show-ssids] [--render-out <PNG>]");
+    println!(
+        "                                          Zero-hardware live OS Wi-Fi scan (MAC-scrubbed)"
+    );
+    println!(
+        "  verify-wifi-scan                        Verify 3-OS Wi-Fi parsers & walk-around AP solver"
     );
     println!("  --help | --version                      Show help or version");
 }
@@ -1272,6 +1294,289 @@ fn run_verify_csi_stream() -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_live_rti(args: &[String]) -> Result<(), String> {
+    let source_spec = parse_flag_value(args, "--source-file").unwrap_or("-");
+    let room_json = parse_flag_value(args, "--room").map(PathBuf::from);
+    let max_packets = parse_flag_value(args, "--max-packets")
+        .map(|s| {
+            s.parse::<usize>()
+                .map_err(|_| format!("invalid --max-packets '{s}'"))
+        })
+        .transpose()?;
+    let cal_samples = parse_flag_value(args, "--cal-samples")
+        .unwrap_or("5")
+        .parse::<usize>()
+        .map_err(|_| "invalid --cal-samples".to_owned())?;
+    let render_out = parse_flag_value(args, "--render-out").map(PathBuf::from);
+
+    let solver = if let Some(path) = room_json {
+        let text = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let topo = parse_room_topology_json(&text).map_err(|e| e.to_string())?;
+        RtiSolver::build(topo.room, topo.nodes, 36, 30, 0.14, 0.85, 0.22)
+            .map_err(|e| e.to_string())?
+    } else {
+        RtiSolver::build_default(RtiRoomGeometry::default()).map_err(|e| e.to_string())?
+    };
+
+    let summary = if source_spec == "-" {
+        let stdin = io::stdin();
+        ingest_rti_mesh_stream(
+            stdin.lock(),
+            solver.clone(),
+            SourceKind::Live,
+            max_packets,
+            cal_samples,
+            2500,
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        let file =
+            File::open(source_spec).map_err(|e| format!("failed to open {source_spec}: {e}"))?;
+        ingest_rti_mesh_stream(
+            BufReader::new(file),
+            solver.clone(),
+            SourceKind::Live,
+            max_packets,
+            cal_samples,
+            2500,
+        )
+        .map_err(|e| e.to_string())?
+    };
+
+    println!(
+        "LIVE RTI MESH SUMMARY (source={}, packets={}, malformed={}, calibrated={}/{}, frames={})",
+        summary.source.badge(),
+        summary.packets_parsed,
+        summary.malformed_lines,
+        summary.calibrated_links,
+        summary.total_links,
+        summary.frames_reconstructed,
+    );
+    if let Some(recon) = &summary.last_reconstruction {
+        println!(
+            "  online_links: {}/{}  max_atten: {:.2} dB/m  hotspots: {}",
+            recon.online_links,
+            solver.links.len(),
+            recon.max_value,
+            recon.hotspots.len(),
+        );
+        for (i, hs) in recon.hotspots.iter().enumerate() {
+            println!(
+                "  hotspot #{}: ({:+.2}, {:+.2}) m  +/-{:.2} m  peak={:.2} dB/m  behind_wall={}",
+                i + 1,
+                hs.x_m,
+                hs.y_m,
+                hs.uncertainty_radius_m,
+                hs.peak_attenuation,
+                hs.behind_wall,
+            );
+        }
+        if let Some(out_path) = render_out {
+            let fb =
+                render_rti_3d(&solver, recon, Rti3DConfig::default()).map_err(|e| e.to_string())?;
+            if let Some(parent) = out_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let png = fb.to_png_bytes();
+            let digest = sha256_hex(&png);
+            fs::write(&out_path, &png).map_err(|e| e.to_string())?;
+            println!(
+                "  rendered 3D RTI frame -> {} ({} bytes, sha256={})",
+                out_path.display(),
+                png.len(),
+                &digest[..12],
+            );
+        }
+    } else {
+        println!("  status: calibrating quiet-room baseline (need more packets)");
+    }
+    Ok(())
+}
+
+fn cmd_mock_rti_mesh() -> ExitCode {
+    match generate_mock_rti_mesh_lines(0.25) {
+        Ok(lines) => {
+            let mut out = io::stdout().lock();
+            for line in lines {
+                let _ = writeln!(out, "{line}");
+            }
+            let _ = out.flush();
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_verify_rti_stream() -> Result<(), String> {
+    let exe = env::current_exe().map_err(|e| format!("failed to locate current exe: {e}"))?;
+    let mut child = Command::new(&exe)
+        .arg("__mock-rti-mesh")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to spawn __mock-rti-mesh: {e}"))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "mock rti mesh stdout unavailable".to_owned())?;
+    let solver = RtiSolver::build_default(RtiRoomGeometry::default()).map_err(|e| e.to_string())?;
+    let summary = ingest_rti_mesh_stream(
+        BufReader::new(stdout),
+        solver.clone(),
+        SourceKind::Live,
+        None,
+        5,
+        2500,
+    )
+    .map_err(|e| e.to_string())?;
+    let _ = child.wait();
+
+    let recon = summary
+        .last_reconstruction
+        .ok_or_else(|| "RTI stream did not produce a reconstruction frame".to_owned())?;
+    if recon.online_links >= solver.links.len() {
+        return Err(
+            "expected masked link dropout (< 66 online links) in verification stream".to_owned(),
+        );
+    }
+    let targets = canonical_rti_scatterers(0.0);
+    let mut worst_err = 0.0_f32;
+    for t in &targets {
+        let err = recon
+            .hotspots
+            .iter()
+            .map(|h| (h.x_m - t.x_m).hypot(h.y_m - t.y_m))
+            .fold(f32::INFINITY, f32::min);
+        worst_err = worst_err.max(err);
+    }
+    if worst_err >= 0.45 {
+        return Err(format!(
+            "masked live RTI error {worst_err:.3} m >= 0.45 m under link dropout"
+        ));
+    }
+    println!(
+        "PASS: Live multi-node RTI mesh ingestor verified (packets={}, calibrated={}/{}, masked_online={}/{}, hotspots={}, max_err={:.3}m)",
+        summary.packets_parsed,
+        summary.calibrated_links,
+        summary.total_links,
+        recon.online_links,
+        solver.links.len(),
+        recon.hotspots.len(),
+        worst_err,
+    );
+    Ok(())
+}
+
+fn cmd_scan_wifi(args: &[String]) -> Result<(), String> {
+    let band_filter = parse_flag_value(args, "--band").unwrap_or("all");
+    let show_ssids = args.iter().any(|a| a == "--show-ssids");
+    let render_out = parse_flag_value(args, "--render-out").map(PathBuf::from);
+
+    // Ephemeral session salt derived from host monotonic/process state (never persisted)
+    let salt = (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0x5EEF_1234, |d| d.as_nanos() as u64);
+
+    let (backend, mut obs) = scan_live_os_wifi(salt, show_ssids).map_err(|e| e.to_string())?;
+    obs.retain(|o| match band_filter {
+        "2.4" | "24" => o.band == WifiBand::Band24Ghz,
+        "5" => o.band == WifiBand::Band5Ghz,
+        "6" => o.band == WifiBand::Band6Ghz,
+        _ => true,
+    });
+    obs.sort_by(|a, b| b.rssi_dbm.total_cmp(&a.rssi_dbm));
+
+    println!("SEEFI LIVE OS WI-FI SCAN ({backend} · UNCALIBRATED RSSI · MAC-SCRUBBED)");
+    println!("========================================================================");
+    println!(
+        "  {:<8} {:<8} {:>5} {:>9} {:>10}  {}",
+        "ANON_ID",
+        "BAND",
+        "CH",
+        "FREQ",
+        "RSSI",
+        if show_ssids {
+            "SSID (OPT-IN)"
+        } else {
+            "PRIVACY"
+        }
+    );
+    for o in &obs {
+        let priv_col = o.ssid_opt.as_deref().unwrap_or("[scrubbed]");
+        println!(
+            "  {:<8} {:<8} {:>5} {:>5} MHz {:>6.1} dBm  {}",
+            o.anon_id,
+            o.band.label(),
+            o.channel,
+            o.center_mhz,
+            o.rssi_dbm,
+            priv_col,
+        );
+    }
+    println!("========================================================================");
+    println!(
+        "  observed {} active emitter(s) (0 external hardware required)",
+        obs.len()
+    );
+
+    if let Some(out_path) = render_out {
+        let render_band = match band_filter {
+            "5" => WifiBand::Band5Ghz,
+            "6" => WifiBand::Band6Ghz,
+            _ => {
+                if obs.iter().any(|o| o.band == WifiBand::Band24Ghz) || obs.is_empty() {
+                    WifiBand::Band24Ghz
+                } else {
+                    WifiBand::Band5Ghz
+                }
+            }
+        };
+        let snaps = vec![obs; 24];
+        let tl = wifi_snapshots_to_timeline(SourceKind::Live, render_band, &snaps, 250)
+            .map_err(|e| e.to_string())?;
+        let fb = render_instrument(&tl, RenderConfig::default()).map_err(|e| e.to_string())?;
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let png = fb.to_png_bytes();
+        let digest = sha256_hex(&png);
+        fs::write(&out_path, &png).map_err(|e| e.to_string())?;
+        println!(
+            "  rendered live {} Wi-Fi spectrum -> {} ({} bytes, sha256={})",
+            render_band.label(),
+            out_path.display(),
+            png.len(),
+            &digest[..12],
+        );
+    }
+    Ok(())
+}
+
+fn run_verify_wifi_scan() -> Result<(), String> {
+    let r = verify_wifi_scan_suite().map_err(|e| e.to_string())?;
+    println!(
+        "PASS: 3-OS Wi-Fi scanner & walk-around AP localizer verified (win={}, linux={}, macos={}, sweeps={}, walkaround_err={:.3}m, crlb_95={:.2}m)",
+        r.win_parsed,
+        r.linux_parsed,
+        r.macos_parsed,
+        r.timeline_sweeps,
+        r.walkaround_err_m,
+        r.walkaround_crlb_major_m,
+    );
+    Ok(())
+}
+
 fn parse_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -1449,6 +1754,35 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("live-rti") => match cmd_live_rti(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("verify-rti-stream") => match run_verify_rti_stream() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("FAIL: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("scan-wifi") => match cmd_scan_wifi(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("verify-wifi-scan") => match run_verify_wifi_scan() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("FAIL: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("__mock-rti-mesh") => cmd_mock_rti_mesh(),
         Some("__mock-esp-csi") => cmd_mock_esp_csi(),
         Some("__mock-hackrf") => cmd_mock_hackrf(args.get(1).map_or("", String::as_str)),
         Some(other) => {

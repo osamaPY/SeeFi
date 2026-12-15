@@ -130,6 +130,8 @@ pub struct RtiReconstruction {
     pub max_value: f32,
     /// Detection threshold used for hotspot extraction.
     pub alert_threshold: f32,
+    /// Number of online links contributing to this reconstruction frame (`<= solver.links.len()`).
+    pub online_links: usize,
 }
 
 /// Precomputed exact Tikhonov-MAP Radio Tomographic Imaging solver (`Pi = C W^T (W C W^T + alpha I)^-1`).
@@ -155,6 +157,10 @@ pub struct RtiSolver {
     proj: Vec<f32>,
     /// Precomputed pixel-wise posterior standard deviation (`nx * ny`).
     posterior_std: Vec<f32>,
+    /// Retained cross-covariance matrix `C * W^T` (`P x M`) for fast masked dropped-link inversion.
+    cw_t: Vec<f32>,
+    /// Retained `M x M` SPD Gram matrix `A = W C W^T + alpha I` for exact `A_OO` sub-Cholesky.
+    gram_a: Vec<f64>,
 }
 
 impl RtiSolver {
@@ -319,6 +325,8 @@ impl RtiSolver {
             posterior_std[j] = post_var.sqrt() as f32;
         }
 
+        let cw_t_f32: Vec<f32> = cw_t.iter().map(|&v| v as f32).collect();
+
         Ok(Self {
             room,
             nodes,
@@ -330,6 +338,8 @@ impl RtiSolver {
             weights,
             proj,
             posterior_std,
+            cw_t: cw_t_f32,
+            gram_a: a_mat,
         })
     }
 
@@ -424,8 +434,157 @@ impl RtiSolver {
             }
         }
 
-        // Extract distinct local maxima above statistically grounded noise threshold
         let alert_threshold = 0.72_f32;
+        let hotspots = self.extract_hotspots(&field, &self.posterior_std, alert_threshold);
+
+        Ok(RtiReconstruction {
+            source,
+            nx: self.nx,
+            ny: self.ny,
+            field,
+            posterior_std: self.posterior_std.clone(),
+            link_deltas_db: link_deltas_db.to_vec(),
+            hotspots,
+            max_value: max_val,
+            alert_threshold,
+            online_links: m,
+        })
+    }
+
+    /// Look up the undirected link index joining two node IDs (`tx_id != rx_id`).
+    #[must_use]
+    pub fn find_link_by_node_ids(&self, tx_id: usize, rx_id: usize) -> Option<usize> {
+        if tx_id == rx_id {
+            return None;
+        }
+        self.links.iter().position(|link| {
+            let ida = self.nodes[link.a].id;
+            let idb = self.nodes[link.b].id;
+            (ida == tx_id && idb == rx_id) || (ida == rx_id && idb == tx_id)
+        })
+    }
+
+    /// Exact masked dual Gaussian-Process reconstruction under missing / dropped links (Monograph #11).
+    ///
+    /// Unlike naive zero-filling (which suffers MNAR target erasure when a shadowing body causes
+    /// packet loss), this extracts the online link index set $\mathcal{O}$, factors the exact SPD
+    /// submatrix $A_{\mathcal{O}\mathcal{O}}$, computes the exact conditional posterior mean
+    /// $\hat{\mathbf{x}}_{\mathcal{O}}$, and inflates posterior variance wherever links dropped.
+    pub fn reconstruct_masked(
+        &self,
+        source: SourceKind,
+        observed_deltas: &[Option<f32>],
+    ) -> Result<RtiReconstruction, CoreError> {
+        let m = self.links.len();
+        if observed_deltas.len() != m {
+            return Err(CoreError::Render(
+                "RTI observed_deltas length must match solver.links.len()".to_owned(),
+            ));
+        }
+
+        let online: Vec<usize> = observed_deltas
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| v.and_then(|x| x.is_finite().then_some(i)))
+            .collect();
+        let mo = online.len();
+
+        // Fast path: all links online -> reuse precomputed linear operator Pi
+        if mo == m {
+            let dense: Vec<f32> = observed_deltas.iter().map(|v| v.unwrap_or(0.0)).collect();
+            return self.reconstruct(source, &dense);
+        }
+
+        let p = self.nx * self.ny;
+        let alert_threshold = 0.72_f32;
+        if mo == 0 {
+            return Ok(RtiReconstruction {
+                source,
+                nx: self.nx,
+                ny: self.ny,
+                field: vec![0.0_f32; p],
+                posterior_std: vec![1.0_f32; p],
+                link_deltas_db: vec![0.0_f32; m],
+                hotspots: Vec::new(),
+                max_value: 0.0,
+                alert_threshold,
+                online_links: 0,
+            });
+        }
+
+        // 1. Slice exact SPD submatrix A_OO (mo x mo) and observed vector y_O
+        let mut a_oo = vec![0.0_f64; mo * mo];
+        let mut y_o = vec![0.0_f64; mo];
+        for (r, &li) in online.iter().enumerate() {
+            y_o[r] = f64::from(observed_deltas[li].unwrap_or(0.0));
+            for (c, &lj) in online.iter().enumerate() {
+                a_oo[r * mo + c] = self.gram_a[li * m + lj];
+            }
+        }
+
+        // 2. Factor A_OO = L_OO * L_OO^T and solve A_OO * z = y_O
+        let l_oo = cholesky_lower(&a_oo, mo)?;
+        let z_vec = cholesky_solve(&l_oo, mo, &y_o);
+
+        // 3. Evaluate exact masked posterior mean x_hat_O = (C W^T)_{:, O} * z_vec
+        //    and exact inflated posterior std sqrt(1 - ||L_OO^{-1} (C W^T)_{j, O}^T||^2)
+        let mut field = vec![0.0_f32; p];
+        let mut post_std = vec![1.0_f32; p];
+        let mut max_val = 0.0_f32;
+        let mut b_row = vec![0.0_f64; mo];
+        let mut u_buf = vec![0.0_f64; mo];
+
+        for j in 0..p {
+            let mut sum = 0.0_f64;
+            let row_off = j * m;
+            for (r, &li) in online.iter().enumerate() {
+                let b_val = f64::from(self.cw_t[row_off + li]);
+                b_row[r] = b_val;
+                sum += b_val * z_vec[r];
+            }
+            let clamped = (sum as f32).max(0.0);
+            field[j] = clamped;
+            if clamped > max_val {
+                max_val = clamped;
+            }
+
+            // Forward substitution L_OO * u = b_row -> ||u||^2 = b^T A_OO^{-1} b
+            let mut explained = 0.0_f64;
+            for r in 0..mo {
+                let mut acc = b_row[r];
+                for c in 0..r {
+                    acc -= l_oo[r * mo + c] * u_buf[c];
+                }
+                let val = acc / l_oo[r * mo + r];
+                u_buf[r] = val;
+                explained += val * val;
+            }
+            post_std[j] = (1.0 - explained).clamp(0.02, 1.0).sqrt() as f32;
+        }
+
+        let hotspots = self.extract_hotspots(&field, &post_std, alert_threshold);
+        let link_deltas_db = observed_deltas.iter().map(|v| v.unwrap_or(0.0)).collect();
+
+        Ok(RtiReconstruction {
+            source,
+            nx: self.nx,
+            ny: self.ny,
+            field,
+            posterior_std: post_std,
+            link_deltas_db,
+            hotspots,
+            max_value: max_val,
+            alert_threshold,
+            online_links: mo,
+        })
+    }
+
+    fn extract_hotspots(
+        &self,
+        field: &[f32],
+        post_std: &[f32],
+        alert_threshold: f32,
+    ) -> Vec<RtiHotspot> {
         let mut candidates: Vec<(usize, usize, f32)> = Vec::new();
         for iy in 1..(self.ny - 1) {
             for ix in 1..(self.nx - 1) {
@@ -454,7 +613,6 @@ impl RtiSolver {
         }
         candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
 
-        // Non-maximum suppression within 0.95 m to report distinct physical scatterer clouds
         let mut hotspots: Vec<RtiHotspot> = Vec::new();
         for (ix, iy, peak) in candidates {
             let cx = self.xs[ix];
@@ -465,8 +623,7 @@ impl RtiSolver {
             {
                 continue;
             }
-            let std_here = self.posterior_std[iy * self.nx + ix];
-            // Calibrated 90% spatial uncertainty radius (wider where link coverage is sparser)
+            let std_here = post_std[iy * self.nx + ix];
             let unc_r = (0.28 + 0.42 * std_here).clamp(0.28, 0.85);
             hotspots.push(RtiHotspot {
                 x_m: cx,
@@ -479,18 +636,7 @@ impl RtiSolver {
                 break;
             }
         }
-
-        Ok(RtiReconstruction {
-            source,
-            nx: self.nx,
-            ny: self.ny,
-            field,
-            posterior_std: self.posterior_std.clone(),
-            link_deltas_db: link_deltas_db.to_vec(),
-            hotspots,
-            max_value: max_val,
-            alert_threshold,
-        })
+        hotspots
     }
 }
 

@@ -14,11 +14,14 @@
 #![forbid(unsafe_code)]
 
 use std::env;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use seefi_core::fixture::generate_canonical_v1;
@@ -33,7 +36,8 @@ use seefi_core::render::{
 };
 use seefi_core::render3d::OrbitCamera;
 use seefi_core::replay::read_paired_replay;
-use seefi_core::rti::{RtiRoomGeometry, RtiSolver, canonical_rti_scatterers};
+use seefi_core::rti::{RtiReconstruction, RtiRoomGeometry, RtiSolver, canonical_rti_scatterers};
+use seefi_core::rti_ingest::{RtiMeshTracker, parse_room_topology_json, parse_rti_mesh_line};
 use seefi_core::scene_fresnel::{Fresnel3DConfig, render_fresnel_3d};
 use seefi_core::scene_localize::{Localize3DConfig, render_emitters_3d};
 use seefi_core::scene_rti::{Rti3DConfig, render_rti_3d};
@@ -41,6 +45,9 @@ use seefi_core::scene_terrain::{Terrain3DConfig, render_terrain_3d};
 use seefi_core::sha256::sha256_hex;
 use seefi_core::spectrum::{SpectrumTimeline, TimelineEntry};
 use seefi_core::units::{CalibrationState, FrequencyRange, Hz};
+use seefi_core::wifi_scan::{
+    WifiBand, WifiScanObservation, scan_live_os_wifi, wifi_snapshots_to_timeline,
+};
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -119,6 +126,11 @@ struct InstrumentApp {
     last_cursor_xy: Option<(f64, f64)>,
     anim_time_sec: f32,
     rti_solver: Option<RtiSolver>,
+    live_rti_rx: Option<Receiver<RtiReconstruction>>,
+    live_rti_recon: Option<RtiReconstruction>,
+    live_wifi_rx: Option<Receiver<Vec<WifiScanObservation>>>,
+    live_wifi_band: WifiBand,
+    live_wifi_history: Vec<Vec<WifiScanObservation>>,
     fresnel_model: FresnelLinkModel,
     timeline: SpectrumTimeline,
     live_session: Option<LiveSweepSession>,
@@ -171,6 +183,11 @@ impl InstrumentApp {
             last_cursor_xy: None,
             anim_time_sec: 0.0,
             rti_solver: RtiSolver::build_default(RtiRoomGeometry::default()).ok(),
+            live_rti_rx: None,
+            live_rti_recon: None,
+            live_wifi_rx: None,
+            live_wifi_band: WifiBand::Band24Ghz,
+            live_wifi_history: Vec::new(),
             fresnel_model: FresnelLinkModel::canonical_2437mhz(),
             timeline,
             live_session: None,
@@ -211,6 +228,11 @@ impl InstrumentApp {
             last_cursor_xy: None,
             anim_time_sec: 0.0,
             rti_solver: RtiSolver::build_default(RtiRoomGeometry::default()).ok(),
+            live_rti_rx: None,
+            live_rti_recon: None,
+            live_wifi_rx: None,
+            live_wifi_band: WifiBand::Band24Ghz,
+            live_wifi_history: Vec::new(),
             fresnel_model: FresnelLinkModel::canonical_2437mhz(),
             timeline,
             live_session: Some(session),
@@ -329,10 +351,44 @@ impl InstrumentApp {
     }
 
     fn poll_live_events(&mut self) -> bool {
-        let Some(sess) = self.live_session.as_mut() else {
-            return false;
-        };
         let mut changed = false;
+
+        // 1. Poll live zero-hardware OS Wi-Fi scanner snapshots
+        if let Some(rx) = self.live_wifi_rx.as_ref() {
+            while let Ok(obs) = rx.try_recv() {
+                self.live_wifi_history.push(obs);
+                if self.live_wifi_history.len() > 80 {
+                    let drop_n = self.live_wifi_history.len() - 80;
+                    self.live_wifi_history.drain(0..drop_n);
+                }
+                if let Ok(tl) = wifi_snapshots_to_timeline(
+                    SourceKind::Live,
+                    self.live_wifi_band,
+                    &self.live_wifi_history,
+                    1_500,
+                ) {
+                    self.timeline = tl;
+                    self.max_t_ms = (self.live_wifi_history.len() as u64) * 1_500 + 100;
+                    if !self.frozen {
+                        self.playhead_ms = self.max_t_ms;
+                    }
+                    changed = true;
+                }
+            }
+        }
+
+        // 2. Poll live multi-node ESP32 RTI mesh frames
+        if let Some(rx) = self.live_rti_rx.as_ref() {
+            while let Ok(recon) = rx.try_recv() {
+                self.live_rti_recon = Some(recon);
+                changed = true;
+            }
+        }
+
+        // 3. Poll live receive-only hackrf_sweep session
+        let Some(sess) = self.live_session.as_mut() else {
+            return changed;
+        };
         let mut ended = false;
         for _ in 0..32 {
             match sess.try_recv_event() {
@@ -399,6 +455,21 @@ impl InstrumentApp {
                     .rti_solver
                     .as_ref()
                     .ok_or_else(|| "RTI solver failed to initialize".to_owned())?;
+                if let Some(live_recon) = self.live_rti_recon.as_ref() {
+                    return render_rti_3d(
+                        solver,
+                        live_recon,
+                        Rti3DConfig {
+                            width: w,
+                            height: h,
+                            palette,
+                            camera: self.camera,
+                            time_sec: self.anim_time_sec,
+                            show_minimap: true,
+                        },
+                    )
+                    .map_err(|e| e.to_string());
+                }
                 let targets = canonical_rti_scatterers(self.anim_time_sec);
                 let seed = 0x5EEF_1010_u64
                     .wrapping_add(((self.anim_time_sec * 10.0).round() as i64) as u64);
@@ -902,6 +973,14 @@ fn main() -> ExitCode {
             println!(
                 "                                   Open ephemeral live receive-only waterfall"
             );
+            println!("  seefi-ui --live-wifi [--band 2.4|5] [--mode spectrum|terrain]");
+            println!(
+                "                                   Zero-hardware live OS Wi-Fi scanner (MAC-scrubbed)"
+            );
+            println!("  seefi-ui --live-rti <PATH|-> [--room <JSON>]");
+            println!(
+                "                                   Stream live multi-node ESP32 through-wall RTI mesh"
+            );
             println!("  seefi-ui --bench                 Run headless Gate G2 2D + 3D benchmark");
             println!("  seefi-ui --version               Print version");
             println!();
@@ -922,6 +1001,173 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             };
+        }
+        Some("--live-wifi") => {
+            let flags = &args[1..];
+            let initial_mode = match parse_flag_value(flags, "--mode") {
+                Some(m) => match ViewMode::from_flag(m) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => ViewMode::Spectrum2D,
+            };
+            let band = match parse_flag_value(flags, "--band") {
+                Some("5") => WifiBand::Band5Ghz,
+                Some("6") => WifiBand::Band6Ghz,
+                _ => WifiBand::Band24Ghz,
+            };
+            let salt = (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0x5EEF_1234, |d| d.as_nanos() as u64);
+
+            let initial_obs = match scan_live_os_wifi(salt, false) {
+                Ok((_, obs)) => obs,
+                Err(err) => {
+                    eprintln!("warning: initial OS Wi-Fi scan unavailable ({err}); starting empty");
+                    Vec::new()
+                }
+            };
+            let history = vec![initial_obs; 8];
+            let tl = match wifi_snapshots_to_timeline(SourceKind::Live, band, &history, 1_500) {
+                Ok(t) => t,
+                Err(err) => {
+                    eprintln!("error building live Wi-Fi timeline: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                loop {
+                    thread::sleep(Duration::from_millis(1_800));
+                    if let Ok((_, obs)) = scan_live_os_wifi(salt, false)
+                        && tx.send(obs).is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+
+            let mut app = match InstrumentApp::new_offline(tl, initial_mode) {
+                Ok(a) => a,
+                Err(err) => {
+                    eprintln!("error initializing live Wi-Fi viewer: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            app.live_wifi_rx = Some(rx);
+            app.live_wifi_band = band;
+            app.live_wifi_history = history;
+
+            let Ok(event_loop) = EventLoop::new() else {
+                eprintln!("error: unable to create native window event loop");
+                return ExitCode::FAILURE;
+            };
+            if let Err(err) = event_loop.run_app(&mut app) {
+                eprintln!("event loop error: {err}");
+                return ExitCode::FAILURE;
+            }
+            return ExitCode::SUCCESS;
+        }
+        Some("--live-rti") => {
+            let source_spec = args
+                .get(1)
+                .filter(|a| !a.starts_with("--"))
+                .map_or("-", String::as_str)
+                .to_owned();
+            let flags = &args[1..];
+            let solver = if let Some(room_path) = parse_flag_value(flags, "--room") {
+                let text = match fs::read_to_string(room_path) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("error reading --room '{room_path}': {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                match parse_room_topology_json(&text).and_then(|topo| {
+                    RtiSolver::build(topo.room, topo.nodes, 36, 30, 0.14, 0.85, 0.22)
+                }) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error parsing --room '{room_path}': {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                match RtiSolver::build_default(RtiRoomGeometry::default()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error initializing RTI solver: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            };
+
+            let tl = match generate_canonical_v1() {
+                Ok((_, t)) => t,
+                Err(e) => {
+                    eprintln!("error initializing fallback timeline: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let (tx, rx) = mpsc::channel();
+            let bg_solver = solver.clone();
+            thread::spawn(move || {
+                let mut tracker = RtiMeshTracker::new(bg_solver, 5, 2500);
+                let total_links = tracker.solver.links.len().max(1);
+                let mut counter = 0usize;
+                let mut process_line = |line: &str| {
+                    if let Ok(Some(pkt)) = parse_rti_mesh_line(line)
+                        && tracker.push_packet(pkt).is_some()
+                    {
+                        counter += 1;
+                        if tracker.is_calibrated() && counter >= total_links {
+                            counter = 0;
+                            if let Ok(Some(recon)) = tracker.reconstruct_now(SourceKind::Live) {
+                                let _ = tx.send(recon);
+                            }
+                        }
+                    }
+                };
+                if source_spec == "-" {
+                    let stdin = io::stdin();
+                    for line in stdin.lock().lines().map_while(Result::ok) {
+                        process_line(&line);
+                    }
+                } else if let Ok(file) = File::open(&source_spec) {
+                    for line in BufReader::new(file).lines().map_while(Result::ok) {
+                        process_line(&line);
+                    }
+                }
+                if tracker.is_calibrated()
+                    && let Ok(Some(recon)) = tracker.reconstruct_now(SourceKind::Live)
+                {
+                    let _ = tx.send(recon);
+                }
+            });
+
+            let mut app = match InstrumentApp::new_offline(tl, ViewMode::Rti3D) {
+                Ok(a) => a,
+                Err(err) => {
+                    eprintln!("error initializing live RTI viewer: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            app.rti_solver = Some(solver);
+            app.live_rti_rx = Some(rx);
+
+            let Ok(event_loop) = EventLoop::new() else {
+                eprintln!("error: unable to create native window event loop");
+                return ExitCode::FAILURE;
+            };
+            if let Err(err) = event_loop.run_app(&mut app) {
+                eprintln!("event loop error: {err}");
+                return ExitCode::FAILURE;
+            }
+            return ExitCode::SUCCESS;
         }
         Some("--live-hackrf") => {
             let flags = &args[1..];
