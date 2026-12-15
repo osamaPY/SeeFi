@@ -26,6 +26,9 @@ use std::time::{Duration, Instant};
 
 use seefi_core::fixture::generate_canonical_v1;
 use seefi_core::fresnel::FresnelLinkModel;
+use seefi_core::holography::{
+    AxialFocusSlice, PlanarHologram, reconstruct_asm_2d, run_canonical_holography,
+};
 use seefi_core::live_hackrf::{HackRfSweepArgs, LiveEvent, LiveSessionOptions, LiveSweepSession};
 use seefi_core::localize::run_canonical_localization;
 use seefi_core::palette::PaletteKind;
@@ -34,11 +37,12 @@ use seefi_core::render::{
     FrameBuffer, RenderConfig, ScaleBounds, benchmark_render_latency, plot_x_bounds,
     render_instrument,
 };
-use seefi_core::render3d::OrbitCamera;
+use seefi_core::render3d::{OrbitCamera, draw_mode_dock, draw_universal_help_overlay};
 use seefi_core::replay::read_paired_replay;
 use seefi_core::rti::{RtiReconstruction, RtiRoomGeometry, RtiSolver, canonical_rti_scatterers};
 use seefi_core::rti_ingest::{RtiMeshTracker, parse_room_topology_json, parse_rti_mesh_line};
 use seefi_core::scene_fresnel::{Fresnel3DConfig, render_fresnel_3d};
+use seefi_core::scene_holography::{Holography3DConfig, render_holography_3d};
 use seefi_core::scene_localize::{Localize3DConfig, render_emitters_3d};
 use seefi_core::scene_rti::{Rti3DConfig, render_rti_3d};
 use seefi_core::scene_terrain::{Terrain3DConfig, render_terrain_3d};
@@ -65,6 +69,7 @@ enum ViewMode {
     Rti3D,
     Emitters3D,
     Fresnel3D,
+    Holography3D,
 }
 
 impl ViewMode {
@@ -75,9 +80,33 @@ impl ViewMode {
             "rti" => Ok(Self::Rti3D),
             "emitters" | "localize" => Ok(Self::Emitters3D),
             "fresnel" => Ok(Self::Fresnel3D),
+            "holography" | "holo" => Ok(Self::Holography3D),
             other => Err(format!(
-                "unknown --mode '{other}' (expected spectrum, terrain, rti, emitters, or fresnel)"
+                "unknown --mode '{other}' (expected spectrum, terrain, rti, emitters, fresnel, or holography)"
             )),
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Spectrum2D => 0,
+            Self::Terrain3D => 1,
+            Self::Rti3D => 2,
+            Self::Emitters3D => 3,
+            Self::Fresnel3D => 4,
+            Self::Holography3D => 5,
+        }
+    }
+
+    const fn from_index(idx: usize) -> Option<Self> {
+        match idx {
+            0 => Some(Self::Spectrum2D),
+            1 => Some(Self::Terrain3D),
+            2 => Some(Self::Rti3D),
+            3 => Some(Self::Emitters3D),
+            4 => Some(Self::Fresnel3D),
+            5 => Some(Self::Holography3D),
+            _ => None,
         }
     }
 
@@ -115,6 +144,13 @@ impl ViewMode {
                 pitch_deg: 26.0,
                 fov_y_deg: 37.0,
             },
+            Self::Holography3D => OrbitCamera {
+                target: seefi_core::render3d::Vec3::new(0.14, 0.12, 1.24),
+                distance: 9.2,
+                yaw_deg: -54.0,
+                pitch_deg: 21.0,
+                fov_y_deg: 37.0,
+            },
         }
     }
 }
@@ -124,6 +160,11 @@ struct InstrumentApp {
     camera: OrbitCamera,
     dragging_orbit: bool,
     last_cursor_xy: Option<(f64, f64)>,
+    cursor_xy: (f64, f64),
+    dock_rects: [(i32, i32, i32, i32); 6],
+    show_help: bool,
+    holo_cache: Option<(PlanarHologram, AxialFocusSlice)>,
+    holo_focus_m: f32,
     anim_time_sec: f32,
     rti_solver: Option<RtiSolver>,
     live_rti_rx: Option<Receiver<RtiReconstruction>>,
@@ -181,6 +222,11 @@ impl InstrumentApp {
             camera: initial_mode.default_camera(),
             dragging_orbit: false,
             last_cursor_xy: None,
+            cursor_xy: (0.0, 0.0),
+            dock_rects: [(0, 0, 0, 0); 6],
+            show_help: false,
+            holo_cache: run_canonical_holography(2.00).ok().map(|(h, _, a)| (h, a)),
+            holo_focus_m: 2.00,
             anim_time_sec: 0.0,
             rti_solver: RtiSolver::build_default(RtiRoomGeometry::default()).ok(),
             live_rti_rx: None,
@@ -226,6 +272,11 @@ impl InstrumentApp {
             camera: initial_mode.default_camera(),
             dragging_orbit: false,
             last_cursor_xy: None,
+            cursor_xy: (0.0, 0.0),
+            dock_rects: [(0, 0, 0, 0); 6],
+            show_help: false,
+            holo_cache: run_canonical_holography(2.00).ok().map(|(h, _, a)| (h, a)),
+            holo_focus_m: 2.00,
             anim_time_sec: 0.0,
             rti_solver: RtiSolver::build_default(RtiRoomGeometry::default()).ok(),
             live_rti_rx: None,
@@ -518,6 +569,29 @@ impl InstrumentApp {
                 },
             )
             .map_err(|e| e.to_string()),
+            ViewMode::Holography3D => {
+                let (holo, axial) = self
+                    .holo_cache
+                    .as_ref()
+                    .ok_or_else(|| "holography cache failed to initialize".to_owned())?;
+                let recon =
+                    reconstruct_asm_2d(holo, self.holo_focus_m, true).map_err(|e| e.to_string())?;
+                render_holography_3d(
+                    holo,
+                    &recon,
+                    axial,
+                    Holography3DConfig {
+                        width: w,
+                        height: h,
+                        palette,
+                        camera: self.camera,
+                        focus_range_m: self.holo_focus_m,
+                        time_sec: self.anim_time_sec,
+                        show_inset: true,
+                    },
+                )
+                .map_err(|e| e.to_string())
+            }
         }
     }
 
@@ -561,9 +635,14 @@ impl InstrumentApp {
                 };
         }
 
-        let Ok(fb) = self.render_current_frame() else {
+        let Ok(mut fb) = self.render_current_frame() else {
             return;
         };
+        // Overlay interactive clickable 6-mode dock + universal ? help modal
+        self.dock_rects = draw_mode_dock(&mut fb, self.mode.index(), self.config.palette);
+        if self.show_help {
+            draw_universal_help_overlay(&mut fb, self.mode.index(), self.config.palette);
+        }
         let Some(surface) = self.surface.as_mut() else {
             return;
         };
@@ -588,7 +667,7 @@ impl ApplicationHandler for InstrumentApp {
         }
         let attrs = Window::default_attributes()
             .with_title(format!(
-                "SeeFi — {} [{}] · Keys 1-5: 2D/3D Modes",
+                "SeeFi — {} [{}] · Keys 1-6: 2D/3D Modes",
                 self.timeline.source().badge(),
                 self.timeline.calibration().power_unit().display_label()
             ))
@@ -662,12 +741,28 @@ impl ApplicationHandler for InstrumentApp {
                 button: MouseButton::Left,
                 ..
             } => {
+                if state == ElementState::Pressed {
+                    let cx = self.cursor_xy.0 as i32;
+                    let cy = self.cursor_xy.1 as i32;
+                    for (idx, &(rx, ry, rw, rh)) in self.dock_rects.iter().enumerate() {
+                        if cx >= rx && cx < rx + rw && cy >= ry && cy < ry + rh {
+                            if let Some(next_mode) = ViewMode::from_index(idx) {
+                                self.set_mode(next_mode);
+                                if let Some(win) = self.window.as_ref() {
+                                    win.request_redraw();
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
                 self.dragging_orbit = state == ElementState::Pressed && self.mode.is_3d();
                 if !self.dragging_orbit {
                     self.last_cursor_xy = None;
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_xy = (position.x, position.y);
                 if self.mode.is_3d() {
                     if self.dragging_orbit {
                         if let Some((lx, ly)) = self.last_cursor_xy {
@@ -721,8 +816,8 @@ impl ApplicationHandler for InstrumentApp {
                         self.last_tick = Instant::now();
                     }
                     Key::Named(NamedKey::Escape) => {
-                        if self.config.show_help_overlay {
-                            self.config.show_help_overlay = false;
+                        if self.show_help {
+                            self.show_help = false;
                         } else {
                             event_loop.exit();
                             return;
@@ -740,6 +835,7 @@ impl ApplicationHandler for InstrumentApp {
                         "3" => self.set_mode(ViewMode::Rti3D),
                         "4" => self.set_mode(ViewMode::Emitters3D),
                         "5" => self.set_mode(ViewMode::Fresnel3D),
+                        "6" => self.set_mode(ViewMode::Holography3D),
                         "q" | "Q" => {
                             event_loop.exit();
                             return;
@@ -762,21 +858,30 @@ impl ApplicationHandler for InstrumentApp {
                         "+" | "=" => self.zoom(true),
                         "-" | "_" => self.zoom(false),
                         "[" => {
-                            self.config.scale.min_db -= 5.0;
-                            self.config.scale.max_db -= 5.0;
+                            if self.mode == ViewMode::Holography3D {
+                                self.holo_focus_m = (self.holo_focus_m - 0.05).clamp(1.10, 2.90);
+                            } else {
+                                self.config.scale.min_db -= 5.0;
+                                self.config.scale.max_db -= 5.0;
+                            }
                         }
                         "]" => {
-                            self.config.scale.min_db += 5.0;
-                            self.config.scale.max_db += 5.0;
+                            if self.mode == ViewMode::Holography3D {
+                                self.holo_focus_m = (self.holo_focus_m + 0.05).clamp(1.10, 2.90);
+                            } else {
+                                self.config.scale.min_db += 5.0;
+                                self.config.scale.max_db += 5.0;
+                            }
                         }
                         "r" | "R" => {
                             self.config.freq_view = None;
                             self.config.scale = ScaleBounds::default();
-                            self.config.show_help_overlay = false;
+                            self.show_help = false;
+                            self.holo_focus_m = 2.00;
                             self.camera = self.mode.default_camera();
                         }
                         "?" | "h" | "H" => {
-                            self.config.show_help_overlay = !self.config.show_help_overlay;
+                            self.show_help = !self.show_help;
                         }
                         "s" | "S" => self.save_still(),
                         _ => needs_redraw = false,
@@ -927,6 +1032,24 @@ fn run_bench_mode() -> Result<(), String> {
         )
         .map_err(|e| e.to_string())
     })?;
+    let (holo_bench, _, axial_bench) = run_canonical_holography(2.00).map_err(|e| e.to_string())?;
+    bench_3d_scene("3d-holography", w3, h3, 12, |i| {
+        let focus = 1.90 + ((i % 5) as f32) * 0.05;
+        let recon = reconstruct_asm_2d(&holo_bench, focus, true).map_err(|e| e.to_string())?;
+        render_holography_3d(
+            &holo_bench,
+            &recon,
+            &axial_bench,
+            Holography3DConfig {
+                width: w3,
+                height: h3,
+                focus_range_m: focus,
+                time_sec: (i as f32) * 0.15,
+                ..Holography3DConfig::default()
+            },
+        )
+        .map_err(|e| e.to_string())
+    })?;
 
     let parity_cfg = RenderConfig {
         width: 1440,
@@ -960,7 +1083,7 @@ fn main() -> ExitCode {
             );
             println!();
             println!("USAGE:");
-            println!("  seefi-ui [--mode spectrum|terrain|rti|emitters|fresnel]");
+            println!("  seefi-ui [--mode spectrum|terrain|rti|emitters|fresnel|holography]");
             println!(
                 "                                   Open canonical offline 2D/3D RF workstation"
             );
@@ -985,7 +1108,7 @@ fn main() -> ExitCode {
             println!("  seefi-ui --version               Print version");
             println!();
             println!(
-                "CONTROLS: Keys 1-5 switch 2D/3D modes | Drag to orbit 3D | Scroll to zoom | Space freeze | M mono | S save PNG"
+                "CONTROLS: Keys 1-6 or bottom dock switch modes | Drag orbit | Scroll zoom | [ / ] holo focus | Space freeze | M mono | ? help | S save PNG"
             );
             return ExitCode::SUCCESS;
         }

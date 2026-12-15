@@ -1047,7 +1047,7 @@ impl Canvas3D {
         cur_x += (mode_w as f32) + 12.0;
 
         // Right controls pill
-        let ctrl_lbl = "[1-5] MODES  ·  DRAG ORBIT";
+        let ctrl_lbl = "[1-6] MODES  ·  DRAG ORBIT";
         let ctrl_w = (measure_text(ctrl_lbl, 9.2) + 16.0).round() as i32;
         let ctrl_x = w - 12 - ctrl_w;
         if (cur_x + measure_text(telemetry, 10.0) + 16.0) < (ctrl_x as f32) {
@@ -1246,6 +1246,218 @@ fn gaussian_splat_lut() -> &'static [f32; 256] {
 #[inline]
 fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
     (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+/// Draw the floating anodized 6-mode interactive bottom dock for `seefi-ui` and return
+/// the exact `(x, y, w, h)` click hit-boxes for modes `1..=6`.
+#[must_use]
+pub fn draw_mode_dock(
+    fb: &mut FrameBuffer,
+    active_index: usize,
+    palette: PaletteKind,
+) -> [(i32, i32, i32, i32); 6] {
+    const LABELS: [&str; 6] = [
+        "[1] 2D SPEC",
+        "[2] 3D TERRAIN",
+        "[3] 3D RTI",
+        "[4] 3D EMITTERS",
+        "[5] 3D FRESNEL",
+        "[6] 3D HOLO",
+    ];
+
+    let w = fb.width as i32;
+    let h = fb.height as i32;
+    let compact = w < 900;
+    let font_sz = if compact { 8.4 } else { 9.3 };
+    let pad_x = if compact { 8.0 } else { 11.0 };
+    let gap = if compact { 4 } else { 6 };
+    let pill_h = 22;
+    let mut widths = [0i32; 6];
+    let mut total_w = 0i32;
+    for (i, &lbl) in LABELS.iter().enumerate() {
+        let pw = (measure_text(lbl, font_sz) + pad_x * 2.0).round() as i32;
+        widths[i] = pw;
+        total_w += pw;
+    }
+    total_w += gap * 5;
+
+    let dock_pad = 6;
+    let dock_w = total_w + dock_pad * 2;
+    let dock_h = pill_h + dock_pad * 2;
+    let dock_x = ((w - dock_w) / 2).max(8);
+    let dock_y = (h - 28 - dock_h - 8).max(46);
+
+    let (accent, active_fill, idle_fill, border_col) = match palette {
+        PaletteKind::RadioLight => (
+            tokens::AMBER_ACCENT,
+            Rgb8::new(0x2D, 0x23, 0x13),
+            Rgb8::new(0x13, 0x1A, 0x24),
+            Rgb8::new(0x2E, 0x3B, 0x4E),
+        ),
+        PaletteKind::Mono => (
+            tokens::TEXT_PRIMARY,
+            Rgb8::new(0x30, 0x30, 0x30),
+            Rgb8::new(0x16, 0x16, 0x16),
+            Rgb8::new(0x52, 0x52, 0x52),
+        ),
+    };
+
+    // Frosted outer dock capsule
+    fb.fill_rounded_rect_aa(
+        dock_x,
+        dock_y,
+        dock_w,
+        dock_h,
+        7.0,
+        Rgb8::new(0x0B, 0x10, 0x17),
+        0.86,
+        Some((border_col, 0.85)),
+    );
+
+    let mut rects = [(0i32, 0i32, 0i32, 0i32); 6];
+    let mut cx = dock_x + dock_pad;
+    let py = dock_y + dock_pad;
+    for (i, &lbl) in LABELS.iter().enumerate() {
+        let pw = widths[i];
+        let active = i == active_index;
+        fb.fill_rounded_rect_aa(
+            cx,
+            py,
+            pw,
+            pill_h,
+            4.5,
+            if active { active_fill } else { idle_fill },
+            0.94,
+            Some((if active { accent } else { border_col }, 0.88)),
+        );
+        fb.draw_text_aa(
+            (cx as f32) + pad_x,
+            (py as f32) + 6.5,
+            lbl,
+            font_sz,
+            if active { 1.25 } else { 1.08 },
+            if active { accent } else { tokens::TEXT_MUTED },
+            if active { 0.98 } else { 0.92 },
+        );
+        rects[i] = (cx, py, pw, pill_h);
+        cx += pw + gap;
+    }
+    rects
+}
+
+/// Draw the universal keyboard & mouse control overlay across all six 2D and 3D workstation modes.
+pub fn draw_universal_help_overlay(fb: &mut FrameBuffer, mode_index: usize, palette: PaletteKind) {
+    let w = fb.width as i32;
+    let h = fb.height as i32;
+    let card_w = 560.min(w - 40);
+    let card_h = 318.min(h - 90);
+    let x = (w - card_w) / 2;
+    let y = (h - card_h) / 2;
+
+    let (accent, border_col) = match palette {
+        PaletteKind::RadioLight => (tokens::AMBER_ACCENT, Rgb8::new(0x38, 0x4A, 0x62)),
+        PaletteKind::Mono => (tokens::TEXT_PRIMARY, Rgb8::new(0x64, 0x64, 0x64)),
+    };
+
+    fb.fill_rounded_rect_aa(
+        x,
+        y,
+        card_w,
+        card_h,
+        8.0,
+        Rgb8::new(0x0B, 0x11, 0x1A),
+        0.93,
+        Some((border_col, 0.92)),
+    );
+    fb.fill_rect(x + 1, y + 6, 3, card_h - 12, accent);
+    fb.draw_text_aa(
+        (x + 18) as f32,
+        (y + 16) as f32,
+        "SEEFI 2D + 3D WORKSTATION CONTROLS",
+        12.0,
+        1.40,
+        accent,
+        0.98,
+    );
+    fb.hline(x + 16, x + card_w - 16, y + 36, border_col);
+
+    let mode_note = if mode_index == 5 {
+        "[ / ]          Sweep 3D Wi-Fi Holography ASM focus depth R (1.10 - 2.90 m)"
+    } else {
+        "[ / ]          Shift 2D display scale bounds +/- 5 dB"
+    };
+
+    let rows: [(&str, &str); 11] = [
+        (
+            "1 - 6 / CLICK",
+            "Switch modes: 2D Spec, Terrain, RTI, Emitters, Fresnel, Holography",
+        ),
+        (
+            "LEFT DRAG",
+            "Orbit 3D camera 360 deg (az / el) around active scene",
+        ),
+        (
+            "SCROLL / + -",
+            "Zoom 3D camera distance or 2D frequency span",
+        ),
+        (
+            "ARROWS",
+            "Pan 2D spectrum / scrub frozen sweeps · rotate 3D camera",
+        ),
+        ("SPACE", "Freeze / resume live replay & 3D animation"),
+        ("M", "Toggle Radio-Light Oklab vs. CIE-Y Monochrome palette"),
+        (
+            "D",
+            "Toggle Positive-Peak vs. Linear-RMS detector (2D Spectrum)",
+        ),
+        ("L", "Lock / unlock display scale bounds"),
+        ("FOCUS / SCALE", mode_note),
+        (
+            "S  /  R",
+            "Save bit-exact PNG still  /  Reset camera, zoom & scale",
+        ),
+        (
+            "? / H / ESC",
+            "Toggle this help overlay  /  Quit workstation (Q)",
+        ),
+    ];
+
+    let mut cy = (y + 48) as f32;
+    for (k, desc) in rows {
+        fb.draw_text_aa(
+            (x + 20) as f32,
+            cy,
+            k,
+            9.5,
+            1.25,
+            tokens::TEXT_PRIMARY,
+            0.96,
+        );
+        let text = if k == "FOCUS / SCALE" {
+            mode_note
+        } else {
+            desc
+        };
+        fb.draw_text_aa(
+            (x + 132) as f32,
+            cy,
+            text,
+            9.4,
+            1.08,
+            tokens::TEXT_MUTED,
+            0.94,
+        );
+        cy += 22.0;
+    }
+    fb.draw_text_aa(
+        (x + 20) as f32,
+        (y + card_h - 22) as f32,
+        "PURE RUST · ZERO GPU CRATES · HONEST PHYSICS · NO CAMERA HALLUCINATION",
+        8.6,
+        1.08,
+        accent,
+        0.88,
+    );
 }
 
 #[inline]

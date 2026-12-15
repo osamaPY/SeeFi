@@ -108,7 +108,7 @@ fn cli_end_to_end_fixture_summarize_preview_render_and_import() {
     assert!(imp.status.success());
     assert!(tmp.join("hrf.seefi-meta.json").is_file());
 
-    // 6. All built-in verification gates (Track 1, Live SDR, Track 2 CSI, 3D RTI & 3D Localization)
+    // 6. All built-in verification gates (Track 1, Live SDR, Track 2 CSI, 3D RTI, FTM/MUSIC, Holography & Live Streams)
     for gate in [
         "verify",
         "verify-live-adapter",
@@ -116,6 +116,9 @@ fn cli_end_to_end_fixture_summarize_preview_render_and_import() {
         "verify-csi-stream",
         "rti-verify",
         "localize-verify",
+        "holo-verify",
+        "verify-rti-stream",
+        "verify-wifi-scan",
     ] {
         let out = seefi_cmd().arg(gate).output().unwrap();
         assert!(
@@ -126,7 +129,7 @@ fn cli_end_to_end_fixture_summarize_preview_render_and_import() {
     }
 
     // 7. 3D headless render CLI subcommands
-    for mode in ["terrain", "rti", "emitters", "fresnel"] {
+    for mode in ["terrain", "rti", "emitters", "fresnel", "holography"] {
         let out_3d = tmp.join(format!("test-{mode}.png"));
         let res = seefi_cmd()
             .args(["render-3d", mode, "--out"])
