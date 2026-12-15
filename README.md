@@ -33,9 +33,10 @@ seefi-ui
 
 - [Engineering roadmap & wave schedule](docs/roadmap.md) — locked ADRs, 0-external-crate core/CLI policy, and gated waves.
 - [Visual verification, Gate G1 stills & Wave 3 desktop benchmarks](docs/visual-verification.md) — hero, paused hop/gap, zoomed help overlay, `800×600`, high-contrast monochrome, matched textual summary, and `seefi-ui` `p99` redraw latency (`4.32 ms` at `1920×1080` on pure CPU).
+- [HackRF Pro Linux bench qualification runbook](docs/bench-hackrf-qualification.md) — receive-only process-isolated `hackrf_sweep` adapter & bench checklist (software adapter verified in 3-OS CI; physical hardware run pending owned equipment).
 - [Research and test plan](docs/research.md) · [How Wi-Fi sensing works](docs/how-wifi-sensing-works.md) · [Visual direction](docs/visual-direction.md).
 - [PhD-level foundational library](docs/foundations/README.md) — 10 monographs covering RF propagation, SDR spectral estimation, Wi-Fi CSI/802.11bf, detection theory & privacy, perceptual color science, harmonic/inverse math, EM scattering, art in technology, open-source teardown, and minimal-dependency Rust architecture.
 
 Pure-Rust, minimal-dependency architecture: `0` external crates in `seefi-core` + `seefi-cli`, and only `winit` + `softbuffer` in `seefi-ui` (`#![forbid(unsafe_code)]`). No account, telemetry, background capture, sharing, Python runtime, Electron, or dependency on a research project.
 
-**Status:** Wave 3 (Phase 2 / Issue `#3`) minimal native desktop waterfall (`seefi-ui`) + Wave 2 zero-dependency Rust core & CLI verified across Linux, Windows, and macOS. No live SDR capture (Wave 4), physical hardware qualification, or CSI sensing result (Waves 5–6) yet.
+**Status:** Wave 4 (Phase 3 / Issue `#2` live software boundary) process-isolated receive-only `hackrf_sweep` adapter + Wave 3 minimal desktop waterfall (`seefi-ui`) + Wave 2 zero-dependency core/CLI verified across Linux, Windows, and macOS. Physical HackRF Pro hardware bench run pending owned equipment; Track 2 CSI (Waves 5–6) next.

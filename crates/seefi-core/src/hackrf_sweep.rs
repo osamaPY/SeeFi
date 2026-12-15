@@ -49,12 +49,16 @@ pub struct HackRfImportStats {
 }
 
 #[derive(Debug, Clone)]
-struct CsvChunk {
-    wall_utc_ns: i64,
-    hz_low: u64,
-    hz_high: u64,
-    bin_width_hz: u64,
-    bins: Vec<BinSample>,
+pub(crate) struct CsvChunk {
+    pub(crate) wall_utc_ns: i64,
+    pub(crate) hz_low: u64,
+    pub(crate) hz_high: u64,
+    pub(crate) bin_width_hz: u64,
+    pub(crate) bins: Vec<BinSample>,
+}
+
+pub(crate) fn parse_csv_line_public(line: &str) -> Option<CsvChunk> {
+    parse_csv_line(line)
 }
 
 /// Parse vendor `hackrf_sweep` CSV text into a strictly uncalibrated `Replay` timeline.

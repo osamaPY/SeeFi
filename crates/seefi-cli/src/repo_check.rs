@@ -288,6 +288,11 @@ fn check_no_raw_captures(root: &Path, errors: &mut Vec<String>) {
         let p = Path::new(line);
         if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
             let lower = ext.to_ascii_lowercase();
+            if lower == "py" {
+                errors.push(format!(
+                    "{line}: Python file tracked in git (pure-Rust policy forbids Python)"
+                ));
+            }
             if FORBIDDEN_CAPTURE_EXTS.contains(&lower.as_str()) {
                 errors.push(format!(
                     "{line}: forbidden raw RF/packet capture file tracked in git"

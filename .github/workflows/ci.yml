@@ -55,6 +55,9 @@ jobs:
       - name: Run Gate G2 native desktop rasterizer benchmark and parity check
         run: cargo run --locked --release --bin seefi-ui -- --bench
 
+      - name: Run Wave 4 live hackrf_sweep subprocess adapter verification
+        run: cargo run --locked --bin seefi -- verify-live-adapter
+
       - name: Verify POSIX installer syntax (Unix)
         if: runner.os != 'Windows'
         shell: bash

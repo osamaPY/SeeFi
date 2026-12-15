@@ -6,15 +6,19 @@ mod repo_check;
 
 use std::env;
 use std::fs;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
+use std::thread;
+use std::time::Duration;
 
 use seefi_core::CORE_SCHEMA_VERSION;
 use seefi_core::csi::{AbstainReason, MotionVerdict};
 use seefi_core::fixture::{generate_canonical_v1, generate_faults_v1};
 use seefi_core::hackrf_sweep::{HackRfSweepImportConfig, import_hackrf_sweep_csv};
+use seefi_core::live_hackrf::{HackRfSweepArgs, LiveSessionOptions, LiveSweepSession};
 use seefi_core::palette::PaletteKind;
-use seefi_core::provenance::{DetectorMode, SourceKind};
+use seefi_core::provenance::{DetectorMode, GainConfig, SourceKind};
 use seefi_core::render::{
     RenderConfig, ScaleBounds, render_ascii_preview, render_instrument, render_trace_svg,
 };
@@ -63,6 +67,14 @@ fn print_help() {
         "                                          Render bit-exact headless instrument still"
     );
     println!("  verify [--out-dir <DIR>]                Run full Gate G1 offline acceptance suite");
+    println!("  live-hackrf --low-mhz <M> --high-mhz <M> [--bin-hz <W>] [--lna <DB>] [--vga <DB>]");
+    println!("              [--max-sweeps <N>] [--record-out <DIR>] [--bin-path <PATH>]");
+    println!(
+        "                                          Run foreground receive-only hackrf_sweep session"
+    );
+    println!(
+        "  verify-live-adapter                     Verify subprocess adapter, disconnect & stall gaps"
+    );
     println!("  --help | --version                      Show help or version");
 }
 
@@ -74,10 +86,12 @@ fn print_status() {
     println!(
         "  track1_offline:     ready (synthetic fixtures, paired replay, hackrf_sweep CSV, PNG/SVG)"
     );
-    println!("  desktop_ui:         not implemented (deferred to Wave 3 / Issue #3)");
-    println!("  live_sdr_capture:   not implemented (deferred to Wave 4 / Issue #2 live)");
-    println!("  hardware_qualified: false");
-    println!("  csi_sensing:        not implemented (Track 2 deferred per ADR-4)");
+    println!("  desktop_ui:         ready (seefi-ui on winit + softbuffer, Gate G2 verified)");
+    println!(
+        "  live_sdr_adapter:   ready (receive-only hackrf_sweep pipe; physical bench pending hardware)"
+    );
+    println!("  hardware_qualified: false (Linux HackRF Pro bench run pending owned equipment)");
+    println!("  csi_sensing:        not implemented (Track 2 deferred to Waves 5-6)");
 }
 
 fn run_self_check() -> Result<(), String> {
@@ -516,6 +530,214 @@ fn run_gate_g1_verify(out_dir_opt: Option<&Path>) -> Result<(), String> {
     result
 }
 
+fn cmd_live_hackrf(args: &[String]) -> Result<(), String> {
+    let low_mhz = parse_flag_value(args, "--low-mhz")
+        .unwrap_or("2400")
+        .parse::<u32>()
+        .map_err(|_| "invalid --low-mhz".to_owned())?;
+    let high_mhz = parse_flag_value(args, "--high-mhz")
+        .unwrap_or("2480")
+        .parse::<u32>()
+        .map_err(|_| "invalid --high-mhz".to_owned())?;
+    let bin_width_hz = parse_flag_value(args, "--bin-hz")
+        .unwrap_or("500000")
+        .parse::<u32>()
+        .map_err(|_| "invalid --bin-hz".to_owned())?;
+    let lna_db = parse_flag_value(args, "--lna")
+        .unwrap_or("16")
+        .parse::<u8>()
+        .map_err(|_| "invalid --lna".to_owned())?;
+    let vga_db = parse_flag_value(args, "--vga")
+        .unwrap_or("20")
+        .parse::<u8>()
+        .map_err(|_| "invalid --vga".to_owned())?;
+    let max_sweeps = parse_flag_value(args, "--max-sweeps")
+        .unwrap_or("20")
+        .parse::<usize>()
+        .map_err(|_| "invalid --max-sweeps".to_owned())?;
+    let bin_path = parse_flag_value(args, "--bin-path").unwrap_or("hackrf_sweep");
+    let record_out = parse_flag_value(args, "--record-out").map(PathBuf::from);
+    let rf_amp_enabled = args.iter().any(|a| a == "--amp");
+
+    let sweep_args = HackRfSweepArgs {
+        low_mhz,
+        high_mhz,
+        bin_width_hz,
+        gain: GainConfig {
+            rf_amp_enabled,
+            lna_db,
+            vga_db,
+        },
+        serial: parse_flag_value(args, "--serial").map(str::to_owned),
+        sweep_limit: Some(max_sweeps as u32),
+    };
+
+    eprintln!(
+        "LIVE RECEIVE-ONLY SESSION: {bin_path} ({low_mhz}..{high_mhz} MHz, bin {bin_width_hz} Hz, LNA {lna_db} dB, VGA {vga_db} dB, ephemeral unless --record-out)"
+    );
+    let session =
+        LiveSweepSession::spawn_hackrf_sweep(bin_path, &sweep_args, LiveSessionOptions::default())
+            .map_err(|e| e.to_string())?;
+    let (tl, stats) = session
+        .collect_bounded(max_sweeps, Duration::from_secs(2), Duration::from_secs(30))
+        .map_err(|e| e.to_string())?;
+
+    let summary = WindowSummary::from_timeline(&tl);
+    print!("{}", summary.format_tabular());
+    eprintln!(
+        "LIVE SUMMARY: sweeps={} stall_gaps={} disconnect_gaps={} backpressure_gaps={} abnormal_exit={}",
+        stats.sweeps_collected,
+        stats.stall_gaps,
+        stats.disconnect_gaps,
+        stats.backpressure_gaps,
+        stats.ended_abnormally
+    );
+
+    if let Some(dir) = record_out {
+        let paths =
+            write_paired_replay(&dir, "hackrf_live_bench", &tl).map_err(|e| e.to_string())?;
+        eprintln!(
+            "recorded aggregate-only receipt: {} (sha256={})",
+            paths.meta_path.display(),
+            paths.data_sha256
+        );
+    }
+    Ok(())
+}
+
+/// Pure-Rust hidden subprocess fixture emitter used by `verify-live-adapter` in 3-OS CI.
+fn cmd_mock_hackrf(mode: &str) -> ExitCode {
+    let emit_sweep = |sec: &str, peak: f32, include_second_half: bool| {
+        let mut out = io::stdout().lock();
+        let _ = writeln!(
+            out,
+            "2026-12-15, 10:00:{sec}, 2400000000, 2405000000, 1000000.00, 20, -88.0, -87.5, -88.2, -87.9, -88.1"
+        );
+        let _ = writeln!(
+            out,
+            "2026-12-15, 10:00:{sec}, 2410000000, 2415000000, 1000000.00, 20, -87.0, -86.5, {peak:.1}, -86.8, -87.2"
+        );
+        if include_second_half {
+            let _ = writeln!(
+                out,
+                "2026-12-15, 10:00:{sec}, 2405000000, 2410000000, 1000000.00, 20, -87.8, -88.0, -87.6, -87.9, -88.1"
+            );
+            let _ = writeln!(
+                out,
+                "2026-12-15, 10:00:{sec}, 2415000000, 2420000000, 1000000.00, 20, -88.2, -88.0, -87.9, -88.1, -88.3"
+            );
+        }
+        let _ = out.flush();
+    };
+
+    match mode {
+        "normal" => {
+            emit_sweep("00.000000", -42.0, true);
+            thread::sleep(Duration::from_millis(20));
+            emit_sweep("00.050000", -42.5, false); // dropped quarter-bands -> Missing
+            thread::sleep(Duration::from_millis(20));
+            emit_sweep("00.100000", -41.8, true);
+            ExitCode::SUCCESS
+        }
+        "disconnect" => {
+            emit_sweep("00.000000", -43.0, true);
+            thread::sleep(Duration::from_millis(20));
+            emit_sweep("00.050000", -43.2, true);
+            // Simulate sudden USB disconnect / non-zero hackrf_sweep exit.
+            ExitCode::from(1)
+        }
+        "stall" => {
+            emit_sweep("00.000000", -44.0, true);
+            thread::sleep(Duration::from_millis(350));
+            emit_sweep("00.350000", -44.1, true);
+            ExitCode::SUCCESS
+        }
+        _ => ExitCode::from(2),
+    }
+}
+
+/// Cross-platform pure-Rust verification of the process-isolated live `hackrf_sweep` adapter.
+fn run_verify_live_adapter() -> Result<(), String> {
+    let exe = env::current_exe().map_err(|e| format!("failed to locate current exe: {e}"))?;
+
+    // 1. Normal interleaved stream with dropped quarter-bands -> Missing bins + LIVE provenance.
+    let mut cmd_norm = Command::new(&exe);
+    cmd_norm.args(["__mock-hackrf", "normal"]);
+    let sess_norm = LiveSweepSession::spawn_command(cmd_norm, LiveSessionOptions::default())
+        .map_err(|e| e.to_string())?;
+    let (tl_norm, stats_norm) = sess_norm
+        .collect_bounded(10, Duration::from_secs(2), Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
+    if tl_norm.source() != SourceKind::Live || stats_norm.sweeps_collected != 3 {
+        return Err(format!(
+            "normal live mock expected 3 LIVE sweeps, got {} ({:?})",
+            stats_norm.sweeps_collected,
+            tl_norm.source()
+        ));
+    }
+    let saw_missing = tl_norm.entries().iter().any(|e| match e {
+        TimelineEntry::Sweep(r) => r.quality().missing_bins > 0,
+        TimelineEntry::Gap(_) => false,
+    });
+    if !saw_missing {
+        return Err("live adapter failed to preserve dropped sub-bands as Missing".to_owned());
+    }
+
+    // Verify aggregate-only paired receipt round-trip of LIVE session.
+    let tmp = env::temp_dir().join(format!("seefi-live-verify-{}", std::process::id()));
+    let paths = write_paired_replay(&tmp, "live_mock", &tl_norm).map_err(|e| e.to_string())?;
+    let reloaded = read_paired_replay(&paths.meta_path).map_err(|e| e.to_string())?;
+    let _ = fs::remove_dir_all(&tmp);
+    if reloaded.source() != SourceKind::Live || reloaded != tl_norm {
+        return Err("LIVE paired replay receipt round-trip mismatch".to_owned());
+    }
+
+    // 2. Sudden USB disconnect / non-zero exit must emit an explicit DeviceDisconnect gap band.
+    let mut cmd_disc = Command::new(&exe);
+    cmd_disc.args(["__mock-hackrf", "disconnect"]);
+    let sess_disc = LiveSweepSession::spawn_command(cmd_disc, LiveSessionOptions::default())
+        .map_err(|e| e.to_string())?;
+    let (tl_disc, stats_disc) = sess_disc
+        .collect_bounded(10, Duration::from_secs(2), Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
+    let has_disc_gap = tl_disc
+        .entries()
+        .iter()
+        .any(|e| matches!(e, TimelineEntry::Gap(g) if g.reason() == GapReason::DeviceDisconnect));
+    if stats_disc.sweeps_collected < 1 || !has_disc_gap {
+        return Err(
+            "live adapter failed to emit explicit DeviceDisconnect gap on child failure".to_owned(),
+        );
+    }
+
+    // 3. Mid-stream stall must emit an explicit StalledStream gap band without blocking forever.
+    let mut cmd_stall = Command::new(&exe);
+    cmd_stall.args(["__mock-hackrf", "stall"]);
+    let sess_stall = LiveSweepSession::spawn_command(cmd_stall, LiveSessionOptions::default())
+        .map_err(|e| e.to_string())?;
+    let (tl_stall, stats_stall) = sess_stall
+        .collect_bounded(10, Duration::from_millis(120), Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
+    let has_stall_gap = tl_stall
+        .entries()
+        .iter()
+        .any(|e| matches!(e, TimelineEntry::Gap(g) if g.reason() == GapReason::StalledStream));
+    if stats_stall.stall_gaps == 0 || !has_stall_gap {
+        return Err(
+            "live adapter failed to emit explicit StalledStream gap on pipe stall".to_owned(),
+        );
+    }
+
+    println!(
+        "PASS: Gate G3 software adapter verified (normal={} sweeps, disconnect_gaps={}, stall_gaps={}, receipt_sha256={})",
+        stats_norm.sweeps_collected,
+        stats_disc.disconnect_gaps,
+        stats_stall.stall_gaps,
+        &paths.data_sha256[..12],
+    );
+    Ok(())
+}
+
 fn parse_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -616,6 +838,21 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("live-hackrf") => match cmd_live_hackrf(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("verify-live-adapter") => match run_verify_live_adapter() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("FAIL: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("__mock-hackrf") => cmd_mock_hackrf(args.get(1).map_or("", String::as_str)),
         Some(other) => {
             eprintln!("error: unknown command '{other}' (run `seefi --help`)");
             ExitCode::from(2)

@@ -14,6 +14,7 @@ pub mod csi;
 pub mod error;
 pub mod fixture;
 pub mod hackrf_sweep;
+pub mod live_hackrf;
 pub mod palette;
 pub mod provenance;
 pub mod render;
