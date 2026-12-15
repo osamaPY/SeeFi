@@ -1,0 +1,339 @@
+//! Zero-dependency pure-Rust repository integrity and ADR-2 supply-chain checker.
+//!
+//! Replaces external scripting runtimes (e.g., Python) so CI and local checks stay
+//! 100% pure Rust across Linux, Windows, and macOS.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const FORBIDDEN_CAPTURE_EXTS: &[&str] = &[
+    "iq",
+    "cfile",
+    "cf32",
+    "cs8",
+    "cu8",
+    "cs16",
+    "sc16",
+    "pcap",
+    "pcapng",
+    "cap",
+    "sigmf-data",
+];
+
+const ZERO_DEP_CRATES: &[&str] = &["seefi-core", "seefi-cli"];
+
+/// Run all repository integrity, privacy, workflow, and zero-dependency Cargo gates.
+pub fn run_repo_check(root: &Path) -> Result<String, Vec<String>> {
+    let mut errors = Vec::new();
+    let md_count = check_markdown_docs(root, &mut errors);
+    check_workflows_public_safe(root, &mut errors);
+    check_no_raw_captures(root, &mut errors);
+    check_zero_external_crates(root, &mut errors);
+
+    if errors.is_empty() {
+        Ok(format!(
+            "PASS: repo-check verified ({md_count} markdown docs, public-safe CI runners, privacy capture guard, 0 external crates in seefi-core & seefi-cli)"
+        ))
+    } else {
+        Err(errors)
+    }
+}
+
+fn collect_markdown_files(dir: &Path, out: &mut Vec<PathBuf>, errors: &mut Vec<String>) {
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) => {
+            errors.push(format!("failed to read directory {}: {err}", dir.display()));
+            return;
+        }
+    };
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(e) => paths.push(e.path()),
+            Err(err) => errors.push(format!("directory entry error in {}: {err}", dir.display())),
+        }
+    }
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            collect_markdown_files(&path, out, errors);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
+            out.push(path);
+        }
+    }
+}
+
+fn check_markdown_docs(root: &Path, errors: &mut Vec<String>) -> usize {
+    let mut md_files = vec![root.join("README.md")];
+    let docs_dir = root.join("docs");
+    if docs_dir.is_dir() {
+        collect_markdown_files(&docs_dir, &mut md_files, errors);
+    } else {
+        errors.push("missing docs/ directory".to_owned());
+    }
+
+    for md in &md_files {
+        let rel = md.strip_prefix(root).unwrap_or(md).display().to_string();
+        let text = match fs::read_to_string(md) {
+            Ok(s) => s,
+            Err(err) => {
+                errors.push(format!("{rel}: failed to read file: {err}"));
+                continue;
+            }
+        };
+
+        // Strip fenced code blocks and verify balanced fences.
+        let mut in_fence = false;
+        let mut fence_count: usize = 0;
+        let mut stripped_lines = Vec::new();
+        for line in text.lines() {
+            if line.starts_with("```") {
+                fence_count += 1;
+                in_fence = !in_fence;
+                continue;
+            }
+            if !in_fence {
+                stripped_lines.push(line);
+            }
+        }
+        if fence_count % 2 != 0 {
+            errors.push(format!(
+                "{rel}: unbalanced fenced code blocks ({fence_count})"
+            ));
+        }
+
+        let stripped = stripped_lines.join("\n");
+        let dd_count = stripped.matches("$$").count();
+        if dd_count % 2 != 0 {
+            errors.push(format!(
+                "{rel}: unbalanced $$ display-math delimiters ({dd_count})"
+            ));
+        }
+
+        let prose = strip_math_and_inline_code(&stripped);
+        let parent = md.parent().unwrap_or(root);
+        for target in extract_markdown_link_targets(&prose) {
+            if target.starts_with("http://")
+                || target.starts_with("https://")
+                || target.starts_with("mailto:")
+                || target.starts_with('#')
+            {
+                continue;
+            }
+            let path_part = target.split('#').next().unwrap_or(&target);
+            if path_part.is_empty() {
+                continue;
+            }
+            let resolved = parent.join(path_part);
+            if !resolved.exists() {
+                errors.push(format!("{rel}: broken local link -> {target}"));
+            }
+        }
+    }
+    md_files.len()
+}
+
+/// Remove `$$...$$` display math, `` `...` `` inline code, and `$...$` inline math
+/// so LaTeX terms like `](\omega)` are not misread as Markdown links.
+fn strip_math_and_inline_code(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    let mut in_display_math = false;
+    let mut in_inline_code = false;
+    let mut in_inline_math = false;
+
+    while i < len {
+        if !in_inline_code
+            && !in_inline_math
+            && i + 1 < len
+            && bytes[i] == b'$'
+            && bytes[i + 1] == b'$'
+        {
+            in_display_math = !in_display_math;
+            i += 2;
+            continue;
+        }
+        if in_display_math {
+            i += 1;
+            continue;
+        }
+        if !in_inline_math && bytes[i] == b'`' {
+            in_inline_code = !in_inline_code;
+            i += 1;
+            continue;
+        }
+        if in_inline_code {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'$' && (i == 0 || bytes[i - 1] != b'\\') {
+            in_inline_math = !in_inline_math;
+            i += 1;
+            continue;
+        }
+        if in_inline_math {
+            if bytes[i] == b'\n' {
+                in_inline_math = false;
+                out.push('\n');
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn extract_markdown_link_targets(text: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b']' && bytes[i + 1] == b'(' {
+            let start = i + 2;
+            let mut end = start;
+            let mut depth: usize = 0;
+            while end < bytes.len() {
+                match bytes[end] {
+                    b'(' => depth += 1,
+                    b')' if depth == 0 => break,
+                    b')' => depth -= 1,
+                    b'\n' | b'\r' => break,
+                    _ => {}
+                }
+                end += 1;
+            }
+            if end < bytes.len() && bytes[end] == b')' {
+                let raw = text[start..end].trim();
+                let target = raw.split_whitespace().next().unwrap_or("");
+                if !target.is_empty() {
+                    targets.push(target.to_owned());
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    targets
+}
+
+fn check_workflows_public_safe(root: &Path, errors: &mut Vec<String>) {
+    let wf_dir = root.join(".github").join("workflows");
+    let entries = match fs::read_dir(&wf_dir) {
+        Ok(rd) => rd,
+        Err(err) => {
+            errors.push(format!("missing .github/workflows directory: {err}"));
+            return;
+        }
+    };
+
+    let mut checked = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ext != "yml" && ext != "yaml" {
+            continue;
+        }
+        checked += 1;
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                if text.contains("self-hosted") {
+                    errors.push(format!(
+                        "{rel}: references self-hosted runner; public repo must use free GitHub-hosted runners for safety"
+                    ));
+                }
+            }
+            Err(err) => errors.push(format!("{rel}: failed to read workflow: {err}")),
+        }
+    }
+    if checked == 0 {
+        errors.push("no YAML workflows found under .github/workflows".to_owned());
+    }
+}
+
+fn check_no_raw_captures(root: &Path, errors: &mut Vec<String>) {
+    let output = match Command::new("git")
+        .args(["ls-files"])
+        .current_dir(root)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => {
+            errors.push(format!("failed to execute `git ls-files`: {err}"));
+            return;
+        }
+    };
+    if !output.status.success() {
+        errors.push("`git ls-files` returned non-zero status".to_owned());
+        return;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        let p = Path::new(line);
+        if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+            let lower = ext.to_ascii_lowercase();
+            if FORBIDDEN_CAPTURE_EXTS.contains(&lower.as_str()) {
+                errors.push(format!(
+                    "{line}: forbidden raw RF/packet capture file tracked in git"
+                ));
+            }
+        }
+    }
+}
+
+fn check_zero_external_crates(root: &Path, errors: &mut Vec<String>) {
+    for &crate_name in ZERO_DEP_CRATES {
+        let output = match Command::new("cargo")
+            .args([
+                "tree", "--locked", "--edges", "all", "--prefix", "none", "--format", "{p}", "-p",
+                crate_name,
+            ])
+            .current_dir(root)
+            .output()
+        {
+            Ok(out) => out,
+            Err(err) => {
+                errors.push(format!(
+                    "failed to execute `cargo tree` for {crate_name}: {err}"
+                ));
+                return;
+            }
+        };
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            errors.push(format!(
+                "`cargo tree` failed for {crate_name}: {}",
+                stderr.trim()
+            ));
+            continue;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let pkg_name = trimmed.split_whitespace().next().unwrap_or("");
+            if !ZERO_DEP_CRATES.contains(&pkg_name) {
+                errors.push(format!(
+                    "ADR-2 violation: {crate_name} resolved external crate '{trimmed}'"
+                ));
+            }
+        }
+    }
+}

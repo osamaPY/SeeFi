@@ -1,6 +1,6 @@
 # SeeFi
 
-**Look, ma, no camera.** A private, local-first lab for making radio signals visible and testing what Wi-Fi can actually sense. SeeFi is a working title; Roomwave is the current private repository slug.
+**Look, ma, no camera.** A local-first lab for making radio signals visible and testing what Wi-Fi can actually sense. SeeFi is a working title; Roomwave is the current repository slug.
 
 - **Spectrum:** see signal energy over time with recorded/synthetic input first, optional receive-only HackRF Pro later.
 - **Motion:** separately test Wi-Fi channel measurements on a consented lab link. Report uncertainty, not an X-ray view or a claim that a quiet room is empty.

@@ -2,7 +2,7 @@
 
 [How Wi-Fi sensing works](how-wifi-sensing-works.md): what the radio measures, what lab demos showed, and what not to infer. [Engineering roadmap](roadmap.md): locked architectural decisions and gated milestones across Issues `#1`–`#3`.
 
-Design-stage only. No radio or motion sensing has been run. SeeFi is the working app title, not a cleared public name. The private repository currently uses the Roomwave slug; a Wi-Fi heatmap app already uses [Roomwave](https://apps.apple.com/au/app/roomwave/id6845715900), and [SeeFi](https://github.com/KuntaHu/SeeFi) has been used in unrelated software.
+Design-stage only. No radio or motion sensing has been run. SeeFi is the working app title, not a cleared public brand. The repository currently uses the Roomwave slug; a Wi-Fi heatmap app already uses [Roomwave](https://apps.apple.com/au/app/roomwave/id6845715900), and [SeeFi](https://github.com/KuntaHu/SeeFi) has been used in unrelated software.
 
 ## What has been demonstrated
 

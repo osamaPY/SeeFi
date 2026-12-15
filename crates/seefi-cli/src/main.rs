@@ -2,7 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+mod repo_check;
+
 use std::env;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use seefi_core::CORE_SCHEMA_VERSION;
@@ -27,6 +30,9 @@ fn print_help() {
     println!("COMMANDS:");
     println!("  status      Print current build provenance and qualification status");
     println!("  self-check  Run built-in epistemic invariant checks (units, gaps, provenance)");
+    println!(
+        "  repo-check  Verify doc links, math fences, capture guard, CI safety, and 0 external crates"
+    );
     println!("  --help      Show this help message");
     println!("  --version   Show version and schema information");
 }
@@ -130,6 +136,25 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("repo-check") => {
+            let root = args
+                .next()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            match repo_check::run_repo_check(&root) {
+                Ok(msg) => {
+                    println!("{msg}");
+                    ExitCode::SUCCESS
+                }
+                Err(errs) => {
+                    eprintln!("FAIL: repo-check found {} issue(s):", errs.len());
+                    for err in errs {
+                        eprintln!("  - {err}");
+                    }
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some(other) => {
             eprintln!("error: unknown command '{other}' (run `seefi --help`)");
             ExitCode::from(2)
