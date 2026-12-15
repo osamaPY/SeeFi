@@ -14,6 +14,9 @@ use std::time::Duration;
 
 use seefi_core::CORE_SCHEMA_VERSION;
 use seefi_core::csi::{AbstainReason, MotionVerdict};
+use seefi_core::csi_eval::{evaluate_cross_day_suite, format_eval_table, render_csi_eval_svg};
+use seefi_core::csi_fixture::generate_synthetic_csi_bank;
+use seefi_core::csi_frame::parse_esp_csi_csv;
 use seefi_core::fixture::{generate_canonical_v1, generate_faults_v1};
 use seefi_core::hackrf_sweep::{HackRfSweepImportConfig, import_hackrf_sweep_csv};
 use seefi_core::live_hackrf::{HackRfSweepArgs, LiveSessionOptions, LiveSweepSession};
@@ -75,6 +78,12 @@ fn print_help() {
     println!(
         "  verify-live-adapter                     Verify subprocess adapter, disconnect & stall gaps"
     );
+    println!(
+        "  csi-verify [--out-dir <DIR>]            Run Track 2 Gate G4 cross-day CSI baseline suite"
+    );
+    println!(
+        "  import-esp-csi <CSV>                    Parse ESP-CSI CSV (scrubbing MACs at boundary)"
+    );
     println!("  --help | --version                      Show help or version");
 }
 
@@ -91,7 +100,10 @@ fn print_status() {
         "  live_sdr_adapter:   ready (receive-only hackrf_sweep pipe; physical bench pending hardware)"
     );
     println!("  hardware_qualified: false (Linux HackRF Pro bench run pending owned equipment)");
-    println!("  csi_sensing:        not implemented (Track 2 deferred to Waves 5-6)");
+    println!(
+        "  csi_offline_gate:   ready (Gate G4: 4 frozen non-ML baselines, cross-day Garwood/Clopper-Pearson CI)"
+    );
+    println!("  csi_hardware_bench: pending owned ESP32-S3/C5 lab hardware (Wave 6 runbook)");
 }
 
 fn run_self_check() -> Result<(), String> {
@@ -738,6 +750,73 @@ fn run_verify_live_adapter() -> Result<(), String> {
     Ok(())
 }
 
+/// Run Track 2 Gate G4 offline cross-day CSI baseline verification suite.
+fn run_gate_g4_csi_verify(out_dir_opt: Option<&Path>) -> Result<(), String> {
+    let bank = generate_synthetic_csi_bank().map_err(|e| e.to_string())?;
+    let reports = evaluate_cross_day_suite(&bank.day1_calibration, &bank.day2_holdout)
+        .map_err(|e| e.to_string())?;
+
+    let table = format_eval_table(&reports);
+    print!("{table}");
+
+    for rep in &reports {
+        if rep.false_alarm_events > 0 {
+            return Err(format!(
+                "{} emitted {} false alarm(s) on synthetic H0 controls",
+                rep.kind.id(),
+                rep.false_alarm_events
+            ));
+        }
+        if rep.radial_misses > 0 {
+            return Err(format!(
+                "{} missed {} Day-2 radial cylinder motion session(s)",
+                rep.kind.id(),
+                rep.radial_misses
+            ));
+        }
+        if rep.abstain_packet_rate == 0 || rep.abstain_baseline_drift == 0 {
+            return Err(format!(
+                "{} failed mandatory abstention gates (packet_rate={}, drift={})",
+                rep.kind.id(),
+                rep.abstain_packet_rate,
+                rep.abstain_baseline_drift
+            ));
+        }
+    }
+
+    let svg = render_csi_eval_svg(&reports);
+    let svg_sha = sha256_hex(svg.as_bytes());
+    if let Some(dir) = out_dir_opt {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        fs::write(dir.join("csi-baselines-eval.svg"), svg.as_bytes()).map_err(|e| e.to_string())?;
+        fs::write(dir.join("csi-eval-table.txt"), table.as_bytes()).map_err(|e| e.to_string())?;
+    }
+
+    println!(
+        "PASS: Gate G4 verified (4 frozen non-ML baselines, 0 H0 FA, 0 radial misses, packet-drop & layout-drift abstentions verified, svg_sha256={})",
+        &svg_sha[..12]
+    );
+    Ok(())
+}
+
+fn cmd_import_esp_csi(args: &[String]) -> Result<(), String> {
+    let path = args
+        .first()
+        .map(PathBuf::from)
+        .ok_or_else(|| "missing ESP-CSI CSV path".to_owned())?;
+    let text =
+        fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let (frames, stats) = parse_esp_csi_csv(&text, SourceKind::Replay, 36);
+    println!(
+        "parsed {} ESP-CSI frames ({} lines skipped, {} MAC tokens scrubbed at boundary, {} subcarriers/frame)",
+        stats.frames_parsed,
+        stats.lines_skipped,
+        stats.macs_scrubbed,
+        frames.first().map_or(0, |f| f.subcarriers().len())
+    );
+    Ok(())
+}
+
 fn parse_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -849,6 +928,23 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("FAIL: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("csi-verify") => {
+            let out_dir = parse_flag_value(&args[1..], "--out-dir").map(PathBuf::from);
+            match run_gate_g4_csi_verify(out_dir.as_deref()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("FAIL: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("import-esp-csi") => match cmd_import_esp_csi(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
                 ExitCode::FAILURE
             }
         },

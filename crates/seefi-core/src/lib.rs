@@ -11,6 +11,10 @@
 #![forbid(unsafe_code)]
 
 pub mod csi;
+pub mod csi_detectors;
+pub mod csi_eval;
+pub mod csi_fixture;
+pub mod csi_frame;
 pub mod error;
 pub mod fixture;
 pub mod hackrf_sweep;
