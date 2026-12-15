@@ -1,0 +1,1090 @@
+//! Zero-dependency pure-Rust 3D software rasterizer & volumetric compositing engine.
+//!
+//! Powers SeeFi's four physically grounded 3D visualization modes without GPU drivers,
+//! shader toolchains, external 3D crates, or `unsafe` code:
+//! - Perspective orbit camera (`yaw`, `pitch`, `distance`, `target`)
+//! - Z-buffered Gouraud + studio Lambertian/rim-lit triangle rasterization
+//! - Depth-tested semi-transparent architectural surfaces (drywall walls, Fresnel shells)
+//! - Depth-tested anti-aliased 3D hairlines, perspective-scaled glowing node beacons,
+//!   and additive volumetric Gaussian RF field splatting
+//! - Shared anodized studio-metrology chrome, 3D-pinned callouts, and orientation triad.
+
+use core::ops::{Add, Sub};
+
+use crate::font::measure_text;
+use crate::palette::{PaletteKind, PaletteLut, Rgb8, tokens};
+use crate::provenance::SourceKind;
+use crate::render::FrameBuffer;
+
+/// 3D right-handed world vector (`X = width/freq`, `Y = depth/time`, `Z = up/power`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Vec3 {
+    /// Horizontal axis component.
+    pub x: f32,
+    /// Depth axis component.
+    pub y: f32,
+    /// Vertical elevation component (Z-up).
+    pub z: f32,
+}
+
+impl Vec3 {
+    /// Construct a new 3D vector.
+    #[must_use]
+    pub const fn new(x: f32, y: f32, z: f32) -> Self {
+        Self { x, y, z }
+    }
+
+    /// Zero vector.
+    pub const ZERO: Self = Self::new(0.0, 0.0, 0.0);
+
+    /// Scalar multiplication.
+    #[inline]
+    #[must_use]
+    pub fn scale(self, s: f32) -> Self {
+        Self::new(self.x * s, self.y * s, self.z * s)
+    }
+
+    /// Dot product.
+    #[inline]
+    #[must_use]
+    pub fn dot(self, o: Self) -> f32 {
+        self.x * o.x + self.y * o.y + self.z * o.z
+    }
+
+    /// Cross product.
+    #[inline]
+    #[must_use]
+    pub fn cross(self, o: Self) -> Self {
+        Self::new(
+            self.y * o.z - self.z * o.y,
+            self.z * o.x - self.x * o.z,
+            self.x * o.y - self.y * o.x,
+        )
+    }
+
+    /// Squared Euclidean length.
+    #[inline]
+    #[must_use]
+    pub fn len_sq(self) -> f32 {
+        self.dot(self)
+    }
+
+    /// Euclidean length.
+    #[inline]
+    #[must_use]
+    pub fn len(self) -> f32 {
+        self.len_sq().sqrt()
+    }
+
+    /// Unit vector (or `ZERO` if degenerate).
+    #[inline]
+    #[must_use]
+    pub fn normalize(self) -> Self {
+        let l = self.len();
+        if l > 1e-7 {
+            self.scale(1.0 / l)
+        } else {
+            Self::ZERO
+        }
+    }
+
+    /// Linear interpolation `self * (1 - t) + o * t`.
+    #[inline]
+    #[must_use]
+    pub fn lerp(self, o: Self, t: f32) -> Self {
+        Self::new(
+            self.x + (o.x - self.x) * t,
+            self.y + (o.y - self.y) * t,
+            self.z + (o.z - self.z) * t,
+        )
+    }
+}
+
+impl Add for Vec3 {
+    type Output = Self;
+
+    #[inline]
+    fn add(self, o: Self) -> Self {
+        Self::new(self.x + o.x, self.y + o.y, self.z + o.z)
+    }
+}
+
+impl Sub for Vec3 {
+    type Output = Self;
+
+    #[inline]
+    fn sub(self, o: Self) -> Self {
+        Self::new(self.x - o.x, self.y - o.y, self.z - o.z)
+    }
+}
+
+/// Interactive Z-up spherical orbit camera for 3D instrument scenes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OrbitCamera {
+    /// World point the camera orbits around.
+    pub target: Vec3,
+    /// Orbit radius from `target`.
+    pub distance: f32,
+    /// Horizontal azimuth angle in degrees (`0°` looks from `-Y` toward `+Y`).
+    pub yaw_deg: f32,
+    /// Vertical elevation angle in degrees (`10°..85°`).
+    pub pitch_deg: f32,
+    /// Vertical field of view in degrees.
+    pub fov_y_deg: f32,
+}
+
+impl Default for OrbitCamera {
+    fn default() -> Self {
+        Self {
+            target: Vec3::ZERO,
+            distance: 9.2,
+            yaw_deg: -36.0,
+            pitch_deg: 29.0,
+            fov_y_deg: 38.0,
+        }
+    }
+}
+
+/// Precomputed camera orthonormal basis & focal length for fast inner-loop projection.
+#[derive(Debug, Clone, Copy)]
+pub struct CameraBasis {
+    /// Camera eye position in world space.
+    pub eye: Vec3,
+    /// Camera right axis in world space.
+    pub right: Vec3,
+    /// Camera screen-up axis in world space.
+    pub up: Vec3,
+    /// Camera forward look axis in world space.
+    pub forward: Vec3,
+    /// Focal length in pixels.
+    pub focal_px: f32,
+    /// Viewport center X in pixels.
+    pub cx: f32,
+    /// Viewport center Y in pixels.
+    pub cy: f32,
+}
+
+impl OrbitCamera {
+    /// Compute the orthonormal camera basis for a given viewport rectangle.
+    #[must_use]
+    pub fn basis(self, vp_x: i32, vp_y: i32, vp_w: i32, vp_h: i32) -> CameraBasis {
+        let yaw = self.yaw_deg.to_radians();
+        let pitch = self.pitch_deg.clamp(-85.0, 88.0).to_radians();
+        let cp = pitch.cos();
+        let sp = pitch.sin();
+        let sy = yaw.sin();
+        let cy_ang = yaw.cos();
+
+        // Eye sits at azimuth `yaw` around Z (yaw = 0 -> front at -Y looking +Y; yaw < 0 -> front-left)
+        let offset = Vec3::new(
+            self.distance * cp * sy,
+            -self.distance * cp * cy_ang,
+            self.distance * sp,
+        );
+        let eye = self.target.add(offset);
+        let forward = self.target.sub(eye).normalize();
+        let world_up = Vec3::new(0.0, 0.0, 1.0);
+        let right = forward.cross(world_up).normalize();
+        let up = right.cross(forward).normalize();
+        let half_fov = (self.fov_y_deg.clamp(15.0, 90.0) * 0.5).to_radians();
+        let focal_px = ((vp_h as f32) * 0.5) / half_fov.tan();
+
+        CameraBasis {
+            eye,
+            right,
+            up,
+            forward,
+            focal_px,
+            cx: (vp_x as f32) + (vp_w as f32) * 0.5,
+            cy: (vp_y as f32) + (vp_h as f32) * 0.5,
+        }
+    }
+}
+
+impl CameraBasis {
+    /// Transform world point into camera space `(x_right, y_up, z_depth)`.
+    #[inline]
+    #[must_use]
+    pub fn to_cam(&self, world: Vec3) -> (f32, f32, f32) {
+        let d = world.sub(self.eye);
+        (d.dot(self.right), d.dot(self.up), d.dot(self.forward))
+    }
+
+    /// Project a world point into screen coordinates `(sx, sy, z_depth)` if in front of near plane.
+    #[inline]
+    #[must_use]
+    pub fn project(&self, world: Vec3) -> Option<(f32, f32, f32)> {
+        let (rx, uy, depth) = self.to_cam(world);
+        if depth <= 0.15 {
+            return None;
+        }
+        let inv_z = self.focal_px / depth;
+        Some((self.cx + rx * inv_z, self.cy - uy * inv_z, depth))
+    }
+
+    /// Perspective pixel radius corresponding to a world-space radius at `depth`.
+    #[inline]
+    #[must_use]
+    pub fn screen_radius(&self, world_radius: f32, depth: f32) -> f32 {
+        (world_radius * self.focal_px) / depth.max(0.2)
+    }
+}
+
+/// Depth-buffered 3D scientific canvas wrapping `FrameBuffer`.
+pub struct Canvas3D {
+    /// Underlying RGB24 framebuffer.
+    pub fb: FrameBuffer,
+    /// Per-pixel linear camera-space depth buffer (`f32::INFINITY` = empty).
+    pub zbuf: Vec<f32>,
+    /// Active 3D viewport X origin.
+    pub vp_x: i32,
+    /// Active 3D viewport Y origin.
+    pub vp_y: i32,
+    /// Active 3D viewport width.
+    pub vp_w: i32,
+    /// Active 3D viewport height.
+    pub vp_h: i32,
+    /// Precomputed perspective camera basis.
+    pub cam: CameraBasis,
+    /// Primary key directional light (normalized).
+    pub light_dir: Vec3,
+    /// Secondary cool fill directional light (normalized).
+    pub fill_dir: Vec3,
+}
+
+impl Canvas3D {
+    /// Create a new studio-lit 3D canvas with atmospheric dark vignette background.
+    #[must_use]
+    pub fn new(width: u32, height: u32, palette: PaletteKind, camera: OrbitCamera) -> Self {
+        let mut fb = FrameBuffer::new(width, height, tokens::CHASSIS);
+        let status_h = 38;
+        let footer_h = 28;
+        let vp_x = 0;
+        let vp_y = status_h;
+        let vp_w = width as i32;
+        let vp_h = ((height as i32) - status_h - footer_h).max(64);
+
+        // Deep atmospheric radial studio vignette inside the 3D cavity
+        let cx = (vp_x as f32) + (vp_w as f32) * 0.5;
+        let cy = (vp_y as f32) + (vp_h as f32) * 0.48;
+        let inv_rx = 1.0 / ((vp_w as f32) * 0.62).max(1.0);
+        let inv_ry = 1.0 / ((vp_h as f32) * 0.62).max(1.0);
+        let (c_inner, c_outer) = match palette {
+            PaletteKind::RadioLight => (Rgb8::new(0x0B, 0x13, 0x20), Rgb8::new(0x04, 0x07, 0x0D)),
+            PaletteKind::Mono => (Rgb8::new(0x13, 0x13, 0x13), Rgb8::new(0x07, 0x07, 0x07)),
+        };
+
+        let w_us = width as usize;
+        for py in vp_y..(vp_y + vp_h) {
+            let dy = ((py as f32) - cy) * inv_ry;
+            let dy2 = dy * dy;
+            let row_off = (py as usize) * w_us * 3;
+            for px in vp_x..(vp_x + vp_w) {
+                let dx = ((px as f32) - cx) * inv_rx;
+                let r = (dx * dx + dy2).sqrt().min(1.0);
+                let t = r * r;
+                let o = row_off + (px as usize) * 3;
+                fb.rgb[o] = lerp_u8(c_inner.r, c_outer.r, t);
+                fb.rgb[o + 1] = lerp_u8(c_inner.g, c_outer.g, t);
+                fb.rgb[o + 2] = lerp_u8(c_inner.b, c_outer.b, t);
+            }
+        }
+
+        let cam = camera.basis(vp_x, vp_y, vp_w, vp_h);
+        let zbuf = vec![f32::INFINITY; (width as usize).saturating_mul(height as usize)];
+
+        Self {
+            fb,
+            zbuf,
+            vp_x,
+            vp_y,
+            vp_w,
+            vp_h,
+            cam,
+            light_dir: Vec3::new(-0.48, -0.45, 0.75).normalize(),
+            fill_dir: Vec3::new(0.65, 0.40, 0.35).normalize(),
+        }
+    }
+
+    /// Consume the canvas and return the rendered `FrameBuffer`.
+    #[must_use]
+    pub fn into_framebuffer(self) -> FrameBuffer {
+        self.fb
+    }
+
+    /// Project a world point onto screen space `(sx, sy, depth)`.
+    #[inline]
+    #[must_use]
+    pub fn project(&self, p: Vec3) -> Option<(f32, f32, f32)> {
+        self.cam.project(p)
+    }
+
+    /// Rasterize an opaque Z-buffered Gouraud-shaded triangle with studio Lambertian lighting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_tri_lit(
+        &mut self,
+        p0: Vec3,
+        c0: Rgb8,
+        p1: Vec3,
+        c1: Rgb8,
+        p2: Vec3,
+        c2: Rgb8,
+        ambient: f32,
+        diffuse_strength: f32,
+    ) {
+        let (Some(s0), Some(s1), Some(s2)) = (
+            self.cam.project(p0),
+            self.cam.project(p1),
+            self.cam.project(p2),
+        ) else {
+            return;
+        };
+
+        // Compute studio Lambertian + cool-fill shading from triangle geometric normal
+        let n = p1.sub(p0).cross(p2.sub(p0)).normalize();
+        let ndl_key = n.dot(self.light_dir).abs();
+        let ndl_fill = n.dot(self.fill_dir).abs();
+        let shade =
+            (ambient + diffuse_strength * (0.76 * ndl_key + 0.24 * ndl_fill)).clamp(0.28, 1.24);
+
+        let sc0 = scale_rgb(c0, shade);
+        let sc1 = scale_rgb(c1, shade);
+        let sc2 = scale_rgb(c2, shade);
+
+        self.raster_tri_z(s0, sc0, s1, sc1, s2, sc2, 1.0, true);
+    }
+
+    /// Rasterize an opaque Z-buffered quad split along its shorter screen diagonal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_quad_lit(
+        &mut self,
+        p0: Vec3,
+        c0: Rgb8,
+        p1: Vec3,
+        c1: Rgb8,
+        p2: Vec3,
+        c2: Rgb8,
+        p3: Vec3,
+        c3: Rgb8,
+        ambient: f32,
+        diffuse_strength: f32,
+    ) {
+        self.draw_tri_lit(p0, c0, p1, c1, p2, c2, ambient, diffuse_strength);
+        self.draw_tri_lit(p0, c0, p2, c2, p3, c3, ambient, diffuse_strength);
+    }
+
+    /// Rasterize a depth-tested semi-transparent quad (does NOT write Z-buffer).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_quad_alpha(
+        &mut self,
+        p0: Vec3,
+        p1: Vec3,
+        p2: Vec3,
+        p3: Vec3,
+        color: Rgb8,
+        alpha: f32,
+    ) {
+        if let (Some(s0), Some(s1), Some(s2), Some(s3)) = (
+            self.cam.project(p0),
+            self.cam.project(p1),
+            self.cam.project(p2),
+            self.cam.project(p3),
+        ) {
+            self.raster_tri_z(s0, color, s1, color, s2, color, alpha, false);
+            self.raster_tri_z(s0, color, s2, color, s3, color, alpha, false);
+        }
+    }
+
+    /// Rasterize a depth-tested triangle with alpha or opaque blending.
+    #[allow(clippy::too_many_arguments)]
+    fn raster_tri_z(
+        &mut self,
+        s0: (f32, f32, f32),
+        c0: Rgb8,
+        s1: (f32, f32, f32),
+        c1: Rgb8,
+        s2: (f32, f32, f32),
+        c2: Rgb8,
+        alpha: f32,
+        write_z: bool,
+    ) {
+        let area = edge_fn(s0.0, s0.1, s1.0, s1.1, s2.0, s2.1);
+        if area.abs() < 0.01 {
+            return;
+        }
+        let inv_area = 1.0 / area;
+
+        let min_x = (s0.0.min(s1.0).min(s2.0).floor() as i32).max(self.vp_x);
+        let max_x = (s0.0.max(s1.0).max(s2.0).ceil() as i32).min(self.vp_x + self.vp_w - 1);
+        let min_y = (s0.1.min(s1.1).min(s2.1).floor() as i32).max(self.vp_y);
+        let max_y = (s0.1.max(s1.1).max(s2.1).ceil() as i32).min(self.vp_y + self.vp_h - 1);
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+
+        let fb_w = self.fb.width as usize;
+        let opaque = alpha >= 0.995;
+        let inv_a = 1.0 - alpha;
+
+        for py in min_y..=max_y {
+            let pfy = (py as f32) + 0.5;
+            let row_pix = (py as usize) * fb_w;
+            for px in min_x..=max_x {
+                let pfx = (px as f32) + 0.5;
+                let w0 = edge_fn(s1.0, s1.1, s2.0, s2.1, pfx, pfy) * inv_area;
+                let w1 = edge_fn(s2.0, s2.1, s0.0, s0.1, pfx, pfy) * inv_area;
+                let w2 = 1.0 - w0 - w1;
+                if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                    continue;
+                }
+                let z = w0 * s0.2 + w1 * s1.2 + w2 * s2.2;
+                let pix_idx = row_pix + (px as usize);
+                if z >= self.zbuf[pix_idx] {
+                    continue;
+                }
+                if write_z {
+                    self.zbuf[pix_idx] = z;
+                }
+
+                let r = (w0 * f32::from(c0.r) + w1 * f32::from(c1.r) + w2 * f32::from(c2.r))
+                    .clamp(0.0, 255.0);
+                let g = (w0 * f32::from(c0.g) + w1 * f32::from(c1.g) + w2 * f32::from(c2.g))
+                    .clamp(0.0, 255.0);
+                let b = (w0 * f32::from(c0.b) + w1 * f32::from(c1.b) + w2 * f32::from(c2.b))
+                    .clamp(0.0, 255.0);
+
+                let o = pix_idx * 3;
+                if opaque {
+                    self.fb.rgb[o] = r.round() as u8;
+                    self.fb.rgb[o + 1] = g.round() as u8;
+                    self.fb.rgb[o + 2] = b.round() as u8;
+                } else {
+                    self.fb.rgb[o] = (f32::from(self.fb.rgb[o]) * inv_a + r * alpha).round() as u8;
+                    self.fb.rgb[o + 1] =
+                        (f32::from(self.fb.rgb[o + 1]) * inv_a + g * alpha).round() as u8;
+                    self.fb.rgb[o + 2] =
+                        (f32::from(self.fb.rgb[o + 2]) * inv_a + b * alpha).round() as u8;
+                }
+            }
+        }
+    }
+
+    /// Draw a depth-tested anti-aliased 3D line segment with configurable Z bias.
+    pub fn draw_line_3d(&mut self, a: Vec3, b: Vec3, color: Rgb8, alpha: f32, z_bias: f32) {
+        let (Some(sa), Some(sb)) = (self.cam.project(a), self.cam.project(b)) else {
+            return;
+        };
+        let dx = sb.0 - sa.0;
+        let dy = sb.1 - sa.1;
+        let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
+        let inv_steps = 1.0 / (steps as f32);
+        let fb_w = self.fb.width as usize;
+
+        for i in 0..=steps {
+            let t = (i as f32) * inv_steps;
+            let fx = sa.0 + dx * t;
+            let fy = sa.1 + dy * t;
+            let z = sa.2 + (sb.2 - sa.2) * t - z_bias;
+
+            let ix = fx.floor() as i32;
+            let iy = fy.floor() as i32;
+            let frac_x = fx - (ix as f32);
+            let frac_y = fy - (iy as f32);
+
+            let samples = [
+                (ix, iy, (1.0 - frac_x) * (1.0 - frac_y)),
+                (ix + 1, iy, frac_x * (1.0 - frac_y)),
+                (ix, iy + 1, (1.0 - frac_x) * frac_y),
+                (ix + 1, iy + 1, frac_x * frac_y),
+            ];
+            for (px, py, cov) in samples {
+                if px < self.vp_x
+                    || py < self.vp_y
+                    || px >= self.vp_x + self.vp_w
+                    || py >= self.vp_y + self.vp_h
+                {
+                    continue;
+                }
+                let pix_idx = (py as usize) * fb_w + (px as usize);
+                if z < self.zbuf[pix_idx] {
+                    self.fb.blend_px(px, py, color, alpha * cov);
+                }
+            }
+        }
+    }
+
+    /// Draw a slightly thicker (2 px) glowing depth-tested 3D line for key trajectories & rays.
+    pub fn draw_line_3d_thick(&mut self, a: Vec3, b: Vec3, color: Rgb8, alpha: f32, z_bias: f32) {
+        self.draw_line_3d(a, b, color, alpha, z_bias);
+        // Subtle parallel offset for 1.6px perceived stroke weight
+        let perp = Vec3::new(0.0, 0.0, 0.008);
+        self.draw_line_3d(a.add(perp), b.add(perp), color, alpha * 0.55, z_bias);
+    }
+
+    /// Draw a depth-tested additive Gaussian volumetric splat (for RF clouds, glow halos, fields).
+    pub fn draw_volumetric_splat(
+        &mut self,
+        center: Vec3,
+        world_radius: f32,
+        color: Rgb8,
+        intensity: f32,
+    ) {
+        let Some((sx, sy, depth)) = self.cam.project(center) else {
+            return;
+        };
+        let px_r = self.cam.screen_radius(world_radius, depth).clamp(1.5, 96.0);
+        let sigma = px_r * 0.42;
+        let inv_2s2 = 1.0 / (2.0 * sigma * sigma).max(1e-4);
+
+        let r_i = px_r.ceil() as i32;
+        let x0 = (sx.floor() as i32 - r_i).max(self.vp_x);
+        let x1 = (sx.ceil() as i32 + r_i).min(self.vp_x + self.vp_w - 1);
+        let y0 = (sy.floor() as i32 - r_i).max(self.vp_y);
+        let y1 = (sy.ceil() as i32 + r_i).min(self.vp_y + self.vp_h - 1);
+        let r2_max = px_r * px_r;
+        let fb_w = self.fb.width as usize;
+
+        for py in y0..=y1 {
+            let dy = (py as f32) + 0.5 - sy;
+            let dy2 = dy * dy;
+            let row_pix = (py as usize) * fb_w;
+            for px in x0..=x1 {
+                let dx = (px as f32) + 0.5 - sx;
+                let r2 = dx * dx + dy2;
+                if r2 >= r2_max {
+                    continue;
+                }
+                let pix_idx = row_pix + (px as usize);
+                if depth - 0.12 < self.zbuf[pix_idx] {
+                    let g = (-r2 * inv_2s2).exp();
+                    let w = g * intensity;
+                    if w > 0.004 {
+                        self.fb.add_px(px, py, color, w);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Draw a perspective-scaled depth-tested 3D sphere beacon with specular studio shading & halo.
+    pub fn draw_sphere_3d(
+        &mut self,
+        center: Vec3,
+        world_radius: f32,
+        color: Rgb8,
+        halo_intensity: f32,
+    ) {
+        if halo_intensity > 0.01 {
+            self.draw_volumetric_splat(center, world_radius * 3.8, color, halo_intensity);
+        }
+        let Some((sx, sy, depth)) = self.cam.project(center) else {
+            return;
+        };
+        let px_r = self.cam.screen_radius(world_radius, depth).clamp(2.2, 26.0);
+        let r_i = (px_r + 1.5).ceil() as i32;
+        let x0 = (sx.floor() as i32 - r_i).max(self.vp_x);
+        let x1 = (sx.ceil() as i32 + r_i).min(self.vp_x + self.vp_w - 1);
+        let y0 = (sy.floor() as i32 - r_i).max(self.vp_y);
+        let y1 = (sy.ceil() as i32 + r_i).min(self.vp_y + self.vp_h - 1);
+        let fb_w = self.fb.width as usize;
+
+        for py in y0..=y1 {
+            let dy = (py as f32) + 0.5 - sy;
+            let row_pix = (py as usize) * fb_w;
+            for px in x0..=x1 {
+                let dx = (px as f32) + 0.5 - sx;
+                let dist = dx.hypot(dy);
+                let cov = (px_r + 0.7 - dist).clamp(0.0, 1.0);
+                if cov <= 0.004 {
+                    continue;
+                }
+                let pix_idx = row_pix + (px as usize);
+                if depth - 0.04 >= self.zbuf[pix_idx] {
+                    continue;
+                }
+                if cov > 0.5 {
+                    self.zbuf[pix_idx] = depth - 0.04;
+                }
+                // Simple fake-sphere hemisphere lighting in screen space (light upper-left)
+                let nx = (dx / px_r).clamp(-1.0, 1.0);
+                let ny = -(dy / px_r).clamp(-1.0, 1.0);
+                let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt();
+                let diff = (nx * -0.45 + ny * 0.55 + nz * 0.70).max(0.0);
+                let spec = diff.powi(8) * 0.45;
+                let shade = 0.45 + 0.65 * diff;
+                let lit = Rgb8::new(
+                    (f32::from(color.r) * shade + 255.0 * spec).clamp(0.0, 255.0) as u8,
+                    (f32::from(color.g) * shade + 255.0 * spec).clamp(0.0, 255.0) as u8,
+                    (f32::from(color.b) * shade + 255.0 * spec).clamp(0.0, 255.0) as u8,
+                );
+                self.fb.blend_px(px, py, lit, cov);
+            }
+        }
+    }
+
+    /// Draw a clean architectural 3D room shell (`[0..rx] x [0..ry] x [0..rz]`) centered at origin.
+    pub fn draw_room_shell(&mut self, room_w: f32, room_d: f32, room_h: f32, palette: PaletteKind) {
+        let hx = room_w * 0.5;
+        let hy = room_d * 0.5;
+        let (grid_c, border_c, floor_c, wall_c) = match palette {
+            PaletteKind::RadioLight => (
+                Rgb8::new(0x28, 0x3A, 0x52),
+                Rgb8::new(0x45, 0x5C, 0x78),
+                Rgb8::new(0x0B, 0x12, 0x1D),
+                Rgb8::new(0x24, 0x35, 0x4A),
+            ),
+            PaletteKind::Mono => (
+                Rgb8::new(0x32, 0x32, 0x32),
+                Rgb8::new(0x58, 0x58, 0x58),
+                Rgb8::new(0x10, 0x10, 0x10),
+                Rgb8::new(0x38, 0x38, 0x38),
+            ),
+        };
+
+        // Subtle recessed floor slab
+        let f0 = Vec3::new(-hx, -hy, 0.0);
+        let f1 = Vec3::new(hx, -hy, 0.0);
+        let f2 = Vec3::new(hx, hy, 0.0);
+        let f3 = Vec3::new(-hx, hy, 0.0);
+        self.draw_quad_lit(
+            f0, floor_c, f1, floor_c, f2, floor_c, f3, floor_c, 0.92, 0.08,
+        );
+
+        // 1-meter architectural floor grid
+        let nx = room_w.round() as i32;
+        let ny = room_d.round() as i32;
+        for ix in 0..=nx {
+            let x = -hx + (ix as f32);
+            let is_edge = ix == 0 || ix == nx;
+            self.draw_line_3d(
+                Vec3::new(x, -hy, 0.002),
+                Vec3::new(x, hy, 0.002),
+                if is_edge { border_c } else { grid_c },
+                if is_edge { 0.80 } else { 0.42 },
+                0.015,
+            );
+        }
+        for iy in 0..=ny {
+            let y = -hy + (iy as f32);
+            let is_edge = iy == 0 || iy == ny;
+            self.draw_line_3d(
+                Vec3::new(-hx, y, 0.002),
+                Vec3::new(hx, y, 0.002),
+                if is_edge { border_c } else { grid_c },
+                if is_edge { 0.80 } else { 0.42 },
+                0.015,
+            );
+        }
+
+        // Translucent back architectural walls (Y = +hy and X = -hx or +hx based on camera side)
+        let c0 = Vec3::new(-hx, -hy, room_h);
+        let c1 = Vec3::new(hx, -hy, room_h);
+        let c2 = Vec3::new(hx, hy, room_h);
+        let c3 = Vec3::new(-hx, hy, room_h);
+
+        self.draw_quad_alpha(f3, f2, c2, c3, wall_c, 0.14);
+        if self.cam.eye.x < 0.0 {
+            self.draw_quad_alpha(f1, f2, c2, c1, wall_c, 0.10);
+        } else {
+            self.draw_quad_alpha(f0, f3, c3, c0, wall_c, 0.10);
+        }
+
+        // Crisp vertical corners & upper ceiling perimeter wireframe
+        for (bot, top) in [(f0, c0), (f1, c1), (f2, c2), (f3, c3)] {
+            self.draw_line_3d(bot, top, border_c, 0.50, 0.015);
+        }
+        for (a, b) in [(c0, c1), (c1, c2), (c2, c3), (c3, c0)] {
+            self.draw_line_3d(a, b, border_c, 0.36, 0.015);
+        }
+    }
+
+    /// Draw a crisp 3D-pinned floating callout tag with leader line & glass-dark rounded badge.
+    pub fn draw_3d_callout(
+        &mut self,
+        world_anchor: Vec3,
+        offset_px: (f32, f32),
+        title: &str,
+        subtitle: Option<&str>,
+        accent: Rgb8,
+    ) {
+        let Some((ax, ay, _)) = self.cam.project(world_anchor) else {
+            return;
+        };
+        if ax < (self.vp_x as f32) + 8.0
+            || ax > ((self.vp_x + self.vp_w) as f32) - 8.0
+            || ay < (self.vp_y as f32) + 8.0
+            || ay > ((self.vp_y + self.vp_h) as f32) - 8.0
+        {
+            return;
+        }
+
+        let w1 = measure_text(title, 9.8);
+        let w2 = subtitle.map_or(0.0, |s| measure_text(s, 8.6));
+        let card_w = (w1.max(w2) + 20.0).round() as i32;
+        let card_h = if subtitle.is_some() { 32 } else { 20 };
+
+        let lx = (ax + offset_px.0).clamp(
+            (self.vp_x + 8) as f32,
+            (self.vp_x + self.vp_w - card_w - 86) as f32,
+        );
+        let ly = (ay + offset_px.1).clamp(
+            (self.vp_y + 8) as f32,
+            (self.vp_y + self.vp_h - card_h - 8) as f32,
+        );
+        let card_x = lx.round() as i32;
+        let card_y = ly.round() as i32;
+
+        // Leader line from world anchor to nearest card edge
+        let attach_x = if (card_x as f32) > ax {
+            card_x as f32
+        } else if ((card_x + card_w) as f32) < ax {
+            (card_x + card_w) as f32
+        } else {
+            ax
+        };
+        let attach_y = (card_y as f32) + (card_h as f32) * 0.5;
+        self.fb
+            .draw_line_aa(ax, ay, attach_x, attach_y, 1.1, accent, 0.72);
+        self.fb.fill_circle_aa(ax, ay, 3.0, accent, 0.95);
+        self.fb
+            .fill_circle_aa(ax, ay, 1.3, tokens::CLIPPED_PEAK, 0.95);
+
+        self.fb.fill_rounded_rect_aa(
+            card_x,
+            card_y,
+            card_w,
+            card_h,
+            4.0,
+            Rgb8::new(0x0E, 0x13, 0x1B),
+            0.88,
+            Some((Rgb8::new(0x36, 0x45, 0x59), 0.88)),
+        );
+        self.fb
+            .fill_rect(card_x + 1, card_y + 3, 2, card_h - 6, accent);
+        self.fb.draw_text_aa(
+            (card_x + 9) as f32,
+            (card_y + 5) as f32,
+            title,
+            9.8,
+            1.2,
+            tokens::TEXT_PRIMARY,
+            0.97,
+        );
+        if let Some(sub) = subtitle {
+            self.fb.draw_text_aa(
+                (card_x + 9) as f32,
+                (card_y + 18) as f32,
+                sub,
+                8.6,
+                1.05,
+                tokens::TEXT_MUTED,
+                0.92,
+            );
+        }
+    }
+
+    /// Draw the unified SeeFi anodized 3D header bar, footer telemetry strip, and calibrated colorbar.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_studio_chrome(
+        &mut self,
+        source: SourceKind,
+        mode_badge: &str,
+        telemetry: &str,
+        footer_left: &str,
+        footer_right: &str,
+        palette: PaletteKind,
+        colorbar_title: &str,
+        colorbar_ticks: &[&str; 5],
+    ) {
+        let w = self.fb.width as i32;
+        let h = self.fb.height as i32;
+        let status_h = 38;
+        let footer_h = 28;
+        let footer_y = h - footer_h;
+
+        let (bezel, accent, prov_fill, prov_border, mode_fill) = match palette {
+            PaletteKind::RadioLight => (
+                Rgb8::new(0x28, 0x31, 0x3E),
+                tokens::AMBER_ACCENT,
+                Rgb8::new(0x18, 0x28, 0x36),
+                Rgb8::new(0x36, 0x57, 0x70),
+                Rgb8::new(0x2D, 0x23, 0x13),
+            ),
+            PaletteKind::Mono => (
+                Rgb8::new(0x32, 0x32, 0x32),
+                tokens::TEXT_PRIMARY,
+                Rgb8::new(0x24, 0x24, 0x24),
+                Rgb8::new(0x50, 0x50, 0x50),
+                Rgb8::new(0x2C, 0x2C, 0x2C),
+            ),
+        };
+
+        // Top anodized bar
+        for y in 0..status_h {
+            let t = (y as f32) / ((status_h - 1).max(1) as f32);
+            let r = (28.0 - 7.0 * t).round() as u8;
+            let g = (33.0 - 8.0 * t).round() as u8;
+            let b = (40.0 - 9.0 * t).round() as u8;
+            self.fb.hline(0, w - 1, y, Rgb8::new(r, g, b));
+        }
+        self.fb.hline(0, w - 1, 0, Rgb8::new(0x2A, 0x32, 0x3F));
+        self.fb.hline(0, w - 1, status_h - 1, bezel);
+
+        let mut cur_x = 14.0_f32;
+        if w >= 920 {
+            self.fb.draw_text_aa(
+                cur_x,
+                13.0,
+                "SEEFI 3D",
+                11.2,
+                1.45,
+                tokens::TEXT_PRIMARY,
+                0.96,
+            );
+            cur_x += measure_text("SEEFI 3D", 11.2) + 10.0;
+            self.fb
+                .vline_alpha(cur_x as i32, 11, 27, tokens::TEXT_MUTED, 0.30);
+            cur_x += 11.0;
+        }
+
+        // Provenance pill
+        let prov = source.badge();
+        let prov_w = (measure_text(prov, 10.0) + 16.0).round() as i32;
+        self.fb.fill_rounded_rect_aa(
+            cur_x as i32,
+            8,
+            prov_w,
+            22,
+            4.5,
+            prov_fill,
+            0.95,
+            Some((prov_border, 0.90)),
+        );
+        self.fb.draw_text_aa(
+            cur_x + 8.0,
+            14.0,
+            prov,
+            10.0,
+            1.25,
+            tokens::TEXT_PRIMARY,
+            0.98,
+        );
+        cur_x += (prov_w as f32) + 8.0;
+
+        // Mode pill
+        let mode_w = (measure_text(mode_badge, 10.0) + 16.0).round() as i32;
+        self.fb.fill_rounded_rect_aa(
+            cur_x as i32,
+            8,
+            mode_w,
+            22,
+            4.5,
+            mode_fill,
+            0.95,
+            Some((accent, 0.90)),
+        );
+        self.fb
+            .draw_text_aa(cur_x + 8.0, 14.0, mode_badge, 10.0, 1.25, accent, 0.98);
+        cur_x += (mode_w as f32) + 12.0;
+
+        // Right controls pill
+        let ctrl_lbl = "[1-5] MODES  ·  DRAG ORBIT";
+        let ctrl_w = (measure_text(ctrl_lbl, 9.2) + 16.0).round() as i32;
+        let ctrl_x = w - 12 - ctrl_w;
+        if (cur_x + measure_text(telemetry, 10.0) + 16.0) < (ctrl_x as f32) {
+            self.fb
+                .draw_text_aa(cur_x, 14.0, telemetry, 10.0, 1.15, tokens::TEXT_MUTED, 0.95);
+        }
+        if ctrl_x > (cur_x as i32) + 8 {
+            self.fb.fill_rounded_rect_aa(
+                ctrl_x,
+                8,
+                ctrl_w,
+                22,
+                4.5,
+                Rgb8::new(0x1D, 0x23, 0x2D),
+                0.95,
+                Some((bezel, 0.90)),
+            );
+            self.fb.draw_text_aa(
+                (ctrl_x as f32) + 8.0,
+                14.4,
+                ctrl_lbl,
+                9.2,
+                1.10,
+                tokens::TEXT_MUTED,
+                0.94,
+            );
+        }
+
+        // Right-margin calibrated vertical Oklab colorbar
+        let cbar_w = 13;
+        let cbar_h = ((self.vp_h as f32) * 0.56).round().clamp(160.0, 420.0) as i32;
+        let cbar_x = w - 72;
+        let cbar_y = self.vp_y + (self.vp_h - cbar_h) / 2;
+        let lut = PaletteLut::cached(palette);
+
+        self.fb.fill_rounded_rect_aa(
+            cbar_x - 10,
+            cbar_y - 24,
+            72,
+            cbar_h + 36,
+            6.0,
+            Rgb8::new(0x0D, 0x12, 0x1A),
+            0.76,
+            Some((bezel, 0.72)),
+        );
+        self.fb.draw_text_aa(
+            (cbar_x - 2) as f32,
+            (cbar_y - 16) as f32,
+            colorbar_title,
+            8.5,
+            1.05,
+            tokens::TEXT_MUTED,
+            0.88,
+        );
+        for dy in 0..cbar_h {
+            let v = 1.0 - (dy as f32) / ((cbar_h - 1).max(1) as f32);
+            let c = lut.sample(v);
+            self.fb.hline(cbar_x, cbar_x + cbar_w - 1, cbar_y + dy, c);
+        }
+        self.fb
+            .stroke_rect(cbar_x - 1, cbar_y - 1, cbar_w + 2, cbar_h + 2, bezel);
+        for (idx, lbl) in colorbar_ticks.iter().enumerate() {
+            let frac = (idx as f32) / 4.0;
+            let ty = cbar_y + (frac * ((cbar_h - 1) as f32)).round() as i32;
+            self.fb.hline(
+                cbar_x + cbar_w + 1,
+                cbar_x + cbar_w + 4,
+                ty,
+                tokens::TEXT_MUTED,
+            );
+            self.fb.draw_text_aa(
+                (cbar_x + cbar_w + 7) as f32,
+                (ty as f32 - 4.5).clamp(cbar_y as f32, (cbar_y + cbar_h - 9) as f32),
+                lbl,
+                9.0,
+                1.08,
+                tokens::TEXT_MUTED,
+                0.92,
+            );
+        }
+
+        // Bottom anodized footer bar
+        self.fb.fill_rect(0, footer_y, w, footer_h, tokens::BAR_BG);
+        self.fb.hline(0, w - 1, footer_y, bezel);
+        self.fb.draw_text_aa(
+            14.0,
+            (footer_y + 9) as f32,
+            footer_left,
+            9.5,
+            1.12,
+            tokens::TEXT_MUTED,
+            0.94,
+        );
+        self.fb.draw_text_right_aa(
+            (w - 14) as f32,
+            (footer_y + 9) as f32,
+            footer_right,
+            9.5,
+            1.12,
+            tokens::TEXT_MUTED,
+            0.82,
+        );
+    }
+
+    /// Draw a compact bottom-left 3D orientation triad gizmo (`X / Y / Z`).
+    pub fn draw_axis_gizmo(&mut self, labels: (&str, &str, &str), palette: PaletteKind) {
+        let box_x = 14;
+        let box_y = self.vp_y + self.vp_h - 86;
+        let box_w = 112;
+        let box_h = 74;
+        self.fb.fill_rounded_rect_aa(
+            box_x,
+            box_y,
+            box_w,
+            box_h,
+            6.0,
+            Rgb8::new(0x0C, 0x11, 0x19),
+            0.78,
+            Some((Rgb8::new(0x28, 0x31, 0x3E), 0.72)),
+        );
+
+        let origin_x = (box_x + 42) as f32;
+        let origin_y = (box_y + 44) as f32;
+        let arm = 22.0_f32;
+
+        let axes = [
+            (
+                Vec3::new(1.0, 0.0, 0.0),
+                labels.0,
+                if palette == PaletteKind::Mono {
+                    Rgb8::new(0xD0, 0xD0, 0xD0)
+                } else {
+                    tokens::AMBER_ACCENT
+                },
+                (5.0_f32, -3.0_f32),
+            ),
+            (
+                Vec3::new(0.0, 1.0, 0.0),
+                labels.1,
+                if palette == PaletteKind::Mono {
+                    Rgb8::new(0xA8, 0xA8, 0xA8)
+                } else {
+                    Rgb8::new(0x52, 0xB8, 0xC8)
+                },
+                (-28.0_f32, -5.0_f32),
+            ),
+            (
+                Vec3::new(0.0, 0.0, 1.0),
+                labels.2,
+                tokens::TEXT_PRIMARY,
+                (5.0_f32, -8.0_f32),
+            ),
+        ];
+
+        for (dir, lbl, col, (ox, oy)) in axes {
+            let sx = dir.dot(self.cam.right) * arm;
+            let sy = -dir.dot(self.cam.up) * arm;
+            self.fb.draw_line_aa(
+                origin_x,
+                origin_y,
+                origin_x + sx,
+                origin_y + sy,
+                1.5,
+                col,
+                0.92,
+            );
+            self.fb.draw_text_aa(
+                origin_x + sx + ox,
+                origin_y + sy + oy,
+                lbl,
+                8.2,
+                1.08,
+                col,
+                0.94,
+            );
+        }
+        self.fb
+            .fill_circle_aa(origin_x, origin_y, 2.3, tokens::TEXT_PRIMARY, 0.92);
+    }
+}
+
+#[inline]
+fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+#[inline]
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8
+}
+
+#[inline]
+pub(crate) fn scale_rgb(c: Rgb8, factor: f32) -> Rgb8 {
+    Rgb8::new(
+        (f32::from(c.r) * factor).clamp(0.0, 255.0).round() as u8,
+        (f32::from(c.g) * factor).clamp(0.0, 255.0).round() as u8,
+        (f32::from(c.b) * factor).clamp(0.0, 255.0).round() as u8,
+    )
+}

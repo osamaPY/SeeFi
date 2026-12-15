@@ -142,7 +142,7 @@ pub struct FrameBuffer {
 }
 
 impl FrameBuffer {
-    fn new(width: u32, height: u32, fill: Rgb8) -> Self {
+    pub(crate) fn new(width: u32, height: u32, fill: Rgb8) -> Self {
         let w = width as usize;
         let h = height as usize;
         let mut row = Vec::with_capacity(w * 3);
@@ -158,7 +158,7 @@ impl FrameBuffer {
         Self { width, height, rgb }
     }
 
-    fn set_px(&mut self, x: i32, y: i32, c: Rgb8) {
+    pub(crate) fn set_px(&mut self, x: i32, y: i32, c: Rgb8) {
         if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
             return;
         }
@@ -171,7 +171,7 @@ impl FrameBuffer {
     }
 
     #[inline]
-    fn blend_px(&mut self, x: i32, y: i32, c: Rgb8, alpha: f32) {
+    pub(crate) fn blend_px(&mut self, x: i32, y: i32, c: Rgb8, alpha: f32) {
         if alpha <= 0.003 || x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
             return;
         }
@@ -187,7 +187,23 @@ impl FrameBuffer {
         }
     }
 
-    fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Rgb8) {
+    #[inline]
+    pub(crate) fn add_px(&mut self, x: i32, y: i32, c: Rgb8, weight: f32) {
+        if weight <= 0.003 || x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return;
+        }
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 3;
+        if idx + 2 < self.rgb.len() {
+            let dr = (f32::from(c.r) * weight).round() as u16;
+            let dg = (f32::from(c.g) * weight).round() as u16;
+            let db = (f32::from(c.b) * weight).round() as u16;
+            self.rgb[idx] = (u16::from(self.rgb[idx]) + dr).min(255) as u8;
+            self.rgb[idx + 1] = (u16::from(self.rgb[idx + 1]) + dg).min(255) as u8;
+            self.rgb[idx + 2] = (u16::from(self.rgb[idx + 2]) + db).min(255) as u8;
+        }
+    }
+
+    pub(crate) fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Rgb8) {
         if w <= 0 || h <= 0 {
             return;
         }
@@ -202,7 +218,7 @@ impl FrameBuffer {
         }
     }
 
-    fn fill_rect_alpha(&mut self, x: i32, y: i32, w: i32, h: i32, c: Rgb8, alpha: f32) {
+    pub(crate) fn fill_rect_alpha(&mut self, x: i32, y: i32, w: i32, h: i32, c: Rgb8, alpha: f32) {
         if w <= 0 || h <= 0 || alpha <= 0.003 {
             return;
         }
@@ -219,7 +235,7 @@ impl FrameBuffer {
 
     /// Anti-aliased SDF rounded rectangle with optional translucent fill and 1px hairline border.
     #[allow(clippy::too_many_arguments)]
-    fn fill_rounded_rect_aa(
+    pub(crate) fn fill_rounded_rect_aa(
         &mut self,
         x: i32,
         y: i32,
@@ -279,7 +295,7 @@ impl FrameBuffer {
 
     /// Anti-aliased SDF capsule line segment for crisp scientific curves and hairlines.
     #[allow(clippy::too_many_arguments)]
-    fn draw_line_aa(
+    pub(crate) fn draw_line_aa(
         &mut self,
         x0: f32,
         y0: f32,
@@ -318,7 +334,7 @@ impl FrameBuffer {
 
     /// Anti-aliased SDF circle ring (for cursor target reticle on the 1D spectrum trace).
     #[allow(clippy::too_many_arguments)]
-    fn draw_circle_ring_aa(
+    pub(crate) fn draw_circle_ring_aa(
         &mut self,
         cx: f32,
         cy: f32,
@@ -349,7 +365,7 @@ impl FrameBuffer {
     }
 
     /// Anti-aliased SDF filled disc.
-    fn fill_circle_aa(&mut self, cx: f32, cy: f32, radius: f32, c: Rgb8, alpha: f32) {
+    pub(crate) fn fill_circle_aa(&mut self, cx: f32, cy: f32, radius: f32, c: Rgb8, alpha: f32) {
         let aa = 0.65_f32;
         let pad = (radius + aa + 1.0).ceil() as i32;
         let x0 = (cx.floor() as i32 - pad).max(0);
@@ -370,7 +386,7 @@ impl FrameBuffer {
         }
     }
 
-    fn hline(&mut self, x0: i32, x1: i32, y: i32, c: Rgb8) {
+    pub(crate) fn hline(&mut self, x0: i32, x1: i32, y: i32, c: Rgb8) {
         let a = x0.min(x1);
         let b = x0.max(x1);
         for x in a..=b {
@@ -378,7 +394,7 @@ impl FrameBuffer {
         }
     }
 
-    fn hline_alpha(&mut self, x0: i32, x1: i32, y: i32, c: Rgb8, alpha: f32) {
+    pub(crate) fn hline_alpha(&mut self, x0: i32, x1: i32, y: i32, c: Rgb8, alpha: f32) {
         let a = x0.min(x1);
         let b = x0.max(x1);
         for x in a..=b {
@@ -407,7 +423,7 @@ impl FrameBuffer {
         }
     }
 
-    fn vline(&mut self, x: i32, y0: i32, y1: i32, c: Rgb8) {
+    pub(crate) fn vline(&mut self, x: i32, y0: i32, y1: i32, c: Rgb8) {
         let a = y0.min(y1);
         let b = y0.max(y1);
         for y in a..=b {
@@ -415,7 +431,7 @@ impl FrameBuffer {
         }
     }
 
-    fn vline_alpha(&mut self, x: i32, y0: i32, y1: i32, c: Rgb8, alpha: f32) {
+    pub(crate) fn vline_alpha(&mut self, x: i32, y0: i32, y1: i32, c: Rgb8, alpha: f32) {
         let a = y0.min(y1);
         let b = y0.max(y1);
         for y in a..=b {
@@ -423,7 +439,7 @@ impl FrameBuffer {
         }
     }
 
-    fn stroke_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Rgb8) {
+    pub(crate) fn stroke_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Rgb8) {
         if w <= 1 || h <= 1 {
             return;
         }
@@ -434,7 +450,7 @@ impl FrameBuffer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_text_aa(
+    pub(crate) fn draw_text_aa(
         &mut self,
         x: f32,
         y: f32,
@@ -459,7 +475,7 @@ impl FrameBuffer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_text_right_aa(
+    pub(crate) fn draw_text_right_aa(
         &mut self,
         right_x: f32,
         y: f32,

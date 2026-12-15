@@ -27,6 +27,7 @@ use seefi_core::render::{
     RenderConfig, ScaleBounds, render_ascii_preview, render_instrument, render_trace_svg,
 };
 use seefi_core::replay::{read_paired_replay, write_paired_replay};
+use seefi_core::scene_terrain::{Terrain3DConfig, render_terrain_3d};
 use seefi_core::sha256::sha256_hex;
 use seefi_core::spectrum::{
     AcquisitionGap, AppendOutcome, BinSample, GapReason, SpectrumTimeline, SweepRow, TimelineEntry,
@@ -73,6 +74,11 @@ fn print_help() {
     println!(
         "                                          Render bit-exact headless instrument still"
     );
+    println!(
+        "  render-3d <terrain> --out <FILE.png> [--meta <META_JSON>] [--yaw DEG] [--pitch DEG]"
+    );
+    println!("            [--width W] [--height H] [--mono]");
+    println!("                                          Render pure-Rust 3D visualization still");
     println!("  verify [--out-dir <DIR>]                Run full Gate G1 offline acceptance suite");
     println!("  live-hackrf --low-mhz <M> --high-mhz <M> [--bin-hz <W>] [--lna <DB>] [--vga <DB>]");
     println!("              [--max-sweeps <N>] [--record-out <DIR>] [--bin-path <PATH>]");
@@ -419,6 +425,90 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
             png.len()
         );
     }
+    Ok(())
+}
+
+fn cmd_render_3d(args: &[String]) -> Result<(), String> {
+    let mode = args
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| "missing 3D mode (expected 'terrain')".to_owned())?;
+    let flags = &args[1..];
+    let out_path = parse_flag_value(flags, "--out")
+        .map(PathBuf::from)
+        .ok_or_else(|| "missing --out <FILE.png>".to_owned())?;
+
+    let palette = if flags.iter().any(|f| f == "--mono") {
+        PaletteKind::Mono
+    } else {
+        PaletteKind::RadioLight
+    };
+    let width = parse_flag_value(flags, "--width")
+        .map(|s| {
+            s.parse::<u32>()
+                .map_err(|_| format!("invalid --width '{s}'"))
+        })
+        .transpose()?
+        .unwrap_or(1440);
+    let height = parse_flag_value(flags, "--height")
+        .map(|s| {
+            s.parse::<u32>()
+                .map_err(|_| format!("invalid --height '{s}'"))
+        })
+        .transpose()?
+        .unwrap_or(860);
+    let yaw_opt = parse_flag_value(flags, "--yaw")
+        .map(|s| s.parse::<f32>().map_err(|_| format!("invalid --yaw '{s}'")))
+        .transpose()?;
+    let pitch_opt = parse_flag_value(flags, "--pitch")
+        .map(|s| {
+            s.parse::<f32>()
+                .map_err(|_| format!("invalid --pitch '{s}'"))
+        })
+        .transpose()?;
+
+    let fb = match mode {
+        "terrain" => {
+            let tl = if let Some(meta) = parse_flag_value(flags, "--meta") {
+                read_paired_replay(&PathBuf::from(meta)).map_err(|e| e.to_string())?
+            } else {
+                generate_canonical_v1().map_err(|e| e.to_string())?.1
+            };
+            let mut cfg = Terrain3DConfig {
+                width,
+                height,
+                palette,
+                ..Terrain3DConfig::default()
+            };
+            if let Some(y) = yaw_opt {
+                cfg.camera.yaw_deg = y;
+            }
+            if let Some(p) = pitch_opt {
+                cfg.camera.pitch_deg = p;
+            }
+            render_terrain_3d(&tl, cfg).map_err(|e| e.to_string())?
+        }
+        other => {
+            return Err(format!("unknown 3D mode '{other}' (expected 'terrain')"));
+        }
+    };
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let png = fb.to_png_bytes();
+    let digest = sha256_hex(&png);
+    fs::write(&out_path, &png).map_err(|e| e.to_string())?;
+    println!(
+        "rendered 3D {} -> {} ({}x{} png, {} bytes, sha256={digest})",
+        mode,
+        out_path.display(),
+        fb.width,
+        fb.height,
+        png.len()
+    );
     Ok(())
 }
 
@@ -1058,6 +1148,13 @@ fn main() -> ExitCode {
             }
         },
         Some("render") => match cmd_render(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("render-3d") => match cmd_render_3d(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("error: {err}");
