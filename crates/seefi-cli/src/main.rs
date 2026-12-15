@@ -19,6 +19,7 @@ use seefi_core::csi_fixture::generate_synthetic_csi_bank;
 use seefi_core::csi_frame::parse_esp_csi_csv;
 use seefi_core::fixture::{generate_canonical_v1, generate_faults_v1};
 use seefi_core::hackrf_sweep::{HackRfSweepImportConfig, import_hackrf_sweep_csv};
+use seefi_core::holography::verify_holography_suite;
 use seefi_core::live_csi::{format_csi_bench_receipt_json, ingest_esp_csi_stream};
 use seefi_core::live_hackrf::{HackRfSweepArgs, LiveSessionOptions, LiveSweepSession};
 use seefi_core::localize::run_canonical_localization;
@@ -30,6 +31,7 @@ use seefi_core::render::{
 use seefi_core::replay::{read_paired_replay, write_paired_replay};
 use seefi_core::rti::{RtiRoomGeometry, RtiSolver, canonical_rti_scatterers};
 use seefi_core::scene_fresnel::{Fresnel3DConfig, render_canonical_fresnel_3d};
+use seefi_core::scene_holography::{Holography3DConfig, render_canonical_holography_3d};
 use seefi_core::scene_localize::{Localize3DConfig, render_canonical_emitters_3d};
 use seefi_core::scene_rti::{Rti3DConfig, render_canonical_rti_3d};
 use seefi_core::scene_terrain::{Terrain3DConfig, render_terrain_3d};
@@ -79,9 +81,11 @@ fn print_help() {
     println!(
         "                                          Render bit-exact headless instrument still"
     );
-    println!("  render-3d <terrain|rti|emitters|fresnel> --out <FILE.png> [--meta <META_JSON>]");
     println!(
-        "            [--yaw DEG] [--pitch DEG] [--time-s SEC] [--width W] [--height H] [--mono]"
+        "  render-3d <terrain|rti|emitters|fresnel|holography> --out <FILE.png> [--meta <META_JSON>]"
+    );
+    println!(
+        "            [--yaw DEG] [--pitch DEG] [--time-s SEC] [--focus-m R] [--width W] [--height H] [--mono]"
     );
     println!("                                          Render pure-Rust 3D visualization still");
     println!(
@@ -89,6 +93,9 @@ fn print_help() {
     );
     println!(
         "  localize-verify                         Verify 3D FTM multilateration + 4-antenna MUSIC AoA"
+    );
+    println!(
+        "  holo-verify                             Verify 6-gate 3D Wi-Fi holography / ASM / TDBP suite"
     );
     println!("  verify [--out-dir <DIR>]                Run full Gate G1 offline acceptance suite");
     println!("  live-hackrf --low-mhz <M> --high-mhz <M> [--bin-hz <W>] [--lna <DB>] [--vga <DB>]");
@@ -484,6 +491,13 @@ fn cmd_render_3d(args: &[String]) -> Result<(), String> {
         })
         .transpose()?
         .unwrap_or(0.0);
+    let focus_m = parse_flag_value(flags, "--focus-m")
+        .map(|s| {
+            s.parse::<f32>()
+                .map_err(|_| format!("invalid --focus-m '{s}'"))
+        })
+        .transpose()?
+        .unwrap_or(2.00);
 
     let fb = match mode {
         "terrain" => {
@@ -556,9 +570,28 @@ fn cmd_render_3d(args: &[String]) -> Result<(), String> {
             }
             render_canonical_fresnel_3d(cfg).map_err(|e| e.to_string())?
         }
+        "holography" | "holo" => {
+            let mut cfg = Holography3DConfig {
+                width,
+                height,
+                palette,
+                focus_range_m: focus_m,
+                time_sec,
+                ..Holography3DConfig::default()
+            };
+            if let Some(y) = yaw_opt {
+                cfg.camera.yaw_deg = y;
+            }
+            if let Some(p) = pitch_opt {
+                cfg.camera.pitch_deg = p;
+            }
+            render_canonical_holography_3d(cfg)
+                .map_err(|e| e.to_string())?
+                .1
+        }
         other => {
             return Err(format!(
-                "unknown 3D mode '{other}' (expected 'terrain', 'rti', 'emitters', or 'fresnel')"
+                "unknown 3D mode '{other}' (expected 'terrain', 'rti', 'emitters', 'fresnel', or 'holography')"
             ));
         }
     };
@@ -667,6 +700,26 @@ fn run_localize_verify() -> Result<(), String> {
         worst_pos_err,
         frame.music.peak_bearings_deg.len(),
         worst_aoa_err,
+    );
+    Ok(())
+}
+
+fn run_holo_verify() -> Result<(), String> {
+    let r = verify_holography_suite().map_err(|e| e.to_string())?;
+    println!(
+        "PASS: 6-gate 3D Wi-Fi holography verified (G1 phase_rmse={:.5}rad unref={:.3}, G2 dip={:.1}dB/sub={}pk, G3 asm_tdbp_diff={:.4}m/{:.4}m fwhm_rel={:.2}%, G4 alias_err={:.2}deg, G5 H0={:.1}dB, G6 slab_shift={:+.3}m comp_err={:.3}m strehl={:.2}x)",
+        r.gate1_phase_rmse_rad,
+        r.gate1_unref_coherence,
+        r.gate2_resolved_dip_db,
+        r.gate2_subrayleigh_peaks,
+        r.gate3_peak_diff_24_m,
+        r.gate3_peak_diff_58_m,
+        r.gate3_fwhm_rel_diff * 100.0,
+        r.gate4_grating_angle_err_deg,
+        r.gate5_null_peak_to_mean_db,
+        r.gate6_free_space_shift_m,
+        r.gate6_compensated_err_m,
+        r.gate6_strehl_gain,
     );
     Ok(())
 }
@@ -1328,6 +1381,13 @@ fn main() -> ExitCode {
             }
         },
         Some("localize-verify") => match run_localize_verify() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("FAIL: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("holo-verify") | Some("holography-verify") => match run_holo_verify() {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("FAIL: {err}");

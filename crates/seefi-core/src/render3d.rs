@@ -235,7 +235,10 @@ impl CameraBasis {
 pub struct Canvas3D {
     /// Underlying RGB24 framebuffer.
     pub fb: FrameBuffer,
-    /// Per-pixel linear camera-space depth buffer (`f32::INFINITY` = empty).
+    /// Per-pixel screen-space affine reciprocal depth buffer (`1 / z_cam`, `0.0` = far/empty).
+    ///
+    /// Storing `1 / z` instead of linear `z` makes depth interpolation mathematically exact
+    /// across arbitrarily large perspective-projected triangles (zero floor-slab depth warp).
     pub zbuf: Vec<f32>,
     /// Active 3D viewport X origin.
     pub vp_x: i32,
@@ -299,7 +302,7 @@ impl Canvas3D {
         }
 
         let cam = camera.basis(vp_x, vp_y, vp_w, vp_h);
-        let zbuf = vec![f32::INFINITY; (width as usize).saturating_mul(height as usize)];
+        let zbuf = vec![0.0_f32; (width as usize).saturating_mul(height as usize)];
 
         Self {
             fb,
@@ -529,9 +532,9 @@ impl Canvas3D {
         let dr2 = f32::from(c2.r) - r0;
         let dg2 = f32::from(c2.g) - g0;
         let db2 = f32::from(c2.b) - b0;
-        let z0 = s0.2;
-        let dz1 = s1.2 - z0;
-        let dz2 = s2.2 - z0;
+        let iz0 = 1.0 / s0.2.max(0.05);
+        let diz1 = 1.0 / s1.2.max(0.05) - iz0;
+        let diz2 = 1.0 / s2.2.max(0.05) - iz0;
 
         let fb_w = self.fb.width as usize;
         let opaque = alpha >= 0.995;
@@ -544,11 +547,11 @@ impl Canvas3D {
                 for px in min_x..=max_x {
                     let w2 = 1.0 - w0 - w1;
                     if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
-                        let z = z0 + w1 * dz1 + w2 * dz2;
+                        let inv_z = iz0 + w1 * diz1 + w2 * diz2;
                         let pix_idx = row_pix + (px as usize);
-                        if z < self.zbuf[pix_idx] {
+                        if inv_z > self.zbuf[pix_idx] {
                             if write_z {
-                                self.zbuf[pix_idx] = z;
+                                self.zbuf[pix_idx] = inv_z;
                             }
                             let o = pix_idx * 3;
                             self.fb.rgb[o] =
@@ -574,11 +577,11 @@ impl Canvas3D {
                 for px in min_x..=max_x {
                     let w2 = 1.0 - w0 - w1;
                     if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
-                        let z = z0 + w1 * dz1 + w2 * dz2;
+                        let inv_z = iz0 + w1 * diz1 + w2 * diz2;
                         let pix_idx = row_pix + (px as usize);
-                        if z < self.zbuf[pix_idx] {
+                        if inv_z > self.zbuf[pix_idx] {
                             if write_z {
-                                self.zbuf[pix_idx] = z;
+                                self.zbuf[pix_idx] = inv_z;
                             }
                             let r = (r0 + w1 * dr1 + w2 * dr2).clamp(0.0, 255.0);
                             let g = (g0 + w1 * dg1 + w2 * dg2).clamp(0.0, 255.0);
@@ -612,11 +615,14 @@ impl Canvas3D {
         let inv_steps = 1.0 / (steps as f32);
         let fb_w = self.fb.width as usize;
 
+        let iza = 1.0 / (sa.2 - z_bias).max(0.05);
+        let izb = 1.0 / (sb.2 - z_bias).max(0.05);
+
         for i in 0..=steps {
             let t = (i as f32) * inv_steps;
             let fx = sa.0 + dx * t;
             let fy = sa.1 + dy * t;
-            let z = sa.2 + (sb.2 - sa.2) * t - z_bias;
+            let inv_z = iza + (izb - iza) * t;
 
             let ix = fx.floor() as i32;
             let iy = fy.floor() as i32;
@@ -638,7 +644,7 @@ impl Canvas3D {
                     continue;
                 }
                 let pix_idx = (py as usize) * fb_w + (px as usize);
-                if z < self.zbuf[pix_idx] {
+                if inv_z > self.zbuf[pix_idx] {
                     self.fb.blend_px(px, py, color, alpha * cov);
                 }
             }
@@ -681,7 +687,7 @@ impl Canvas3D {
         let cr = f32::from(color.r) * intensity;
         let cg = f32::from(color.g) * intensity;
         let cb = f32::from(color.b) * intensity;
-        let z_test = depth - 0.12;
+        let iz_test = 1.0 / (depth - 0.12).max(0.05);
         let fb_w = self.fb.width as usize;
         let vp_x0 = self.vp_x;
         let vp_x1 = self.vp_x + self.vp_w - 1;
@@ -704,7 +710,7 @@ impl Canvas3D {
                 let r2 = dx * dx + dy2;
                 if r2 < r2_max {
                     let pix_idx = row_pix + (px as usize);
-                    if z_test < self.zbuf[pix_idx] {
+                    if iz_test > self.zbuf[pix_idx] {
                         let lut_idx = ((r2 * inv_r2_max_255) as usize).min(255);
                         let g = gauss_lut[lut_idx];
                         let o = pix_idx * 3;
@@ -740,6 +746,7 @@ impl Canvas3D {
         let y1 = (sy.ceil() as i32 + r_i).min(self.vp_y + self.vp_h - 1);
         let fb_w = self.fb.width as usize;
 
+        let iz_sphere = 1.0 / (depth - 0.04).max(0.05);
         for py in y0..=y1 {
             let dy = (py as f32) + 0.5 - sy;
             let row_pix = (py as usize) * fb_w;
@@ -751,11 +758,11 @@ impl Canvas3D {
                     continue;
                 }
                 let pix_idx = row_pix + (px as usize);
-                if depth - 0.04 >= self.zbuf[pix_idx] {
+                if iz_sphere <= self.zbuf[pix_idx] {
                     continue;
                 }
                 if cov > 0.5 {
-                    self.zbuf[pix_idx] = depth - 0.04;
+                    self.zbuf[pix_idx] = iz_sphere;
                 }
                 // Simple fake-sphere hemisphere lighting in screen space (light upper-left)
                 let nx = (dx / px_r).clamp(-1.0, 1.0);
