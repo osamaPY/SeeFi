@@ -41,6 +41,8 @@ jobs:
         run: |
           cargo run --release --locked --bin seefi -- verify
           cargo run --release --locked --bin seefi -- csi-verify
+          cargo run --release --locked --bin seefi -- rti-verify
+          cargo run --release --locked --bin seefi -- localize-verify
           cargo run --release --locked --bin seefi -- repo-check
 
       - name: Package Unix archive and SHA-256 checksum

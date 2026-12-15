@@ -1613,17 +1613,18 @@ pub fn render_instrument(
             0.56,
         );
 
-        let bindings: [(&str, &str); 11] = [
-            ("SPACE", "Freeze / resume timeline"),
-            ("UP / DOWN", "Scrub frozen time +/- 200 ms"),
+        let bindings: [(&str, &str); 12] = [
+            ("1 - 5", "Switch 2D Spectrum & 3D RF physics modes"),
+            ("SPACE", "Freeze / resume timeline or 3D motion"),
+            ("UP / DOWN", "Scrub frozen time +/- 200 ms (or 3D pitch)"),
             ("M", "Toggle Radio-Light / Mono palette"),
             ("D", "Toggle Peak / Linear RMS detector"),
             ("L", "Toggle dB scale lock"),
-            ("+ / - / WHL", "Zoom frequency span in / out"),
-            ("LEFT / RIGHT", "Pan zoomed frequency band"),
+            ("+ / - / WHL", "Zoom frequency span or 3D camera"),
+            ("LEFT / RIGHT", "Pan zoomed band (or 3D orbit yaw)"),
             ("[ / ]", "Shift display floor +/- 5 dB"),
             ("S", "Save bit-exact PNG still"),
-            ("R", "Reset zoom & scale"),
+            ("R", "Reset view, orbit & scale"),
             ("Q / ESC", "Close help or quit"),
         ];
 

@@ -64,6 +64,11 @@ jobs:
       - name: Run Wave 6 streaming ESP-CSI ingestor and MAC-scrub verification
         run: cargo run --locked --bin seefi -- verify-csi-stream
 
+      - name: Run Wave 10-11 3D RTI through-wall & FTM/MUSIC emitter verification
+        run: |
+          cargo run --locked --bin seefi -- rti-verify
+          cargo run --locked --bin seefi -- localize-verify
+
       - name: Verify POSIX installer syntax (Unix)
         if: runner.os != 'Windows'
         shell: bash

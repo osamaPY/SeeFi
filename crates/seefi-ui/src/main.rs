@@ -1,8 +1,15 @@
-//! `seefi-ui`: minimal pure-Rust native desktop waterfall instrument (winit + softbuffer).
+//! `seefi-ui`: minimal pure-Rust native 2D + 3D desktop RF physics workstation (winit + softbuffer).
 //!
-//! Directly renders `seefi-core`'s deterministic CPU rasterizer (`render_instrument`) so
-//! live/replayed desktop frames maintain bit-exact parity with headless CI golden stills.
-//! No GPU shaders, no Electron, no Qt, no side panels, and `#![forbid(unsafe_code)]`.
+//! Directly renders `seefi-core`'s deterministic pure-Rust 2D and 3D CPU rasterizers so live/replayed
+//! desktop frames maintain bit-exact parity with headless CI golden stills:
+//! - Key `1`: 2D Studio Spectrum + Waterfall (Track 1)
+//! - Key `2`: 3D Topographic Spectral Landscape (Frequency x Time x Power)
+//! - Key `3`: 3D Through-Wall Radio Tomographic Imaging (12-node Tikhonov-MAP solver)
+//! - Key `4`: 3D Emitter Localization (802.11mc FTM multilateration + 4-antenna MUSIC AoA)
+//! - Key `5`: 3D Fresnel-Zone & Multipath Electromagnetic Wavefield
+//!
+//! Mouse-drag to orbit 360 deg in 3D, scroll to zoom, `SPACE` to freeze/animate, `M` for Mono,
+//! `S` to save bit-exact PNG still. No GPU shaders, no Electron, no Qt, and `#![forbid(unsafe_code)]`.
 
 #![forbid(unsafe_code)]
 
@@ -15,27 +22,104 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use seefi_core::fixture::generate_canonical_v1;
+use seefi_core::fresnel::FresnelLinkModel;
 use seefi_core::live_hackrf::{HackRfSweepArgs, LiveEvent, LiveSessionOptions, LiveSweepSession};
+use seefi_core::localize::run_canonical_localization;
 use seefi_core::palette::PaletteKind;
 use seefi_core::provenance::{DetectorMode, GainConfig, SourceKind};
 use seefi_core::render::{
-    RenderConfig, ScaleBounds, benchmark_render_latency, plot_x_bounds, render_instrument,
+    FrameBuffer, RenderConfig, ScaleBounds, benchmark_render_latency, plot_x_bounds,
+    render_instrument,
 };
+use seefi_core::render3d::OrbitCamera;
 use seefi_core::replay::read_paired_replay;
+use seefi_core::rti::{RtiRoomGeometry, RtiSolver, canonical_rti_scatterers};
+use seefi_core::scene_fresnel::{Fresnel3DConfig, render_fresnel_3d};
+use seefi_core::scene_localize::{Localize3DConfig, render_emitters_3d};
+use seefi_core::scene_rti::{Rti3DConfig, render_rti_3d};
+use seefi_core::scene_terrain::{Terrain3DConfig, render_terrain_3d};
 use seefi_core::sha256::sha256_hex;
 use seefi_core::spectrum::{SpectrumTimeline, TimelineEntry};
 use seefi_core::units::{CalibrationState, FrequencyRange, Hz};
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
 const LIVE_RING_MAX_ENTRIES: usize = 400;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Spectrum2D,
+    Terrain3D,
+    Rti3D,
+    Emitters3D,
+    Fresnel3D,
+}
+
+impl ViewMode {
+    fn from_flag(s: &str) -> Result<Self, String> {
+        match s {
+            "spectrum" | "2d" => Ok(Self::Spectrum2D),
+            "terrain" => Ok(Self::Terrain3D),
+            "rti" => Ok(Self::Rti3D),
+            "emitters" | "localize" => Ok(Self::Emitters3D),
+            "fresnel" => Ok(Self::Fresnel3D),
+            other => Err(format!(
+                "unknown --mode '{other}' (expected spectrum, terrain, rti, emitters, or fresnel)"
+            )),
+        }
+    }
+
+    const fn is_3d(self) -> bool {
+        !matches!(self, Self::Spectrum2D)
+    }
+
+    const fn default_camera(self) -> OrbitCamera {
+        match self {
+            Self::Spectrum2D | Self::Terrain3D => OrbitCamera {
+                target: seefi_core::render3d::Vec3::new(0.10, 0.0, 0.42),
+                distance: 11.4,
+                yaw_deg: -25.0,
+                pitch_deg: 27.0,
+                fov_y_deg: 36.0,
+            },
+            Self::Rti3D => OrbitCamera {
+                target: seefi_core::render3d::Vec3::new(0.05, 0.08, 0.78),
+                distance: 10.6,
+                yaw_deg: -34.0,
+                pitch_deg: 30.0,
+                fov_y_deg: 37.0,
+            },
+            Self::Emitters3D => OrbitCamera {
+                target: seefi_core::render3d::Vec3::new(0.08, 0.06, 0.92),
+                distance: 10.6,
+                yaw_deg: -31.0,
+                pitch_deg: 28.0,
+                fov_y_deg: 37.0,
+            },
+            Self::Fresnel3D => OrbitCamera {
+                target: seefi_core::render3d::Vec3::new(0.0, 0.12, 1.02),
+                distance: 10.5,
+                yaw_deg: -28.0,
+                pitch_deg: 26.0,
+                fov_y_deg: 37.0,
+            },
+        }
+    }
+}
+
 struct InstrumentApp {
+    mode: ViewMode,
+    camera: OrbitCamera,
+    dragging_orbit: bool,
+    last_cursor_xy: Option<(f64, f64)>,
+    anim_time_sec: f32,
+    rti_solver: Option<RtiSolver>,
+    fresnel_model: FresnelLinkModel,
     timeline: SpectrumTimeline,
     live_session: Option<LiveSweepSession>,
     full_range: FrequencyRange,
@@ -51,7 +135,7 @@ struct InstrumentApp {
 }
 
 impl InstrumentApp {
-    fn new_offline(timeline: SpectrumTimeline) -> Result<Self, String> {
+    fn new_offline(timeline: SpectrumTimeline, initial_mode: ViewMode) -> Result<Self, String> {
         let mut full_range: Option<FrequencyRange> = None;
         let mut min_t_ns: Option<u64> = None;
         let mut max_t_ns: u64 = 0;
@@ -81,6 +165,13 @@ impl InstrumentApp {
         let initial_cursor = range.low().as_hz() + range.span().as_hz() / 2;
 
         Ok(Self {
+            mode: initial_mode,
+            camera: initial_mode.default_camera(),
+            dragging_orbit: false,
+            last_cursor_xy: None,
+            anim_time_sec: 0.0,
+            rti_solver: RtiSolver::build_default(RtiRoomGeometry::default()).ok(),
+            fresnel_model: FresnelLinkModel::canonical_2437mhz(),
             timeline,
             live_session: None,
             full_range: range,
@@ -101,7 +192,11 @@ impl InstrumentApp {
         })
     }
 
-    fn new_live(session: LiveSweepSession, args: &HackRfSweepArgs) -> Result<Self, String> {
+    fn new_live(
+        session: LiveSweepSession,
+        args: &HackRfSweepArgs,
+        initial_mode: ViewMode,
+    ) -> Result<Self, String> {
         let range = FrequencyRange::try_new(
             Hz::from_mhz(u64::from(args.low_mhz)),
             Hz::from_mhz(u64::from(args.high_mhz)),
@@ -110,6 +205,13 @@ impl InstrumentApp {
         let initial_cursor = range.low().as_hz() + range.span().as_hz() / 2;
         let timeline = SpectrumTimeline::new(SourceKind::Live, CalibrationState::Uncalibrated);
         Ok(Self {
+            mode: initial_mode,
+            camera: initial_mode.default_camera(),
+            dragging_orbit: false,
+            last_cursor_xy: None,
+            anim_time_sec: 0.0,
+            rti_solver: RtiSolver::build_default(RtiRoomGeometry::default()).ok(),
+            fresnel_model: FresnelLinkModel::canonical_2437mhz(),
             timeline,
             live_session: Some(session),
             full_range: range,
@@ -130,11 +232,24 @@ impl InstrumentApp {
         })
     }
 
+    fn set_mode(&mut self, next: ViewMode) {
+        if self.mode != next {
+            self.mode = next;
+            self.camera = next.default_camera();
+            self.dragging_orbit = false;
+        }
+    }
+
     fn active_range(&self) -> FrequencyRange {
         self.config.freq_view.unwrap_or(self.full_range)
     }
 
     fn zoom(&mut self, zoom_in: bool) {
+        if self.mode.is_3d() {
+            let factor = if zoom_in { 0.88 } else { 1.14 };
+            self.camera.distance = (self.camera.distance * factor).clamp(4.5, 19.0);
+            return;
+        }
         let cur = self.active_range();
         let center = self
             .config
@@ -167,6 +282,11 @@ impl InstrumentApp {
     }
 
     fn pan(&mut self, direction: i8) {
+        if self.mode.is_3d() {
+            self.camera.yaw_deg =
+                (self.camera.yaw_deg + f32::from(direction) * 6.0).rem_euclid(360.0);
+            return;
+        }
         let Some(cur) = self.config.freq_view else {
             return;
         };
@@ -192,6 +312,11 @@ impl InstrumentApp {
     }
 
     fn scrub_frozen_ms(&mut self, delta_ms: i64) {
+        if self.mode.is_3d() {
+            let dp = if delta_ms > 0 { 4.0 } else { -4.0 };
+            self.camera.pitch_deg = (self.camera.pitch_deg + dp).clamp(8.0, 82.0);
+            return;
+        }
         if !self.frozen {
             self.frozen = true;
         }
@@ -247,12 +372,87 @@ impl InstrumentApp {
         changed
     }
 
+    fn render_current_frame(&self) -> Result<FrameBuffer, String> {
+        let w = self.config.width;
+        let h = self.config.height;
+        let palette = self.config.palette;
+
+        match self.mode {
+            ViewMode::Spectrum2D => {
+                render_instrument(&self.timeline, self.config).map_err(|e| e.to_string())
+            }
+            ViewMode::Terrain3D => render_terrain_3d(
+                &self.timeline,
+                Terrain3DConfig {
+                    width: w,
+                    height: h,
+                    palette,
+                    scale: self.config.scale,
+                    camera: self.camera,
+                    freeze_at_ms: self.config.freeze_at_ms,
+                    show_callouts: true,
+                },
+            )
+            .map_err(|e| e.to_string()),
+            ViewMode::Rti3D => {
+                let solver = self
+                    .rti_solver
+                    .as_ref()
+                    .ok_or_else(|| "RTI solver failed to initialize".to_owned())?;
+                let targets = canonical_rti_scatterers(self.anim_time_sec);
+                let seed = 0x5EEF_1010_u64
+                    .wrapping_add(((self.anim_time_sec * 10.0).round() as i64) as u64);
+                let deltas = solver.simulate_link_deltas(&targets, 0.16, seed);
+                let recon = solver
+                    .reconstruct(SourceKind::Synthetic, &deltas)
+                    .map_err(|e| e.to_string())?;
+                render_rti_3d(
+                    solver,
+                    &recon,
+                    Rti3DConfig {
+                        width: w,
+                        height: h,
+                        palette,
+                        camera: self.camera,
+                        time_sec: self.anim_time_sec,
+                        show_minimap: true,
+                    },
+                )
+                .map_err(|e| e.to_string())
+            }
+            ViewMode::Emitters3D => {
+                let frame = run_canonical_localization(self.anim_time_sec, 0.14)
+                    .map_err(|e| e.to_string())?;
+                render_emitters_3d(
+                    &frame,
+                    Localize3DConfig {
+                        width: w,
+                        height: h,
+                        palette,
+                        camera: self.camera,
+                        time_sec: self.anim_time_sec,
+                        show_music_rose: true,
+                    },
+                )
+                .map_err(|e| e.to_string())
+            }
+            ViewMode::Fresnel3D => render_fresnel_3d(
+                &self.fresnel_model,
+                Fresnel3DConfig {
+                    width: w,
+                    height: h,
+                    palette,
+                    camera: self.camera,
+                    time_sec: self.anim_time_sec,
+                },
+            )
+            .map_err(|e| e.to_string()),
+        }
+    }
+
     fn save_still(&mut self) {
         self.snapshot_counter = self.snapshot_counter.saturating_add(1);
-        let mut cfg = self.config;
-        cfg.freeze_at_ms = Some(self.playhead_ms);
-        cfg.playhead_ms = None;
-        if let Ok(fb) = render_instrument(&self.timeline, cfg) {
+        if let Ok(fb) = self.render_current_frame() {
             let png = fb.to_png_bytes();
             let filename = format!("seefi-snapshot-{:03}.png", self.snapshot_counter);
             if fs::write(&filename, &png).is_ok() {
@@ -290,6 +490,9 @@ impl InstrumentApp {
                 };
         }
 
+        let Ok(fb) = self.render_current_frame() else {
+            return;
+        };
         let Some(surface) = self.surface.as_mut() else {
             return;
         };
@@ -300,9 +503,6 @@ impl InstrumentApp {
         if surface.resize(nw, nh).is_err() {
             return;
         }
-        let Ok(fb) = render_instrument(&self.timeline, self.config) else {
-            return;
-        };
         if let Ok(mut buffer) = surface.buffer_mut() {
             fb.write_xrgb_u32(&mut buffer);
             let _ = buffer.present();
@@ -317,7 +517,7 @@ impl ApplicationHandler for InstrumentApp {
         }
         let attrs = Window::default_attributes()
             .with_title(format!(
-                "SeeFi — {} [{}]",
+                "SeeFi — {} [{}] · Keys 1-5: 2D/3D Modes",
                 self.timeline.source().badge(),
                 self.timeline.calibration().power_unit().display_label()
             ))
@@ -357,11 +557,9 @@ impl ApplicationHandler for InstrumentApp {
         }
 
         let now = Instant::now();
-        if self.live_session.is_some() {
-            if live_changed {
-                if let Some(win) = self.window.as_ref() {
-                    win.request_redraw();
-                }
+        if self.live_session.is_some() && !self.mode.is_3d() {
+            if live_changed && let Some(win) = self.window.as_ref() {
+                win.request_redraw();
             }
             event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(16)));
             return;
@@ -370,9 +568,12 @@ impl ApplicationHandler for InstrumentApp {
         let elapsed_ms = now.duration_since(self.last_tick).as_millis() as u64;
         if elapsed_ms >= 33 {
             self.last_tick = now;
-            self.playhead_ms = self.playhead_ms.saturating_add(elapsed_ms);
-            if self.playhead_ms > self.max_t_ms {
-                self.playhead_ms = self.min_t_ms + 1_000;
+            self.anim_time_sec += (elapsed_ms as f32) * 0.001;
+            if self.live_session.is_none() {
+                self.playhead_ms = self.playhead_ms.saturating_add(elapsed_ms);
+                if self.playhead_ms > self.max_t_ms {
+                    self.playhead_ms = self.min_t_ms + 1_000;
+                }
             }
             if let Some(win) = self.window.as_ref() {
                 win.request_redraw();
@@ -385,7 +586,35 @@ impl ApplicationHandler for InstrumentApp {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(_) | WindowEvent::RedrawRequested => self.redraw(),
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => {
+                self.dragging_orbit = state == ElementState::Pressed && self.mode.is_3d();
+                if !self.dragging_orbit {
+                    self.last_cursor_xy = None;
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
+                if self.mode.is_3d() {
+                    if self.dragging_orbit {
+                        if let Some((lx, ly)) = self.last_cursor_xy {
+                            let dx = (position.x - lx) as f32;
+                            let dy = (position.y - ly) as f32;
+                            self.camera.yaw_deg =
+                                (self.camera.yaw_deg + dx * 0.42).rem_euclid(360.0);
+                            self.camera.pitch_deg =
+                                (self.camera.pitch_deg + dy * 0.34).clamp(8.0, 82.0);
+                            if let Some(win) = self.window.as_ref() {
+                                win.request_redraw();
+                            }
+                        }
+                        self.last_cursor_xy = Some((position.x, position.y));
+                    }
+                    return;
+                }
+
                 let (plot_x, plot_w) = plot_x_bounds(self.config.width);
                 let x = position.x as i32;
                 if x >= plot_x && x < plot_x + plot_w {
@@ -435,6 +664,11 @@ impl ApplicationHandler for InstrumentApp {
                     Key::Named(NamedKey::PageUp) => self.scrub_frozen_ms(1_000),
                     Key::Named(NamedKey::PageDown) => self.scrub_frozen_ms(-1_000),
                     Key::Character(ref ch) => match ch.as_str() {
+                        "1" => self.set_mode(ViewMode::Spectrum2D),
+                        "2" => self.set_mode(ViewMode::Terrain3D),
+                        "3" => self.set_mode(ViewMode::Rti3D),
+                        "4" => self.set_mode(ViewMode::Emitters3D),
+                        "5" => self.set_mode(ViewMode::Fresnel3D),
                         "q" | "Q" => {
                             event_loop.exit();
                             return;
@@ -468,6 +702,7 @@ impl ApplicationHandler for InstrumentApp {
                             self.config.freq_view = None;
                             self.config.scale = ScaleBounds::default();
                             self.config.show_help_overlay = false;
+                            self.camera = self.mode.default_camera();
                         }
                         "?" | "h" | "H" => {
                             self.config.show_help_overlay = !self.config.show_help_overlay;
@@ -477,10 +712,8 @@ impl ApplicationHandler for InstrumentApp {
                     },
                     _ => needs_redraw = false,
                 }
-                if needs_redraw {
-                    if let Some(win) = self.window.as_ref() {
-                        win.request_redraw();
-                    }
+                if needs_redraw && let Some(win) = self.window.as_ref() {
+                    win.request_redraw();
                 }
             }
             _ => {}
@@ -498,10 +731,41 @@ fn parse_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     None
 }
 
+fn bench_3d_scene<F: FnMut(usize) -> Result<FrameBuffer, String>>(
+    name: &str,
+    w: u32,
+    h: u32,
+    frames: usize,
+    mut render_fn: F,
+) -> Result<(), String> {
+    let mut samples = Vec::with_capacity(frames);
+    let mut xrgb = vec![0u32; (w as usize) * (h as usize)];
+    for i in 0..frames {
+        let t0 = Instant::now();
+        let fb = render_fn(i)?;
+        fb.write_xrgb_u32(&mut xrgb);
+        samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    samples.sort_by(f64::total_cmp);
+    let p50 = samples[samples.len() / 2];
+    let p99_idx = (((samples.len() - 1) as f64) * 0.99).round() as usize;
+    let p99 = samples[p99_idx.min(samples.len() - 1)];
+    let max = samples.last().copied().unwrap_or(0.0);
+    println!(
+        "  {:16} {:>4}x{:<4}  p50={:>6.2}ms  p99={:>6.2}ms  max={:>6.2}ms",
+        name, w, h, p50, p99, max
+    );
+    Ok(())
+}
+
 fn run_bench_mode() -> Result<(), String> {
     let (spec, tl) = generate_canonical_v1().map_err(|e| e.to_string())?;
-    println!("SEEFI-UI GATE G2 HEADLESS BENCHMARK (winit + softbuffer shared CPU rasterizer)");
-    println!("=============================================================================");
+    println!(
+        "SEEFI-UI GATE G2 HEADLESS BENCHMARK (winit + softbuffer shared CPU 2D & 3D rasterizer)"
+    );
+    println!(
+        "======================================================================================"
+    );
 
     let profiles = [
         ("compact-800x600", 800u32, 600u32, PaletteKind::RadioLight),
@@ -532,6 +796,67 @@ fn run_bench_mode() -> Result<(), String> {
         );
     }
 
+    // 3D interactive software-rasterizer benchmark across all 4 modes at 1280x760
+    let (w3, h3) = (1280u32, 760u32);
+    let rti_solver =
+        RtiSolver::build_default(RtiRoomGeometry::default()).map_err(|e| e.to_string())?;
+    let fresnel_model = FresnelLinkModel::canonical_2437mhz();
+
+    bench_3d_scene("3d-terrain", w3, h3, 12, |i| {
+        let mut cfg = Terrain3DConfig {
+            width: w3,
+            height: h3,
+            ..Terrain3DConfig::default()
+        };
+        cfg.camera.yaw_deg += (i as f32) * 3.0;
+        render_terrain_3d(&tl, cfg).map_err(|e| e.to_string())
+    })?;
+    bench_3d_scene("3d-rti-wall", w3, h3, 12, |i| {
+        let t = (i as f32) * 0.15;
+        let deltas =
+            rti_solver.simulate_link_deltas(&canonical_rti_scatterers(t), 0.16, 0x5EEF + i as u64);
+        let recon = rti_solver
+            .reconstruct(SourceKind::Synthetic, &deltas)
+            .map_err(|e| e.to_string())?;
+        render_rti_3d(
+            &rti_solver,
+            &recon,
+            Rti3DConfig {
+                width: w3,
+                height: h3,
+                time_sec: t,
+                ..Rti3DConfig::default()
+            },
+        )
+        .map_err(|e| e.to_string())
+    })?;
+    bench_3d_scene("3d-emitters", w3, h3, 12, |i| {
+        let t = (i as f32) * 0.15;
+        let frame = run_canonical_localization(t, 0.14).map_err(|e| e.to_string())?;
+        render_emitters_3d(
+            &frame,
+            Localize3DConfig {
+                width: w3,
+                height: h3,
+                time_sec: t,
+                ..Localize3DConfig::default()
+            },
+        )
+        .map_err(|e| e.to_string())
+    })?;
+    bench_3d_scene("3d-fresnel-em", w3, h3, 12, |i| {
+        render_fresnel_3d(
+            &fresnel_model,
+            Fresnel3DConfig {
+                width: w3,
+                height: h3,
+                time_sec: (i as f32) * 0.15,
+                ..Fresnel3DConfig::default()
+            },
+        )
+        .map_err(|e| e.to_string())
+    })?;
+
     let parity_cfg = RenderConfig {
         width: 1440,
         height: 860,
@@ -550,7 +875,7 @@ fn run_bench_mode() -> Result<(), String> {
         "  parity-check     1440x860  frozen_png_sha256={}",
         &sha[..16]
     );
-    println!("PASS: Gate G2 headless benchmark & parity verified.");
+    println!("PASS: Gate G2 headless 2D + 3D benchmark & parity verified.");
     Ok(())
 }
 
@@ -559,15 +884,17 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("--help" | "-h") => {
             println!(
-                "seefi-ui {} — minimal native desktop waterfall instrument",
+                "seefi-ui {} — pure-Rust 2D + 3D desktop RF physics workstation",
                 env!("CARGO_PKG_VERSION")
             );
             println!();
             println!("USAGE:");
+            println!("  seefi-ui [--mode spectrum|terrain|rti|emitters|fresnel]");
             println!(
-                "  seefi-ui                         Open canonical synthetic acceptance fixture"
+                "                                   Open canonical offline 2D/3D RF workstation"
             );
-            println!("  seefi-ui <FILE.seefi-meta.json>  Open a paired aggregate replay capture");
+            println!("  seefi-ui <FILE.seefi-meta.json> [--mode spectrum|terrain]");
+            println!("                                   Open a paired aggregate replay capture");
             println!(
                 "  seefi-ui --live-hackrf [--low-mhz 2400] [--high-mhz 2480] [--bin-hz 500000]"
             );
@@ -575,10 +902,12 @@ fn main() -> ExitCode {
             println!(
                 "                                   Open ephemeral live receive-only waterfall"
             );
-            println!(
-                "  seefi-ui --bench                 Run headless Gate G2 latency & parity benchmark"
-            );
+            println!("  seefi-ui --bench                 Run headless Gate G2 2D + 3D benchmark");
             println!("  seefi-ui --version               Print version");
+            println!();
+            println!(
+                "CONTROLS: Keys 1-5 switch 2D/3D modes | Drag to orbit 3D | Scroll to zoom | Space freeze | M mono | S save PNG"
+            );
             return ExitCode::SUCCESS;
         }
         Some("--version" | "-V") => {
@@ -596,6 +925,16 @@ fn main() -> ExitCode {
         }
         Some("--live-hackrf") => {
             let flags = &args[1..];
+            let initial_mode = match parse_flag_value(flags, "--mode") {
+                Some(m) => match ViewMode::from_flag(m) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => ViewMode::Spectrum2D,
+            };
             let low_mhz = parse_flag_value(flags, "--low-mhz")
                 .unwrap_or("2400")
                 .parse::<u32>()
@@ -641,7 +980,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let mut app = match InstrumentApp::new_live(session, &sweep_args) {
+            let mut app = match InstrumentApp::new_live(session, &sweep_args, initial_mode) {
                 Ok(a) => a,
                 Err(err) => {
                     eprintln!("error initializing live viewer: {err}");
@@ -661,7 +1000,19 @@ fn main() -> ExitCode {
         _ => {}
     }
 
-    let timeline = match args.first() {
+    let initial_mode = match parse_flag_value(&args, "--mode") {
+        Some(m) => match ViewMode::from_flag(m) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => ViewMode::Spectrum2D,
+    };
+
+    let replay_arg = args.first().filter(|a| !a.starts_with("--"));
+    let timeline = match replay_arg {
         Some(path) => match read_paired_replay(&PathBuf::from(path)) {
             Ok(tl) => tl,
             Err(err) => {
@@ -678,7 +1029,7 @@ fn main() -> ExitCode {
         },
     };
 
-    let mut app = match InstrumentApp::new_offline(timeline) {
+    let mut app = match InstrumentApp::new_offline(timeline, initial_mode) {
         Ok(a) => a,
         Err(err) => {
             eprintln!("error initializing viewer: {err}");

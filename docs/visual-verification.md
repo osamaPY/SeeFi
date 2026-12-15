@@ -90,7 +90,7 @@ Vector 1D trace export (with optical gradient underfill & Max-Hold contour): [as
 | [assets/paused-hop-gap.png](assets/paused-hop-gap.png) | `1440 × 860` PNG (`734 KB`) | `e1ded22363751f46` |
 | [assets/compact-800x600.png](assets/compact-800x600.png) | `800 × 600` PNG (`404 KB`) | `640347f42214a2e5` |
 | [assets/high-contrast-mono.png](assets/high-contrast-mono.png) | `800 × 600` PNG (`347 KB`) | `0f08a33556089ae4` |
-| [assets/zoomed-hop-help.png](assets/zoomed-hop-help.png) | `1440 × 860` PNG (`424 KB`) | `5ff8f88a147932a8` |
+| [assets/zoomed-hop-help.png](assets/zoomed-hop-help.png) | `1440 × 860` PNG (`433 KB`) | `230d0f7dbd24a683` |
 | [assets/trace.svg](assets/trace.svg) | Vector SVG (`41.3 KB`) | `ef084e69fad66649` |
 
 ---

@@ -108,12 +108,14 @@ fn cli_end_to_end_fixture_summarize_preview_render_and_import() {
     assert!(imp.status.success());
     assert!(tmp.join("hrf.seefi-meta.json").is_file());
 
-    // 6. All built-in verification gates
+    // 6. All built-in verification gates (Track 1, Live SDR, Track 2 CSI, 3D RTI & 3D Localization)
     for gate in [
         "verify",
         "verify-live-adapter",
         "csi-verify",
         "verify-csi-stream",
+        "rti-verify",
+        "localize-verify",
     ] {
         let out = seefi_cmd().arg(gate).output().unwrap();
         assert!(
@@ -121,6 +123,24 @@ fn cli_end_to_end_fixture_summarize_preview_render_and_import() {
             "`seefi {gate}` failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    // 7. 3D headless render CLI subcommands
+    for mode in ["terrain", "rti", "emitters", "fresnel"] {
+        let out_3d = tmp.join(format!("test-{mode}.png"));
+        let res = seefi_cmd()
+            .args(["render-3d", mode, "--out"])
+            .arg(&out_3d)
+            .args(["--width", "640", "--height", "400"])
+            .output()
+            .unwrap();
+        assert!(
+            res.status.success(),
+            "`seefi render-3d {mode}` failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let bytes = fs::read(&out_3d).unwrap();
+        assert_eq!(&bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
     }
 
     let _ = fs::remove_dir_all(&tmp);
