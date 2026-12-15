@@ -26,6 +26,8 @@ pub mod provenance;
 pub mod render;
 pub mod render3d;
 pub mod replay;
+pub mod rti;
+pub mod scene_rti;
 pub mod scene_terrain;
 pub mod sha256;
 pub mod spectrum;

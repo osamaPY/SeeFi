@@ -27,6 +27,8 @@ use seefi_core::render::{
     RenderConfig, ScaleBounds, render_ascii_preview, render_instrument, render_trace_svg,
 };
 use seefi_core::replay::{read_paired_replay, write_paired_replay};
+use seefi_core::rti::{RtiRoomGeometry, RtiSolver, canonical_rti_scatterers};
+use seefi_core::scene_rti::{Rti3DConfig, render_canonical_rti_3d};
 use seefi_core::scene_terrain::{Terrain3DConfig, render_terrain_3d};
 use seefi_core::sha256::sha256_hex;
 use seefi_core::spectrum::{
@@ -75,10 +77,13 @@ fn print_help() {
         "                                          Render bit-exact headless instrument still"
     );
     println!(
-        "  render-3d <terrain> --out <FILE.png> [--meta <META_JSON>] [--yaw DEG] [--pitch DEG]"
+        "  render-3d <terrain|rti> --out <FILE.png> [--meta <META_JSON>] [--yaw DEG] [--pitch DEG]"
     );
-    println!("            [--width W] [--height H] [--mono]");
+    println!("            [--time-s SEC] [--width W] [--height H] [--mono]");
     println!("                                          Render pure-Rust 3D visualization still");
+    println!(
+        "  rti-verify                              Verify multi-node through-wall RTI inverse solver"
+    );
     println!("  verify [--out-dir <DIR>]                Run full Gate G1 offline acceptance suite");
     println!("  live-hackrf --low-mhz <M> --high-mhz <M> [--bin-hz <W>] [--lna <DB>] [--vga <DB>]");
     println!("              [--max-sweeps <N>] [--record-out <DIR>] [--bin-path <PATH>]");
@@ -466,6 +471,13 @@ fn cmd_render_3d(args: &[String]) -> Result<(), String> {
                 .map_err(|_| format!("invalid --pitch '{s}'"))
         })
         .transpose()?;
+    let time_sec = parse_flag_value(flags, "--time-s")
+        .map(|s| {
+            s.parse::<f32>()
+                .map_err(|_| format!("invalid --time-s '{s}'"))
+        })
+        .transpose()?
+        .unwrap_or(0.0);
 
     let fb = match mode {
         "terrain" => {
@@ -488,8 +500,26 @@ fn cmd_render_3d(args: &[String]) -> Result<(), String> {
             }
             render_terrain_3d(&tl, cfg).map_err(|e| e.to_string())?
         }
+        "rti" => {
+            let mut cfg = Rti3DConfig {
+                width,
+                height,
+                palette,
+                time_sec,
+                ..Rti3DConfig::default()
+            };
+            if let Some(y) = yaw_opt {
+                cfg.camera.yaw_deg = y;
+            }
+            if let Some(p) = pitch_opt {
+                cfg.camera.pitch_deg = p;
+            }
+            render_canonical_rti_3d(cfg).map_err(|e| e.to_string())?.1
+        }
         other => {
-            return Err(format!("unknown 3D mode '{other}' (expected 'terrain')"));
+            return Err(format!(
+                "unknown 3D mode '{other}' (expected 'terrain' or 'rti')"
+            ));
         }
     };
 
@@ -508,6 +538,54 @@ fn cmd_render_3d(args: &[String]) -> Result<(), String> {
         fb.width,
         fb.height,
         png.len()
+    );
+    Ok(())
+}
+
+fn run_rti_verify() -> Result<(), String> {
+    let solver = RtiSolver::build_default(RtiRoomGeometry::default()).map_err(|e| e.to_string())?;
+    let targets = canonical_rti_scatterers(0.0);
+    let deltas = solver.simulate_link_deltas(&targets, 0.16, 0x5EEF_1010);
+    let recon = solver
+        .reconstruct(SourceKind::Synthetic, &deltas)
+        .map_err(|e| e.to_string())?;
+    if recon.hotspots.len() < 2 {
+        return Err(format!(
+            "expected >= 2 reconstructed hotspots, got {}",
+            recon.hotspots.len()
+        ));
+    }
+    let mut worst_err = 0.0_f32;
+    for t in &targets {
+        let best = recon
+            .hotspots
+            .iter()
+            .map(|h| (h.x_m - t.x_m).hypot(h.y_m - t.y_m))
+            .fold(f32::INFINITY, f32::min);
+        worst_err = worst_err.max(best);
+    }
+    if worst_err >= 0.45 {
+        return Err(format!(
+            "RTI worst target localization error {worst_err:.3} m >= 0.45 m"
+        ));
+    }
+    let null_deltas = solver.simulate_link_deltas(&[], 0.16, 0x5EEF_0000);
+    let null_recon = solver
+        .reconstruct(SourceKind::Synthetic, &null_deltas)
+        .map_err(|e| e.to_string())?;
+    if !null_recon.hotspots.is_empty() {
+        return Err(format!(
+            "null room produced {} false hotspots",
+            null_recon.hotspots.len()
+        ));
+    }
+    println!(
+        "PASS: RTI through-wall solver verified (nodes={}, links={}, wall_links={}, hotspots={}, max_err={:.3}m, null_false_alarms=0)",
+        solver.nodes.len(),
+        solver.links.len(),
+        solver.links.iter().filter(|l| l.crosses_wall).count(),
+        recon.hotspots.len(),
+        worst_err,
     );
     Ok(())
 }
@@ -1158,6 +1236,13 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("rti-verify") => match run_rti_verify() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("FAIL: {err}");
                 ExitCode::FAILURE
             }
         },
