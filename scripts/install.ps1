@@ -51,6 +51,10 @@ function Try-ReleaseInstall {
 
         New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
         Copy-Item -Path $binSrc -Destination (Join-Path $InstallDir $BinName) -Force
+        $uiSrc = Join-Path $tmp "seefi-ui.exe"
+        if (Test-Path $uiSrc) {
+            Copy-Item -Path $uiSrc -Destination (Join-Path $InstallDir "seefi-ui.exe") -Force
+        }
         Add-ToUserPath -Dir $InstallDir
         Write-Host "Installed $BinName to $(Join-Path $InstallDir $BinName)"
         return $true
@@ -69,8 +73,8 @@ function Install-FromSource {
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
         throw "No prebuilt release found and 'cargo' is not installed. Install Rust (>= 1.85) from https://rustup.rs and re-run."
     }
-    Write-Host "Building seefi from source (0 external crates in seefi-core + seefi-cli)..."
-    & cargo install --git "https://github.com/$Repo.git" --locked --force seefi-cli
+    Write-Host "Building seefi (0 external crates) and seefi-ui (winit + softbuffer) from source..."
+    & cargo install --git "https://github.com/$Repo.git" --locked --force seefi-cli seefi-ui
     if ($LASTEXITCODE -ne 0) {
         throw "cargo install failed with exit code $LASTEXITCODE"
     }

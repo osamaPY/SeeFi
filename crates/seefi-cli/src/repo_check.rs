@@ -22,6 +22,7 @@ const FORBIDDEN_CAPTURE_EXTS: &[&str] = &[
 ];
 
 const ZERO_DEP_CRATES: &[&str] = &["seefi-core", "seefi-cli"];
+const UI_MAX_TRANSITIVE_CRATES: usize = 120;
 
 /// Run all repository integrity, privacy, workflow, and zero-dependency Cargo gates.
 pub fn run_repo_check(root: &Path) -> Result<String, Vec<String>> {
@@ -334,6 +335,48 @@ fn check_zero_external_crates(root: &Path, errors: &mut Vec<String>) {
                     "ADR-2 violation: {crate_name} resolved external crate '{trimmed}'"
                 ));
             }
+        }
+    }
+
+    // Enforce bounded minimal dependency ceiling on optional desktop `seefi-ui`.
+    let ui_dir = root.join("crates").join("seefi-ui");
+    if ui_dir.is_dir() {
+        let output = match Command::new("cargo")
+            .args([
+                "tree", "--locked", "--edges", "normal", "--prefix", "none", "--format", "{p}",
+                "-p", "seefi-ui",
+            ])
+            .current_dir(root)
+            .output()
+        {
+            Ok(out) => out,
+            Err(err) => {
+                errors.push(format!(
+                    "failed to execute `cargo tree` for seefi-ui: {err}"
+                ));
+                return;
+            }
+        };
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            errors.push(format!(
+                "`cargo tree` failed for seefi-ui: {}",
+                stderr.trim()
+            ));
+            return;
+        }
+        let mut unique_pkgs = std::collections::BTreeSet::new();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                unique_pkgs.insert(trimmed.to_owned());
+            }
+        }
+        if unique_pkgs.len() > UI_MAX_TRANSITIVE_CRATES {
+            errors.push(format!(
+                "ADR-2 violation: seefi-ui resolved {} crates (ceiling: {UI_MAX_TRANSITIVE_CRATES})",
+                unique_pkgs.len()
+            ));
         }
     }
 }

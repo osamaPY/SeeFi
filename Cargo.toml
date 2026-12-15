@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/seefi-core",
     "crates/seefi-cli",
+    "crates/seefi-ui",
 ]
 
 [workspace.package]

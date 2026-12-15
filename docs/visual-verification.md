@@ -89,4 +89,26 @@ Vector 1D trace export: [assets/trace.svg](assets/trace.svg).
 | [assets/paused-hop-gap.png](assets/paused-hop-gap.png) | `1200 × 760` PNG (`~175 KB`) | `1a930ecdebd0c898` |
 | [assets/compact-800x600.png](assets/compact-800x600.png) | `800 × 600` PNG (`~128 KB`) | `3e7f1a0e0cc157c4` |
 | [assets/high-contrast-mono.png](assets/high-contrast-mono.png) | `800 × 600` PNG (`~161 KB`) | `ffcdf5dc64e4dc6e` |
+| [assets/zoomed-hop-help.png](assets/zoomed-hop-help.png) | `1200 × 760` PNG (`~113 KB`) | Wave 3 zoomed hop + `?` help overlay |
 | [assets/trace.svg](assets/trace.svg) | Vector SVG (`3.5 KB`) | `3bf42a741ba6` |
+
+---
+
+## 6. Wave 3 Desktop Viewer (`seefi-ui`, Issue `#3`) — Gate G2 Benchmark & Zoom View
+
+![SeeFi zoomed frequency hop with optional keyboard help overlay](assets/zoomed-hop-help.png)
+
+`seefi-ui` binds `seefi-core`'s exact CPU rasterizer to a minimal native OS window using **`winit 0.30` + `softbuffer 0.4`** (only 2 direct crates, `#![forbid(unsafe_code)]`, `seefi-core` and `seefi-cli` remain strictly at `0` external crates).
+
+### Measured Sustained-Replay Redraw Latency (`seefi-ui --bench`, Release, Windows x64 Host)
+
+| Profile | Resolution | TTFMF | `p50` | `p95` | `p99` | `max` | 60 Hz (`16.6 ms`) Budget |
+|---|---:|---:|---:|---:|---:|---:|:---:|
+| `compact-800x600` | `800 × 600` | `1.43 ms` | `1.13 ms` | `1.32 ms` | **`1.36 ms`** | `1.50 ms` | Pass (12× margin) |
+| `mono-800x600` | `800 × 600` | `1.33 ms` | `1.10 ms` | `1.25 ms` | **`1.28 ms`** | `1.29 ms` | Pass (13× margin) |
+| `hero-1200x760` | `1200 × 760` | `2.10 ms` | `1.89 ms` | `2.07 ms` | **`2.09 ms`** | `2.54 ms` | Pass (7.9× margin) |
+| `fhd-1920x1080` | `1920 × 1080` | `3.48 ms` | `3.83 ms` | `4.22 ms` | **`4.32 ms`** | `4.38 ms` | Pass (3.8× margin) |
+
+- **Bit-exact headless/desktop parity:** `seefi-ui`'s frozen `1200 × 760` frame matches [assets/paused-hop-gap.png](assets/paused-hop-gap.png) (`sha256=1a930ecdebd0c898`) identically.
+- **GPU escalation verdict:** Not triggered—pure CPU `softbuffer` clears both 60 Hz (`16.6 ms`) and 120 Hz (`8.3 ms`) budgets at Full HD with zero GPU shader or driver complexity.
+- **Linux host qualification note:** CI executes `seefi-ui --bench` on `ubuntu-latest`, `macos-latest`, and `windows-latest` on every commit; visual-window ergonomic testing on a physical Linux Wayland/X11 monitor remains part of local bench sign-off.

@@ -14,12 +14,14 @@
 //! `softbuffer`) can blit the exact same pixel buffer for bit-exact headless/live parity.
 
 use std::fmt::Write as _;
+use std::time::Instant;
 
 use crate::error::CoreError;
 use crate::palette::{PaletteKind, PaletteLut, Rgb8, tokens};
 use crate::provenance::DetectorMode;
 use crate::spectrum::{BinSample, SpectrumTimeline, SweepRow, TimelineEntry};
 use crate::summary::WindowSummary;
+use crate::units::{FrequencyRange, Hz};
 
 /// Display dynamic-range bounds in the timeline's declared power unit.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -61,6 +63,10 @@ pub struct RenderConfig {
     pub freeze_at_ms: Option<u64>,
     /// Optional crosshair cursor frequency in Hz.
     pub cursor_freq_hz: Option<u64>,
+    /// Optional zoomed frequency sub-range `[low, high)`. When `None`, renders full sweep span.
+    pub freq_view: Option<FrequencyRange>,
+    /// When `true`, renders the compact keyboard-controls help overlay (hidden by default).
+    pub show_help_overlay: bool,
 }
 
 impl Default for RenderConfig {
@@ -73,8 +79,33 @@ impl Default for RenderConfig {
             scale: ScaleBounds::default(),
             freeze_at_ms: None,
             cursor_freq_hz: None,
+            freq_view: None,
+            show_help_overlay: false,
         }
     }
+}
+
+/// Measured redraw latency distribution for Gate G2 performance qualification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RenderLatencyStats {
+    /// Viewport width in pixels.
+    pub width: u32,
+    /// Viewport height in pixels.
+    pub height: u32,
+    /// Number of sustained frames measured.
+    pub frames: usize,
+    /// Time to First Meaningful Frame (cold first render) in milliseconds.
+    pub ttfmf_ms: f64,
+    /// Median (`p50`) redraw latency in milliseconds.
+    pub p50_ms: f64,
+    /// 95th-percentile (`p95`) redraw latency in milliseconds.
+    pub p95_ms: f64,
+    /// 99th-percentile (`p99`) redraw latency in milliseconds.
+    pub p99_ms: f64,
+    /// 99.9th-percentile (`p99.9`) redraw latency in milliseconds.
+    pub p999_ms: f64,
+    /// Worst-case (`max`) redraw latency in milliseconds.
+    pub max_ms: f64,
 }
 
 /// Rendered RGB24 framebuffer with explicit layout geometry.
@@ -90,12 +121,17 @@ pub struct FrameBuffer {
 
 impl FrameBuffer {
     fn new(width: u32, height: u32, fill: Rgb8) -> Self {
-        let pixels = (width as usize).saturating_mul(height as usize);
-        let mut rgb = Vec::with_capacity(pixels * 3);
-        for _ in 0..pixels {
-            rgb.push(fill.r);
-            rgb.push(fill.g);
-            rgb.push(fill.b);
+        let w = width as usize;
+        let h = height as usize;
+        let mut row = Vec::with_capacity(w * 3);
+        for _ in 0..w {
+            row.push(fill.r);
+            row.push(fill.g);
+            row.push(fill.b);
+        }
+        let mut rgb = vec![0u8; w.saturating_mul(h).saturating_mul(3)];
+        for chunk in rgb.chunks_exact_mut(w * 3) {
+            chunk.copy_from_slice(&row);
         }
         Self { width, height, rgb }
     }
@@ -163,6 +199,77 @@ impl FrameBuffer {
     pub fn to_png_bytes(&self) -> Vec<u8> {
         encode_png_rgb24(self.width, self.height, &self.rgb)
     }
+
+    /// Convert tightly packed RGB24 pixels into `0x00RRGGBB` `u32` words for `softbuffer` blitting.
+    pub fn write_xrgb_u32(&self, dst: &mut [u32]) {
+        let count = dst.len().min(self.rgb.len() / 3);
+        for (i, slot) in dst.iter_mut().take(count).enumerate() {
+            let base = i * 3;
+            let r = u32::from(self.rgb[base]);
+            let g = u32::from(self.rgb[base + 1]);
+            let b = u32::from(self.rgb[base + 2]);
+            *slot = (r << 16) | (g << 8) | b;
+        }
+    }
+}
+
+/// Horizontal plot area geometry `(plot_x, plot_w)` for exact mouse-to-frequency mapping.
+#[must_use]
+pub fn plot_x_bounds(width: u32) -> (i32, i32) {
+    let w = width as i32;
+    let pad_left = 56;
+    let pad_right = 24;
+    let plot_w = (w - pad_left - pad_right).max(64);
+    (pad_left, plot_w)
+}
+
+/// Measure TTFMF and sustained redraw latency percentiles (`p50`, `p95`, `p99`, `p99.9`, `max`).
+pub fn benchmark_render_latency(
+    timeline: &SpectrumTimeline,
+    config: RenderConfig,
+    frames: usize,
+) -> Result<RenderLatencyStats, CoreError> {
+    let frames = frames.max(1);
+    let t0 = Instant::now();
+    let _first = render_instrument(timeline, config)?;
+    let ttfmf_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let mut samples_ms = Vec::with_capacity(frames);
+    let mut xrgb = vec![0u32; (config.width as usize).saturating_mul(config.height as usize)];
+
+    for i in 0..frames {
+        let mut frame_cfg = config;
+        // Simulate sustained replay horizon advancement across the timeline.
+        if frame_cfg.freeze_at_ms.is_none() {
+            let t_ms = 2_000 + ((i as u64 * 100) % 14_000);
+            frame_cfg.freeze_at_ms = Some(t_ms);
+        }
+        let start = Instant::now();
+        let fb = render_instrument(timeline, frame_cfg)?;
+        fb.write_xrgb_u32(&mut xrgb);
+        samples_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    samples_ms.sort_by(f64::total_cmp);
+    let pct = |p: f64| -> f64 {
+        let idx = (((samples_ms.len() - 1) as f64) * p).round() as usize;
+        samples_ms
+            .get(idx.min(samples_ms.len() - 1))
+            .copied()
+            .unwrap_or(0.0)
+    };
+
+    Ok(RenderLatencyStats {
+        width: config.width,
+        height: config.height,
+        frames,
+        ttfmf_ms,
+        p50_ms: pct(0.50),
+        p95_ms: pct(0.95),
+        p99_ms: pct(0.99),
+        p999_ms: pct(0.999),
+        max_ms: samples_ms.last().copied().unwrap_or(0.0),
+    })
 }
 
 /// Render the signature SeeFi instrument screen from a `SpectrumTimeline`.
@@ -189,11 +296,8 @@ pub fn render_instrument(
 
     // Layout geometry: edge-to-edge plot + narrow 10px right colorbar legend, zero sidebars.
     let status_h = 28;
-    let pad_left = 56;
     let legend_w = 10;
-    let pad_right = 24; // 6px gap + 10px legend bar + 8px right chassis margin
-    let plot_x = pad_left;
-    let plot_w = (w - pad_left - pad_right).max(64);
+    let (plot_x, plot_w) = plot_x_bounds(config.width);
     let legend_x = plot_x + plot_w + 6;
     let trace_y = status_h + 6;
     let trace_h = ((h as f32) * 0.18).round().clamp(84.0, 148.0) as i32;
@@ -266,6 +370,39 @@ pub fn render_instrument(
             ),
         };
 
+    // Resolve active zoomed frequency window (or full sweep range).
+    let active_range = sweeps.first().map(|first| {
+        let full = first.range();
+        match config.freq_view {
+            Some(view) => {
+                let lo = view.low().as_hz().max(full.low().as_hz());
+                let hi = view.high().as_hz().min(full.high().as_hz());
+                if lo < hi {
+                    FrequencyRange::try_new(Hz::from_hz(lo), Hz::from_hz(hi)).unwrap_or(full)
+                } else {
+                    full
+                }
+            }
+            None => full,
+        }
+    });
+
+    let bin_window = |row: &SweepRow| -> (usize, usize) {
+        let total = row.bins().len();
+        let Some(view) = active_range else {
+            return (0, total);
+        };
+        let full = row.range();
+        let span = full.span().as_hz().max(1);
+        let lo_off = view.low().as_hz().saturating_sub(full.low().as_hz());
+        let hi_off = view.high().as_hz().saturating_sub(full.low().as_hz());
+        let b0 = ((u128::from(lo_off) * (total as u128)) / u128::from(span)) as usize;
+        let b1 = ((u128::from(hi_off) * (total as u128)) / u128::from(span)) as usize;
+        let start = b0.min(total.saturating_sub(1));
+        let end = b1.max(start + 1).min(total);
+        (start, end)
+    };
+
     // Draw top status strip.
     fb.fill_rect(0, 0, w, status_h, tokens::BAR_BG);
     fb.hline(0, w - 1, status_h - 1, tokens::HAIRLINE);
@@ -275,9 +412,10 @@ pub fn render_instrument(
     } else {
         "REPLAY"
     };
-    let bins_per_px = sweeps
-        .first()
-        .map_or(1.0, |r| (r.bins().len() as f32) / (plot_w as f32));
+    let bins_per_px = sweeps.first().map_or(1.0, |r| {
+        let (s, e) = bin_window(r);
+        ((e - s) as f32) / (plot_w as f32)
+    });
     let scale_tag = if config.scale.locked { "LOCK" } else { "AUTO" };
     let status_text = format!(
         "{} | {} | {} | DET:{} ({:.2} b/px) | {} {:.0}..{:.0} | GAPS:{} | {}",
@@ -314,10 +452,12 @@ pub fn render_instrument(
     // M4 [min, max] spread bar, and crisp contour.
     let trace_bottom = trace_y + trace_h - 1;
     if let Some(latest) = sweeps.last() {
+        let (ws, we) = bin_window(latest);
+        let visible_bins = &latest.bins()[ws..we];
         let mut prev_y: Option<i32> = None;
         for px in 0..plot_w {
-            let (b0, b1) = pixel_bin_range(px as usize, plot_w as usize, latest.bins().len());
-            let slice = &latest.bins()[b0..b1];
+            let (b0, b1) = pixel_bin_range(px as usize, plot_w as usize, visible_bins.len());
+            let slice = &visible_bins[b0..b1];
             let mut min_v = f32::INFINITY;
             let mut max_v = f32::NEG_INFINITY;
             let mut clipped = false;
@@ -333,11 +473,9 @@ pub fn render_instrument(
             if max_v.is_finite() && min_v.is_finite() {
                 let y_max = db_to_y(max_v, config.scale, trace_y, trace_h);
                 let y_min = db_to_y(min_v, config.scale, trace_y, trace_h);
-                // Restrained underfill anchoring the trace to the floor without competing with peaks.
                 if y_min < trace_bottom {
                     fb.vline(plot_x + px, y_min, trace_bottom, underfill_color);
                 }
-                // M4 [min, max] spread highlight.
                 if y_min > y_max {
                     fb.vline(plot_x + px, y_max, y_min, env_color);
                 }
@@ -365,51 +503,75 @@ pub fn render_instrument(
     // Divider hairline between 1D trace and 2D waterfall.
     fb.hline(plot_x, plot_x + plot_w - 1, divider_y, tokens::HAIRLINE);
 
-    // Draw 2D time-faithful waterfall (newest at top -> y = wf_y, oldest at bottom -> y = wf_y + wf_h - 1).
-    fb.fill_rect(plot_x, wf_y, plot_w, wf_h, floor_color);
-
+    // Draw 2D time-faithful waterfall with packed RGB byte-row caching + `copy_from_slice`
+    // so repeated vertical rows blit at memcpy speed without per-pixel bounds checks.
     let cadence_ns = estimate_cadence_ns(&sweeps).max(1_000_000);
     let max_row_hold_ns = cadence_ns.saturating_mul(2);
+    let plot_w_us = plot_w as usize;
+    let row_byte_len = plot_w_us * 3;
+    let mut cached_sweep_ptr: usize = 0;
+    let mut cached_row_bytes = vec![0u8; row_byte_len];
+    let mut gap_row_bytes = vec![0u8; row_byte_len];
 
     for py in 0..wf_h {
         let frac_from_top = (py as f64) / ((wf_h - 1).max(1) as f64);
         let row_t_ns = t_end_ns.saturating_sub((frac_from_top * (t_span_ns as f64)).round() as u64);
+        let row_base = ((wf_y + py) as usize * (fb.width as usize) + (plot_x as usize)) * 3;
+        let dst_slice = &mut fb.rgb[row_base..row_base + row_byte_len];
 
         let active_gap = gaps
             .iter()
             .find(|g| row_t_ns >= g.start().as_ns() && row_t_ns < g.end().as_ns());
         if active_gap.is_some() {
-            for px in 0..plot_w {
-                let hatch = ((px + py) % 8) == 0;
-                fb.set_px(
-                    plot_x + px,
-                    wf_y + py,
-                    if hatch { gap_hatch } else { gap_bg },
-                );
+            for px in 0..plot_w_us {
+                let c = if ((px as i32 + py) % 8) == 0 {
+                    gap_hatch
+                } else {
+                    gap_bg
+                };
+                let o = px * 3;
+                gap_row_bytes[o] = c.r;
+                gap_row_bytes[o + 1] = c.g;
+                gap_row_bytes[o + 2] = c.b;
             }
+            dst_slice.copy_from_slice(&gap_row_bytes);
             continue;
         }
 
         if let Some(sweep) = find_nearest_sweep(&sweeps, row_t_ns, max_row_hold_ns) {
-            for px in 0..plot_w {
-                let (b0, b1) = pixel_bin_range(px as usize, plot_w as usize, sweep.bins().len());
-                let reduced = config.detector.reduce(&sweep.bins()[b0..b1]);
-                let color = match reduced {
-                    BinSample::Missing => tokens::MISSING_BIN,
-                    BinSample::Clipped(_) => tokens::CLIPPED_PEAK,
-                    BinSample::Value(db) => lut.sample(normalize_db(db, config.scale)),
-                };
-                fb.set_px(plot_x + px, wf_y + py, color);
+            let ptr_id = (sweep as *const SweepRow) as usize;
+            if ptr_id != cached_sweep_ptr {
+                let (ws, we) = bin_window(sweep);
+                let visible_bins = &sweep.bins()[ws..we];
+                for px in 0..plot_w_us {
+                    let (b0, b1) = pixel_bin_range(px, plot_w_us, visible_bins.len());
+                    let reduced = config.detector.reduce(&visible_bins[b0..b1]);
+                    let c = match reduced {
+                        BinSample::Missing => tokens::MISSING_BIN,
+                        BinSample::Clipped(_) => tokens::CLIPPED_PEAK,
+                        BinSample::Value(db) => lut.sample(normalize_db(db, config.scale)),
+                    };
+                    let o = px * 3;
+                    cached_row_bytes[o] = c.r;
+                    cached_row_bytes[o + 1] = c.g;
+                    cached_row_bytes[o + 2] = c.b;
+                }
+                cached_sweep_ptr = ptr_id;
             }
+            dst_slice.copy_from_slice(&cached_row_bytes);
         } else {
-            for px in 0..plot_w {
-                let hatch = ((px + py) % 8) == 0;
-                fb.set_px(
-                    plot_x + px,
-                    wf_y + py,
-                    if hatch { gap_hatch } else { gap_bg },
-                );
+            for px in 0..plot_w_us {
+                let c = if ((px as i32 + py) % 8) == 0 {
+                    gap_hatch
+                } else {
+                    gap_bg
+                };
+                let o = px * 3;
+                gap_row_bytes[o] = c.r;
+                gap_row_bytes[o + 1] = c.g;
+                gap_row_bytes[o + 2] = c.b;
             }
+            dst_slice.copy_from_slice(&gap_row_bytes);
         }
     }
 
@@ -489,13 +651,14 @@ pub fn render_instrument(
         );
     }
 
-    // Footer frequency axis ticks.
+    // Footer frequency axis ticks (tracks active zoomed range).
     let footer_y = wf_y + wf_h;
     fb.fill_rect(0, footer_y, w, footer_h, tokens::BAR_BG);
     fb.hline(0, w - 1, footer_y, tokens::HAIRLINE);
-    if let Some(first) = sweeps.first() {
-        let lo = first.range().low().as_hz();
-        let span = first.range().span().as_hz();
+    if let (Some(first), Some(view)) = (sweeps.first(), active_range) {
+        let lo = view.low().as_hz();
+        let span = view.span().as_hz();
+        let full_lo = first.range().low().as_hz();
         for step in 0..=4 {
             let frac = (step as f64) / 4.0;
             let fx = plot_x + (frac * ((plot_w - 1) as f64)).round() as i32;
@@ -508,12 +671,13 @@ pub fn render_instrument(
 
         // Shared pixel-locked hairline crosshair cursor + compact tabular readout pill.
         if let Some(cur_hz) = config.cursor_freq_hz {
-            if first.range().contains(crate::units::Hz::from_hz(cur_hz)) {
+            if view.contains(Hz::from_hz(cur_hz)) {
                 let frac = ((cur_hz - lo) as f64) / (span.max(1) as f64);
                 let cx = plot_x + (frac * ((plot_w - 1) as f64)).round() as i32;
                 fb.vline(cx, trace_y, wf_y + wf_h - 1, accent);
 
-                let bin_idx = (((cur_hz - lo) as f64) / (first.bin_width().as_hz().max(1) as f64))
+                let bin_idx = (((cur_hz.saturating_sub(full_lo)) as f64)
+                    / (first.bin_width().as_hz().max(1) as f64))
                     .round() as usize;
                 let level_str = sweeps
                     .last()
@@ -539,6 +703,41 @@ pub fn render_instrument(
                 fb.hline(pill_x, pill_x + pill_w - 1, pill_y + 16, tokens::HAIRLINE);
                 fb.draw_text(pill_x + 6, pill_y + 5, &readout, tokens::TEXT_PRIMARY);
             }
+        }
+    }
+
+    // Optional keyboard help overlay (hidden by default; triggered by '?' or 'H').
+    if config.show_help_overlay {
+        let lines = [
+            "SEEFI KEYBOARD CONTROLS (? OR H TO CLOSE)",
+            "-----------------------------------------",
+            "SPACE        FREEZE / RESUME REPLAY",
+            "M            TOGGLE RADIO-LIGHT / MONO",
+            "D            TOGGLE DETECTOR PEAK / RMS",
+            "L            TOGGLE SCALE LOCK",
+            "+ / -        ZOOM FREQUENCY SPAN IN / OUT",
+            "LEFT / RIGHT PAN ZOOMED BAND",
+            "[ / ]        SHIFT DISPLAY FLOOR +/- 5 DB",
+            "S            SAVE BIT-EXACT PNG STILL",
+            "R            RESET VIEW & SCALE",
+            "Q / ESC      QUIT",
+        ];
+        let box_w = 276;
+        let box_h = (lines.len() as i32) * 14 + 20;
+        let bx = (w - box_w) / 2;
+        let by = wf_y + ((wf_h - box_h) / 2).max(8);
+        fb.fill_rect(bx, by, box_w, box_h, tokens::BAR_BG);
+        fb.hline(bx, bx + box_w - 1, by, accent);
+        fb.hline(bx, bx + box_w - 1, by + box_h - 1, tokens::HAIRLINE);
+        fb.vline(bx, by, by + box_h - 1, tokens::HAIRLINE);
+        fb.vline(bx + box_w - 1, by, by + box_h - 1, tokens::HAIRLINE);
+        for (idx, line) in lines.iter().enumerate() {
+            let color = if idx == 0 {
+                accent
+            } else {
+                tokens::TEXT_PRIMARY
+            };
+            fb.draw_text(bx + 12, by + 10 + (idx as i32) * 14, line, color);
         }
     }
 
@@ -1062,6 +1261,12 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
         '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
         '%' => [0x19, 0x1A, 0x02, 0x04, 0x08, 0x0B, 0x13],
+        '?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
+        '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+        ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+        '&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x08],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
         _ => [0x00; 7],
     }
 }

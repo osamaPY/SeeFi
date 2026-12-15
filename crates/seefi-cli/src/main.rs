@@ -247,6 +247,30 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
     if flags.iter().any(|f| f == "--rms") {
         cfg.detector = DetectorMode::LinearRms;
     }
+    if flags.iter().any(|f| f == "--help-overlay") {
+        cfg.show_help_overlay = true;
+    }
+    if let Some(zoom_str) = parse_flag_value(flags, "--zoom-mhz") {
+        let (lo_s, hi_s) = zoom_str
+            .split_once(':')
+            .ok_or_else(|| format!("invalid --zoom-mhz '{zoom_str}' (expected LOW:HIGH)"))?;
+        let lo = lo_s
+            .parse::<f64>()
+            .map_err(|_| format!("invalid --zoom-mhz low '{lo_s}'"))?;
+        let hi = hi_s
+            .parse::<f64>()
+            .map_err(|_| format!("invalid --zoom-mhz high '{hi_s}'"))?;
+        if !lo.is_finite() || !hi.is_finite() || lo <= 0.0 || hi <= lo {
+            return Err(format!("invalid --zoom-mhz bounds '{zoom_str}'"));
+        }
+        cfg.freq_view = Some(
+            FrequencyRange::try_new(
+                Hz::from_hz((lo * 1_000_000.0).round() as u64),
+                Hz::from_hz((hi * 1_000_000.0).round() as u64),
+            )
+            .map_err(|e| e.to_string())?,
+        );
+    }
     if let Some(w_str) = parse_flag_value(flags, "--width") {
         cfg.width = w_str
             .parse::<u32>()

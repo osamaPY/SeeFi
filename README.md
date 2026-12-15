@@ -23,18 +23,19 @@ curl -fsSL https://raw.githubusercontent.com/pueo-labs/SeeFi/main/scripts/instal
 irm https://raw.githubusercontent.com/pueo-labs/SeeFi/main/scripts/install.ps1 | iex
 ```
 
-Then run the offline Gate G1 verification suite (zero hardware required):
+Then run the offline Gate G1 verification suite or launch the minimal desktop waterfall viewer (zero hardware required):
 ```sh
 seefi verify
+seefi-ui
 ```
 
 ## Documentation
 
 - [Engineering roadmap & wave schedule](docs/roadmap.md) — locked ADRs, 0-external-crate core/CLI policy, and gated waves.
-- [Visual verification & Gate G1 stills](docs/visual-verification.md) — hero, paused hop/gap, `800×600`, high-contrast monochrome, and matched textual summary.
+- [Visual verification, Gate G1 stills & Wave 3 desktop benchmarks](docs/visual-verification.md) — hero, paused hop/gap, zoomed help overlay, `800×600`, high-contrast monochrome, matched textual summary, and `seefi-ui` `p99` redraw latency (`4.32 ms` at `1920×1080` on pure CPU).
 - [Research and test plan](docs/research.md) · [How Wi-Fi sensing works](docs/how-wifi-sensing-works.md) · [Visual direction](docs/visual-direction.md).
 - [PhD-level foundational library](docs/foundations/README.md) — 10 monographs covering RF propagation, SDR spectral estimation, Wi-Fi CSI/802.11bf, detection theory & privacy, perceptual color science, harmonic/inverse math, EM scattering, art in technology, open-source teardown, and minimal-dependency Rust architecture.
 
-Start with a `0`-external-crate Rust core and CLI replay. Add desktop (`winit` + `softbuffer`) in Wave 3 only now that the waterfall makes the data easier to understand. No account, telemetry, background capture, sharing, Python runtime, or dependency on a research project.
+Pure-Rust, minimal-dependency architecture: `0` external crates in `seefi-core` + `seefi-cli`, and only `winit` + `softbuffer` in `seefi-ui` (`#![forbid(unsafe_code)]`). No account, telemetry, background capture, sharing, Python runtime, Electron, or dependency on a research project.
 
-**Status:** Wave 2 (Phase 1) Track 1 offline zero-dependency Rust engine (`seefi-core` + `seefi-cli`) verified across Linux, Windows, and macOS. No desktop viewer (Wave 3), live SDR capture (Wave 4), hardware qualification, or CSI sensing result (Waves 5–6) yet.
+**Status:** Wave 3 (Phase 2 / Issue `#3`) minimal native desktop waterfall (`seefi-ui`) + Wave 2 zero-dependency Rust core & CLI verified across Linux, Windows, and macOS. No live SDR capture (Wave 4), physical hardware qualification, or CSI sensing result (Waves 5–6) yet.

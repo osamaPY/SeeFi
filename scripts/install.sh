@@ -85,6 +85,11 @@ try_release_install() {
     chmod +x "${tmp_dir}/${BIN_NAME}"
     mv "${tmp_dir}/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
 
+    if [ -f "${tmp_dir}/${BIN_NAME}-ui" ]; then
+        chmod +x "${tmp_dir}/${BIN_NAME}-ui"
+        mv "${tmp_dir}/${BIN_NAME}-ui" "${INSTALL_DIR}/${BIN_NAME}-ui"
+    fi
+
     rm -rf "$tmp_dir"
     trap - EXIT
 
@@ -100,8 +105,8 @@ install_from_source() {
     if ! command -v cargo >/dev/null 2>&1; then
         err "no prebuilt release found and 'cargo' is not installed. Install Rust (>= 1.85) from https://rustup.rs and re-run."
     fi
-    say "Building ${BIN_NAME} from source (0 external crates in seefi-core + seefi-cli)..."
-    cargo install --git "https://github.com/${REPO}.git" --locked --force seefi-cli
+    say "Building ${BIN_NAME} (0 external crates) and ${BIN_NAME}-ui (winit + softbuffer) from source..."
+    cargo install --git "https://github.com/${REPO}.git" --locked --force seefi-cli seefi-ui
 }
 
 main() {
