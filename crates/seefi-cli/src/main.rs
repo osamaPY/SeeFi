@@ -5,10 +5,10 @@
 mod repo_check;
 
 use std::env;
-use std::fs;
-use std::io::{self, Write as _};
+use std::fs::{self, File};
+use std::io::{self, BufReader, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -19,6 +19,7 @@ use seefi_core::csi_fixture::generate_synthetic_csi_bank;
 use seefi_core::csi_frame::parse_esp_csi_csv;
 use seefi_core::fixture::{generate_canonical_v1, generate_faults_v1};
 use seefi_core::hackrf_sweep::{HackRfSweepImportConfig, import_hackrf_sweep_csv};
+use seefi_core::live_csi::{format_csi_bench_receipt_json, ingest_esp_csi_stream};
 use seefi_core::live_hackrf::{HackRfSweepArgs, LiveSessionOptions, LiveSweepSession};
 use seefi_core::palette::PaletteKind;
 use seefi_core::provenance::{DetectorMode, GainConfig, SourceKind};
@@ -83,6 +84,15 @@ fn print_help() {
     );
     println!(
         "  import-esp-csi <CSV>                    Parse ESP-CSI CSV (scrubbing MACs at boundary)"
+    );
+    println!(
+        "  live-csi --source-file <PATH|-> [--max-frames <N>] [--channel <CH>] [--receipt-out <JSON>]"
+    );
+    println!(
+        "                                          Stream ESP-CSI lines (MAC-scrubbed aggregate receipt)"
+    );
+    println!(
+        "  verify-csi-stream                       Verify streaming ESP-CSI ingestion & MAC scrubbing"
     );
     println!("  --help | --version                      Show help or version");
 }
@@ -817,6 +827,94 @@ fn cmd_import_esp_csi(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_live_csi(args: &[String]) -> Result<(), String> {
+    let source_spec = parse_flag_value(args, "--source-file").unwrap_or("-");
+    let max_frames = parse_flag_value(args, "--max-frames")
+        .unwrap_or("200")
+        .parse::<usize>()
+        .map_err(|_| "invalid --max-frames".to_owned())?;
+    let channel = parse_flag_value(args, "--channel")
+        .unwrap_or("36")
+        .parse::<u16>()
+        .map_err(|_| "invalid --channel".to_owned())?;
+    let receipt_out = parse_flag_value(args, "--receipt-out").map(PathBuf::from);
+    let session_id = parse_flag_value(args, "--session-id").unwrap_or("csi-live-session");
+
+    let (_frames, summary) = if source_spec == "-" {
+        let stdin = io::stdin();
+        ingest_esp_csi_stream(stdin.lock(), SourceKind::Live, channel, max_frames)
+    } else {
+        let file =
+            File::open(source_spec).map_err(|e| format!("failed to open {source_spec}: {e}"))?;
+        ingest_esp_csi_stream(BufReader::new(file), SourceKind::Live, channel, max_frames)
+    };
+
+    let json = format_csi_bench_receipt_json(session_id, SourceKind::Live, &summary);
+    if let Some(path) = receipt_out {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        fs::write(&path, json.as_bytes()).map_err(|e| e.to_string())?;
+        eprintln!("wrote aggregate CSI receipt: {}", path.display());
+    }
+    print!("{json}");
+    Ok(())
+}
+
+fn cmd_mock_esp_csi() -> ExitCode {
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "I (50) esp-csi: channel=36 bw=20MHz rate=200Hz");
+    for seq in 1u64..=10 {
+        let ts_us = 1_000_000 + seq * 5_000;
+        let _ = writeln!(
+            out,
+            "CSI_DATA,{seq},AA:BB:CC:DD:EE:FF,-44,11,0,0,0,0,0,0,0,36,0,0,18,2,{ts_us},128,[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]"
+        );
+    }
+    let _ = out.flush();
+    ExitCode::SUCCESS
+}
+
+fn run_verify_csi_stream() -> Result<(), String> {
+    let exe = env::current_exe().map_err(|e| format!("failed to locate current exe: {e}"))?;
+    let mut child = Command::new(&exe)
+        .arg("__mock-esp-csi")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to spawn __mock-esp-csi: {e}"))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "mock esp-csi stdout unavailable".to_owned())?;
+    let (frames, summary) = ingest_esp_csi_stream(BufReader::new(stdout), SourceKind::Live, 36, 50);
+    let _ = child.wait();
+
+    if frames.len() != 10 || summary.macs_scrubbed != 10 {
+        return Err(format!(
+            "expected 10 CSI frames & 10 scrubbed MACs, got {} / {}",
+            frames.len(),
+            summary.macs_scrubbed
+        ));
+    }
+    let json = format_csi_bench_receipt_json("ci-mock-esp-csi", SourceKind::Live, &summary);
+    if json.contains("AA:BB:CC") || !json.contains("\"mac_addresses_retained\": false") {
+        return Err("CSI bench receipt privacy invariant failed".to_owned());
+    }
+    println!(
+        "PASS: Wave 6 streaming ESP-CSI ingestor verified (frames={}, macs_scrubbed={}, subcarriers={}, sha256={})",
+        summary.frames_ingested,
+        summary.macs_scrubbed,
+        summary.subcarriers_per_frame,
+        &summary.aggregate_sha256[..12],
+    );
+    Ok(())
+}
+
 fn parse_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -948,6 +1046,21 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("live-csi") => match cmd_live_csi(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("verify-csi-stream") => match run_verify_csi_stream() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("FAIL: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("__mock-esp-csi") => cmd_mock_esp_csi(),
         Some("__mock-hackrf") => cmd_mock_hackrf(args.get(1).map_or("", String::as_str)),
         Some(other) => {
             eprintln!("error: unknown command '{other}' (run `seefi --help`)");
