@@ -99,14 +99,15 @@ pub fn render_emitters_3d(
     canvas.draw_room_shell(room.width_m, room.depth_m, room.height_m, config.palette);
 
     // -------------------------------------------------------------------------
-    // 2. UCA-4 COHERENT ARRAY RING & MUSIC AoA BEARING RAYS
+    // 2. UCA-5 COHERENT KRAKENSDR ARRAY RING & MUSIC AoA BEARING RAYS
     // -------------------------------------------------------------------------
     let uca_pos = frame.music.array_pos;
-    // Draw 4-element UCA physical circular antenna ring (magnified gently for visibility)
-    let vis_r = 0.22_f32;
-    for m in 0..4 {
-        let ang = TAU * (m as f32) / 4.0;
-        let next_ang = TAU * (((m + 1) % 4) as f32) / 4.0;
+    // Draw 5-element KrakenSDR UCA circular pentagon ring (magnified gently for visibility)
+    let m_el = frame.music.num_elements.max(4);
+    let vis_r = 0.24_f32;
+    for m in 0..m_el {
+        let ang = TAU * (m as f32) / (m_el as f32);
+        let next_ang = TAU * (((m + 1) % m_el) as f32) / (m_el as f32);
         let p0 = Vec3::new(
             uca_pos.x + vis_r * ang.cos(),
             uca_pos.y + vis_r * ang.sin(),
@@ -118,7 +119,7 @@ pub fn render_emitters_3d(
             uca_pos.z,
         );
         canvas.draw_line_3d_thick(p0, p1, uca_col, 0.85, 0.02);
-        canvas.draw_sphere_3d(p0, 0.055, uca_col, 0.35);
+        canvas.draw_sphere_3d(p0, 0.052, uca_col, 0.35);
     }
     canvas.draw_line_3d(
         Vec3::new(uca_pos.x, uca_pos.y, 0.0),
@@ -254,8 +255,8 @@ pub fn render_emitters_3d(
     canvas.draw_3d_callout(
         uca_pos,
         (-168.0, 26.0),
-        "4-ANTENNA UCA ARRAY",
-        Some("MUSIC AoA · 360 DEG"),
+        &format!("{}-ANTENNA KRAKENSDR UCA", frame.music.num_elements),
+        Some("MUSIC AoA · 360 DEG (ODD M)"),
         uca_col,
     );
 
@@ -387,7 +388,8 @@ pub fn render_emitters_3d(
     // 7. STUDIO 3D CHROME, CALIBRATED COLORBAR & AXIS GIZMO
     // -------------------------------------------------------------------------
     let telemetry = format!(
-        "4 FTM ANCHORS + 4-EL UCA  ·  {} EMITTERS  ·  {} MUSIC PEAKS  ·  95% FISHER ELLIPSOIDS",
+        "4 FTM ANCHORS + {}-EL KRAKENSDR UCA  ·  {} EMITTERS  ·  {} MUSIC PEAKS  ·  95% FISHER ELLIPSOIDS",
+        frame.music.num_elements,
         frame.emitters.len(),
         frame.music.peak_bearings_deg.len(),
     );

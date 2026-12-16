@@ -19,10 +19,13 @@ use seefi_core::csi_fixture::generate_synthetic_csi_bank;
 use seefi_core::csi_frame::parse_esp_csi_csv;
 use seefi_core::fixture::{generate_canonical_v1, generate_faults_v1};
 use seefi_core::hackrf_sweep::{HackRfSweepImportConfig, import_hackrf_sweep_csv};
-use seefi_core::holography::verify_holography_suite;
+use seefi_core::holography::{SPEED_OF_LIGHT_MPS, verify_holography_suite};
 use seefi_core::live_csi::{format_csi_bench_receipt_json, ingest_esp_csi_stream};
 use seefi_core::live_hackrf::{HackRfSweepArgs, LiveSessionOptions, LiveSweepSession};
-use seefi_core::localize::run_canonical_localization;
+use seefi_core::localize::{
+    DfBearingObservation, run_canonical_localization, solve_bearing_triangulation_2d,
+    solve_tdoa_hyperbolic_2d,
+};
 use seefi_core::palette::PaletteKind;
 use seefi_core::provenance::{DetectorMode, GainConfig, SourceKind};
 use seefi_core::radar::{CafDisplayStage, RadarFixtureKind, verify_passive_radar_gates};
@@ -45,11 +48,13 @@ use seefi_core::spectrum::{
     AcquisitionGap, AppendOutcome, BinSample, GapReason, SpectrumTimeline, SweepRow, TimelineEntry,
 };
 use seefi_core::summary::WindowSummary;
+use seefi_core::tracker::verify_tracker_suite;
 use seefi_core::units::{
     CalibrationState, FrequencyRange, Hz, MonotonicNs, TimestampPair, TimestampProvenance,
 };
 use seefi_core::wifi_scan::{
-    WifiBand, scan_live_os_wifi, verify_wifi_scan_suite, wifi_snapshots_to_timeline,
+    WifiBand, parse_walkaround_csv, render_walkaround_floorplan, scan_live_os_wifi,
+    solve_walkaround_rss_correlated_2d, verify_wifi_scan_suite, wifi_snapshots_to_timeline,
 };
 
 fn print_help() {
@@ -104,12 +109,17 @@ fn print_help() {
     println!(
         "  rti-verify                              Verify multi-node through-wall RTI inverse solver"
     );
-    println!("  localize-verify                         Verify 3D FTM multilateration + MUSIC AoA");
+    println!(
+        "  localize-verify                         Verify 3D FTM + 5-el UCA MUSIC + DF LOB + Hyperbolic TDOA"
+    );
     println!(
         "  holo-verify                             Verify 6-gate 3D Wi-Fi holography / ASM / TDBP suite"
     );
     println!(
         "  radar-verify                            Verify 6-gate passive bistatic radar / ECA / CLEAN / STFT"
+    );
+    println!(
+        "  track-verify                            Verify 5-gate Kalman / Student-t / Hungarian / RF-SLAM suite"
     );
     println!("  verify [--out-dir <DIR>]                Run full Gate G1 offline acceptance suite");
     println!("  live-hackrf --low-mhz <M> --high-mhz <M> [--bin-hz <W>] [--lna <DB>] [--vga <DB>]");
@@ -150,6 +160,10 @@ fn print_help() {
     );
     println!(
         "  verify-wifi-scan                        Verify 3-OS Wi-Fi parsers & walk-around AP solver"
+    );
+    println!("  walkaround-localize <CSV> [--out <PNG>] [--path-loss-n N] [--d-corr-m M]");
+    println!(
+        "                                          Localize emitter from x_m,y_m,rssi_dbm CSV (Gudmundson CRLB)"
     );
     println!("  --help | --version                      Show help or version");
 }
@@ -800,18 +814,64 @@ fn run_localize_verify() -> Result<(), String> {
             .fold(f32::INFINITY, f32::min);
         worst_aoa_err = worst_aoa_err.max(best);
     }
-    if worst_aoa_err >= 6.0 {
+    if worst_aoa_err >= 5.0 {
         return Err(format!(
-            "MUSIC AoA worst bearing error {worst_aoa_err:.2} deg >= 6.0 deg"
+            "5-el KrakenSDR UCA MUSIC AoA worst bearing error {worst_aoa_err:.2} deg >= 5.0 deg"
         ));
     }
+
+    // 2. Multi-Station Passive DF Bearing Triangulation (3 DF stations around 200 m block)
+    let df_true = [35.0_f64, 48.0_f64];
+    let df_stations = [[-80.0, -40.0], [110.0, -35.0], [-25.0, 125.0]];
+    let df_errs = [0.8_f64, -1.1_f64, 0.6_f64];
+    let df_obs: Vec<DfBearingObservation> = df_stations
+        .iter()
+        .zip(df_errs)
+        .map(|(&st, e_deg)| DfBearingObservation {
+            station_xy_m: st,
+            bearing_rad: (df_true[1] - st[1]).atan2(df_true[0] - st[0]) + e_deg.to_radians(),
+            sigma_rad: 1.5_f64.to_radians(),
+        })
+        .collect();
+    let df_fix = solve_bearing_triangulation_2d(&df_obs).map_err(|e| e.to_string())?;
+    let df_err = (df_fix.est_xy_m[0] - df_true[0]).hypot(df_fix.est_xy_m[1] - df_true[1]);
+    if df_err >= 3.5 || df_fix.ellipse_major_m <= df_err {
+        return Err(format!(
+            "DF triangulation failed bounds (err={df_err:.2} m, 95% major={:.2} m)",
+            df_fix.ellipse_major_m
+        ));
+    }
+
+    // 3. Synchronized 4-Station Passive Hyperbolic TDOA Geolocation
+    let rx_net = [[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0]];
+    let tx_tdoa = [2.4_f64, -1.8_f64];
+    let d0 = (tx_tdoa[0] - rx_net[0][0]).hypot(tx_tdoa[1] - rx_net[0][1]);
+    let m_to_ns = 1e9 / SPEED_OF_LIGHT_MPS;
+    let jitter_ns = [0.35_f64, -0.45_f64, 0.25_f64];
+    let tdoa_ns: Vec<f64> = (1..4)
+        .map(|i| {
+            let di = (tx_tdoa[0] - rx_net[i][0]).hypot(tx_tdoa[1] - rx_net[i][1]);
+            (di - d0) * m_to_ns + jitter_ns[i - 1]
+        })
+        .collect();
+    let tdoa_fix = solve_tdoa_hyperbolic_2d(&rx_net, &tdoa_ns, 0.6).map_err(|e| e.to_string())?;
+    let tdoa_err = (tdoa_fix.est_xy_m[0] - tx_tdoa[0]).hypot(tdoa_fix.est_xy_m[1] - tx_tdoa[1]);
+    if tdoa_err >= 0.35 || tdoa_fix.ellipse_major_m <= tdoa_err {
+        return Err(format!(
+            "Hyperbolic TDOA failed bounds (err={tdoa_err:.3} m, 95% major={:.3} m)",
+            tdoa_fix.ellipse_major_m
+        ));
+    }
+
     println!(
-        "PASS: 3D FTM + 4-antenna MUSIC AoA verified (anchors={}, emitters={}, max_3d_err={:.3}m, music_peaks={}, max_aoa_err={:.2}deg)",
-        frame.anchors.len(),
-        frame.emitters.len(),
+        "PASS: 3D FTM + {}-el KrakenSDR UCA MUSIC + Passive DF Triangulation + Hyperbolic TDOA verified (ftm_max={:.3}m, aoa_max={:.2}deg, df_err={:.2}m/95%={:.2}m, tdoa_err={:.3}m/95%={:.3}m)",
+        frame.music.num_elements,
         worst_pos_err,
-        frame.music.peak_bearings_deg.len(),
         worst_aoa_err,
+        df_err,
+        df_fix.ellipse_major_m,
+        tdoa_err,
+        tdoa_fix.ellipse_major_m,
     );
     Ok(())
 }
@@ -850,6 +910,104 @@ fn run_radar_verify() -> Result<(), String> {
         report.gates.len(),
         report.gates.len()
     );
+    Ok(())
+}
+
+fn run_track_verify() -> Result<(), String> {
+    let report = verify_tracker_suite().map_err(|e| e.to_string())?;
+    for gate in &report.gates {
+        let status = if gate.passed { "PASS" } else { "FAIL" };
+        println!("  [{status}] {} — {}", gate.name, gate.detail);
+    }
+    if !report.all_passed() {
+        return Err("one or more tracker / RF-SLAM verification gates failed".to_owned());
+    }
+    println!(
+        "PASS: 5-gate Kalman / Student-t / Hungarian / RF-SLAM suite verified ({}/{} gates PASS)",
+        report.gates.len(),
+        report.gates.len()
+    );
+    Ok(())
+}
+
+fn cmd_walkaround_localize(args: &[String]) -> Result<(), String> {
+    let csv_path = args
+        .first()
+        .ok_or_else(|| "missing <CSV> path for `walkaround-localize`".to_owned())?;
+    let path_loss_n = parse_flag_value(args, "--path-loss-n")
+        .map(|v| {
+            v.parse::<f32>()
+                .ok()
+                .filter(|x| x.is_finite() && *x > 1.0 && *x <= 6.0)
+                .ok_or_else(|| "invalid --path-loss-n (expected 1.0 < n <= 6.0)".to_owned())
+        })
+        .transpose()?
+        .unwrap_or(3.0);
+    let d_corr_m = parse_flag_value(args, "--d-corr-m")
+        .map(|v| {
+            v.parse::<f32>()
+                .ok()
+                .filter(|x| x.is_finite() && *x > 0.05)
+                .ok_or_else(|| "invalid --d-corr-m (expected > 0.05 m)".to_owned())
+        })
+        .transpose()?
+        .unwrap_or(1.5);
+    let sigma_shadow = parse_flag_value(args, "--sigma-db")
+        .map(|v| {
+            v.parse::<f32>()
+                .ok()
+                .filter(|x| x.is_finite() && *x >= 0.5)
+                .ok_or_else(|| "invalid --sigma-db (expected >= 0.5 dB)".to_owned())
+        })
+        .transpose()?
+        .unwrap_or(2.5);
+    let palette = if args.iter().any(|a| a == "--mono") {
+        PaletteKind::Mono
+    } else {
+        PaletteKind::RadioLight
+    };
+    let out_png = parse_flag_value(args, "--out").map(PathBuf::from);
+
+    let text =
+        fs::read_to_string(csv_path).map_err(|e| format!("failed to read '{csv_path}': {e}"))?;
+    let stops = parse_walkaround_csv(&text).map_err(|e| e.to_string())?;
+    let loc = solve_walkaround_rss_correlated_2d(&stops, path_loss_n, sigma_shadow, 0.5, d_corr_m)
+        .map_err(|e| e.to_string())?;
+
+    println!("SEEFI WALK-AROUND RSSI LOCALIZATION (GUDMUNDSON CORRELATED FISHER CRLB)");
+    println!("  stops:              {}", loc.num_stops);
+    println!("  path_loss_n:        {path_loss_n:.2}");
+    println!("  d_corr_shadow_m:    {d_corr_m:.2} m");
+    println!(
+        "  estimated_pos_xy:   ({:.3}, {:.3}) m",
+        loc.est_x_m, loc.est_y_m
+    );
+    println!("  estimated_p0_1m:    {:.2} dBm (uncal)", loc.est_p0_dbm);
+    println!("  residual_rms:       {:.2} dB", loc.residual_rms_db);
+    println!(
+        "  fisher_95_ellipse:  {:.2} m x {:.2} m @ {:.1} deg",
+        loc.ellipse_major_m, loc.ellipse_minor_m, loc.ellipse_angle_deg
+    );
+
+    if let Some(out_path) = out_png {
+        let fb = render_walkaround_floorplan(&stops, &loc, d_corr_m, 1080, 760, palette)
+            .map_err(|e| e.to_string())?;
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let png = fb.to_png_bytes();
+        let sha = sha256_hex(&png);
+        fs::write(&out_path, &png).map_err(|e| e.to_string())?;
+        println!(
+            "  floorplan_png:      {} ({}x{}, {} bytes, sha256={sha})",
+            out_path.display(),
+            fb.width,
+            fb.height,
+            png.len()
+        );
+    }
     Ok(())
 }
 
@@ -1813,6 +1971,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("track-verify") => match run_track_verify() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("FAIL: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Some("verify") => {
             let out_dir = parse_flag_value(&args[1..], "--out-dir").map(PathBuf::from);
             match run_gate_g1_verify(out_dir.as_deref()) {
@@ -1893,6 +2058,13 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("FAIL: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("walkaround-localize") => match cmd_walkaround_localize(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
                 ExitCode::FAILURE
             }
         },

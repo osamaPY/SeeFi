@@ -1,19 +1,27 @@
-//! Real 3D RF Emitter & Device Localization (802.11mc FTM/RTT Multilateration + 4-Element UCA MUSIC AoA).
+//! Real 3D RF Emitter & Device Localization (802.11mc FTM/RTT Multilateration, 5-Element
+//! KrakenSDR UCA MUSIC AoA, Multi-Station Passive DF Bearing Triangulation & Passive Hyperbolic TDOA).
 //!
 //! Zero external crates, `#![forbid(unsafe_code)]`:
 //! - Exact 3D Gauss–Newton weighted nonlinear least-squares multilateration with analytical
 //!   Jacobian and closed-form 3x3 Fisher covariance `Sigma = (J^T W J)^{-1}` producing true
 //!   3D 95% confidence ellipsoids (`chi2_3(0.95) = 7.8147`).
-//! - Real 4-element Uniform Circular Array (UCA) complex Hermitian MUSIC Angle-of-Arrival
-//!   pseudospectrum solved via exact 8x8 real-symmetric lifted Jacobi eigendecomposition.
+//! - Odd 5-element KrakenSDR Uniform Circular Array (UCA, `R = 0.42 * lambda`) complex Hermitian
+//!   MUSIC Angle-of-Arrival pseudospectrum solved via exact `10x10` real-symmetric lifted Jacobi
+//!   eigendecomposition + 3-point parabolic sub-degree peak interpolation (eliminating the `M = 4`
+//!   rank-1 antipodal ambiguity proved in Monograph #12 Theorem 1.1).
+//! - Multi-Station Passive DF Line-of-Bearing (LOB) Triangulation (honoring the 1970s Watson-Watt /
+//!   Pseudo-Doppler & 1993 Medellín RF direction-finding heritage) with exact 95% Fisher ellipse.
+//! - Synchronized 4-Station Passive Hyperbolic TDOA Geolocation with exact Sherman–Morrison
+//!   correlated-reference covariance weighting and exact 95% Fisher CRLB ellipse.
 //!
 //! Epistemic boundary: localizes *actively transmitting* RF emitters (APs, laptops, beacons)
-//! given multiple known anchor positions or a phase-coherent antenna array, always reporting
-//! explicit 3D Fisher uncertainty bounds.
+//! given multiple known anchor positions or phase-coherent arrays, always reporting explicit
+//! Fisher uncertainty bounds.
 
-use core::f64::consts::TAU;
+use core::f64::consts::{PI, TAU};
 
 use crate::error::CoreError;
+use crate::holography::SPEED_OF_LIGHT_MPS;
 use crate::provenance::SourceKind;
 use crate::render3d::Vec3;
 use crate::rti::RtiRoomGeometry;
@@ -65,15 +73,48 @@ pub struct LocalizedEmitter {
     pub behind_wall: bool,
 }
 
-/// 4-element Uniform Circular Array MUSIC spatial pseudospectrum (`360` azimuth bins, `1°` step).
+/// 5-element KrakenSDR Uniform Circular Array MUSIC spatial pseudospectrum (`360` bins + sub-degree peaks).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MusicSpectrum {
     /// Array center position in room coordinates (meters).
     pub array_pos: Vec3,
-    /// Normalized MUSIC pseudospectrum in dB (`[0.0, 25.0]` dB dynamic range) for `0..360 deg`.
+    /// Number of coherent UCA elements (`5` for ambiguity-free KrakenSDR geometry).
+    pub num_elements: usize,
+    /// Normalized MUSIC pseudospectrum in dB (`[0.0, 24.0]` dB dynamic range) for `0..360 deg`.
     pub spectrum_db: Vec<f32>,
-    /// Detected AoA bearing peaks in degrees (`0..360`).
+    /// Detected AoA bearing peaks in degrees (`0..360`, parabolically interpolated).
     pub peak_bearings_deg: Vec<f32>,
+}
+
+/// Passive Direction-Finding Line-of-Bearing (LOB) measurement from a single coherent DF station.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DfBearingObservation {
+    /// Station 2D coordinates `(x, y)` in meters.
+    pub station_xy_m: [f64; 2],
+    /// Measured azimuth bearing to emitter in radians (`atan2(dy, dx)`).
+    pub bearing_rad: f64,
+    /// 1-sigma angular bearing standard deviation in radians.
+    pub sigma_rad: f64,
+}
+
+/// 2D passive geolocation solution (Multi-Station DF Triangulation or Hyperbolic TDOA)
+/// with exact 95% Cramér–Rao / Fisher confidence ellipse (`chi2_2(0.95) = 5.9915`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PassiveGeoFix2D {
+    /// Estimated 2D emitter position `(x, y)` in meters.
+    pub est_xy_m: [f64; 2],
+    /// 95% confidence ellipse semi-major axis (meters).
+    pub ellipse_major_m: f64,
+    /// 95% confidence ellipse semi-minor axis (meters).
+    pub ellipse_minor_m: f64,
+    /// Major-axis orientation angle (degrees, CCW from `+X`).
+    pub ellipse_angle_deg: f64,
+    /// Horizontal 1-sigma root-trace position error bound `sqrt(tr(Sigma))` (meters).
+    pub peb_1sigma_m: f64,
+    /// Root-mean-square residual (radians for DF LOB, meters for TDOA).
+    pub rms_residual: f64,
+    /// Number of Gauss–Newton iterations taken.
+    pub iterations: usize,
 }
 
 /// Complete multi-modal 3D emitter localization snapshot.
@@ -118,7 +159,7 @@ pub fn default_anchors(room: RtiRoomGeometry) -> Vec<LocalizationAnchor> {
             is_uca_array: false,
         },
         LocalizationAnchor {
-            label: "UCA-4",
+            label: "UCA-5",
             pos: Vec3::new(-2.45, -1.95, 1.45),
             is_uca_array: true,
         },
@@ -329,7 +370,9 @@ pub fn solve_ftm_3d(
     ))
 }
 
-/// Exact 4-element Uniform Circular Array (radius `0.42 * lambda`) complex Hermitian MUSIC AoA solver.
+/// Exact odd 5-element KrakenSDR Uniform Circular Array (radius `0.42 * lambda`) complex Hermitian
+/// MUSIC AoA solver via `10x10` real-symmetric lifted Jacobi eigendecomposition + sub-degree
+/// parabolic interpolation (eliminates `M = 4` antipodal twin-pair ambiguity across `360°`).
 #[must_use]
 pub fn compute_uca_music_spectrum(
     array_pos: Vec3,
@@ -337,8 +380,9 @@ pub fn compute_uca_music_spectrum(
     snr_db: f64,
     seed: u64,
 ) -> MusicSpectrum {
-    const M: usize = 4;
-    const K_SNAPS: usize = 48;
+    const M: usize = 5;
+    const LIFT: usize = 2 * M;
+    const K_SNAPS: usize = 64;
     const UCA_R_OVER_LAMBDA: f64 = 0.42;
 
     let steering = |theta: f64| -> [(f64, f64); M] {
@@ -374,7 +418,7 @@ pub fn compute_uca_music_spectrum(
         .map(|&th| steering(th))
         .collect();
 
-    // Assemble 4x4 Hermitian sample covariance R = (1/K) sum_k x_k x_k^H
+    // Assemble 5x5 Hermitian sample covariance R = (1/K) sum_k x_k x_k^H
     let mut r_re = [[0.0_f64; M]; M];
     let mut r_im = [[0.0_f64; M]; M];
 
@@ -394,7 +438,6 @@ pub fn compute_uca_music_spectrum(
         }
         for i in 0..M {
             for j in 0..M {
-                // x[i] * conj(x[j])
                 r_re[i][j] += x[i].0 * x[j].0 + x[i].1 * x[j].1;
                 r_im[i][j] += x[i].1 * x[j].0 - x[i].0 * x[j].1;
             }
@@ -408,8 +451,8 @@ pub fn compute_uca_music_spectrum(
         }
     }
 
-    // Real-symmetric 8x8 lift [[Re(R), -Im(R)], [Im(R), Re(R)]] has exact doubled eigenvalues of R
-    let mut lifted = [[0.0_f64; 8]; 8];
+    // Real-symmetric 10x10 lift [[Re(R), -Im(R)], [Im(R), Re(R)]] has exact doubled eigenvalues of R
+    let mut lifted = [[0.0_f64; LIFT]; LIFT];
     for i in 0..M {
         for j in 0..M {
             lifted[i][j] = r_re[i][j];
@@ -418,12 +461,12 @@ pub fn compute_uca_music_spectrum(
             lifted[i + M][j + M] = r_re[i][j];
         }
     }
-    let (evals, evecs) = jacobi_sym_8x8(lifted);
-    let mut order: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+    let (evals, evecs) = jacobi_sym_10x10(lifted);
+    let mut order: [usize; LIFT] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
     order.sort_by(|&a, &b| evals[a].total_cmp(&evals[b]));
 
     // Lowest `2 * (M - n_src)` real eigenvectors span the exact complex noise subspace E_N
-    let noise_dim = (2 * (M - n_src)).clamp(2, 6);
+    let noise_dim = (2 * (M - n_src)).clamp(2, LIFT - 2);
     let mut spectrum_db = Vec::with_capacity(360);
     let mut max_db = f64::NEG_INFINITY;
     let mut raw_db = [0.0_f64; 360];
@@ -431,8 +474,7 @@ pub fn compute_uca_music_spectrum(
     for (deg, slot) in raw_db.iter_mut().enumerate() {
         let th = (deg as f64).to_radians();
         let a = steering(th);
-        // Lifted steering vector v = [Re(a); Im(a)] in R^8
-        let mut v = [0.0_f64; 8];
+        let mut v = [0.0_f64; LIFT];
         for m in 0..M {
             v[m] = a[m].0;
             v[m + M] = a[m].1;
@@ -440,7 +482,7 @@ pub fn compute_uca_music_spectrum(
         let mut proj_sq = 0.0_f64;
         for &col in order.iter().take(noise_dim) {
             let mut dot = 0.0_f64;
-            for r in 0..8 {
+            for r in 0..LIFT {
                 dot += evecs[r][col] * v[r];
             }
             proj_sq += dot * dot;
@@ -458,23 +500,32 @@ pub fn compute_uca_music_spectrum(
         spectrum_db.push(((db - floor_db).clamp(0.0, 24.0)) as f32);
     }
 
-    // Extract distinct circular local maxima (>= 12 dB above floor, >= 20 deg apart)
-    let mut cands: Vec<(usize, f32)> = Vec::new();
+    // Extract distinct circular local maxima with 3-point parabolic sub-degree interpolation
+    let mut cands: Vec<(f32, f32)> = Vec::new();
     for deg in 0..360 {
         let v = spectrum_db[deg];
         let prev = spectrum_db[(deg + 359) % 360];
         let next = spectrum_db[(deg + 1) % 360];
         if v >= 10.0 && v >= prev && v > next {
-            cands.push((deg, v));
+            let ym = raw_db[(deg + 359) % 360];
+            let y0 = raw_db[deg];
+            let yp = raw_db[(deg + 1) % 360];
+            let denom = ym - 2.0 * y0 + yp;
+            let delta = if denom.abs() > 1e-12 {
+                (0.5 * (ym - yp) / denom).clamp(-0.5, 0.5)
+            } else {
+                0.0
+            };
+            let refined_deg = ((deg as f64) + delta).rem_euclid(360.0) as f32;
+            cands.push((refined_deg, v));
         }
     }
     cands.sort_by(|a, b| b.1.total_cmp(&a.1));
     let mut peak_bearings_deg: Vec<f32> = Vec::new();
-    for (deg, _) in cands {
-        let df = deg as f32;
+    for (df, _) in cands {
         let too_close = peak_bearings_deg.iter().any(|&p| {
             let d = (p - df).abs();
-            d.min(360.0 - d) < 20.0
+            d.min(360.0 - d) < 18.0
         });
         if !too_close {
             peak_bearings_deg.push(df);
@@ -486,9 +537,365 @@ pub fn compute_uca_music_spectrum(
 
     MusicSpectrum {
         array_pos,
+        num_elements: M,
         spectrum_db,
         peak_bearings_deg,
     }
+}
+
+/// Wrap an angular residual strictly into `[-pi, +pi)`.
+#[inline]
+fn wrap_pi(angle: f64) -> f64 {
+    (angle + PI).rem_euclid(TAU) - PI
+}
+
+/// Convert a 2x2 symmetric SPD covariance matrix into exact 95% confidence ellipse parameters.
+fn cov_2x2_to_ellipse(c_xx: f64, c_xy: f64, c_yy: f64) -> (f64, f64, f64, f64) {
+    const CHI2_2_95: f64 = 5.991_464_547_107_979;
+    let trace = c_xx + c_yy;
+    let diff = c_xx - c_yy;
+    let disc = (diff * diff + 4.0 * c_xy * c_xy).sqrt();
+    let eig_max = (0.5 * (trace + disc)).max(1e-9);
+    let eig_min = (0.5 * (trace - disc)).max(1e-9);
+    let major = (CHI2_2_95 * eig_max).sqrt();
+    let minor = (CHI2_2_95 * eig_min).sqrt();
+    let angle_deg = (0.5 * (2.0 * c_xy).atan2(diff)).to_degrees();
+    let peb = (eig_max + eig_min).sqrt();
+    (major, minor, angle_deg, peb)
+}
+
+/// Solve 2x2 linear system `A x = b`; returns `None` if singular.
+fn solve_2x2(a00: f64, a01: f64, a10: f64, a11: f64, b0: f64, b1: f64) -> Option<[f64; 2]> {
+    let det = a00 * a11 - a01 * a10;
+    if !det.is_finite() || det.abs() < 1e-14 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    Some([(a11 * b0 - a01 * b1) * inv, (-a10 * b0 + a00 * b1) * inv])
+}
+
+/// Multi-Station Passive Direction-Finding (DF) Line-of-Bearing Triangulation (2D).
+///
+/// Solves exact Maximum-Likelihood bearing intersection across `N >= 2` passive DF receivers
+/// (e.g., mobile DF vans or multi-station UCA arrays) using Stansfield linear initialization
+/// followed by damped Gauss–Newton on exact circular angular residuals `wrap_pi(theta - atan2(dy, dx))`,
+/// returning the 2D fix and exact 95% Fisher CRLB confidence ellipse.
+pub fn solve_bearing_triangulation_2d(
+    observations: &[DfBearingObservation],
+) -> Result<PassiveGeoFix2D, CoreError> {
+    if observations.len() < 2 {
+        return Err(CoreError::Render(
+            "multi-station DF triangulation requires at least 2 bearing lines".to_owned(),
+        ));
+    }
+    for obs in observations {
+        if !obs.station_xy_m[0].is_finite()
+            || !obs.station_xy_m[1].is_finite()
+            || !obs.bearing_rad.is_finite()
+            || !obs.sigma_rad.is_finite()
+            || obs.sigma_rad <= 0.0
+        {
+            return Err(CoreError::NonFiniteValue("DfBearingObservation"));
+        }
+    }
+
+    let mut a00 = 0.0_f64;
+    let mut a01 = 0.0_f64;
+    let mut a11 = 0.0_f64;
+    let mut rhs0 = 0.0_f64;
+    let mut rhs1 = 0.0_f64;
+    for obs in observations {
+        let w = 1.0 / (obs.sigma_rad * obs.sigma_rad);
+        let nx = obs.bearing_rad.sin();
+        let ny = -obs.bearing_rad.cos();
+        let c = nx * obs.station_xy_m[0] + ny * obs.station_xy_m[1];
+        a00 += w * nx * nx;
+        a01 += w * nx * ny;
+        a11 += w * ny * ny;
+        rhs0 += w * nx * c;
+        rhs1 += w * ny * c;
+    }
+    let mut p = solve_2x2(a00 + 1e-9, a01, a01, a11 + 1e-9, rhs0, rhs1).ok_or_else(|| {
+        CoreError::Render(
+            "parallel or degenerate DF bearing lines cannot triangulate a unique fix".to_owned(),
+        )
+    })?;
+
+    let mut lambda = 1e-3_f64;
+    let mut iters = 0usize;
+    let mut fisher = [[0.0_f64; 2]; 2];
+    let mut rms_rad = 0.0_f64;
+
+    for iter in 0..32 {
+        iters = iter + 1;
+        let mut h = [[0.0_f64; 2]; 2];
+        let mut g = [0.0_f64; 2];
+        let mut sq_res = 0.0_f64;
+
+        for obs in observations {
+            let dx = p[0] - obs.station_xy_m[0];
+            let dy = p[1] - obs.station_xy_m[1];
+            let r2 = (dx * dx + dy * dy).max(1e-4);
+            let pred = dy.atan2(dx);
+            let res = wrap_pi(obs.bearing_rad - pred);
+            sq_res += res * res;
+
+            let jx = -dy / r2;
+            let jy = dx / r2;
+            let w = 1.0 / (obs.sigma_rad * obs.sigma_rad);
+
+            g[0] += w * jx * res;
+            g[1] += w * jy * res;
+            h[0][0] += w * jx * jx;
+            h[0][1] += w * jx * jy;
+            h[1][0] += w * jy * jx;
+            h[1][1] += w * jy * jy;
+        }
+
+        fisher = h;
+        rms_rad = (sq_res / (observations.len() as f64)).sqrt();
+
+        let Some(step) = solve_2x2(
+            h[0][0] + lambda * h[0][0].max(1e-4),
+            h[0][1],
+            h[1][0],
+            h[1][1] + lambda * h[1][1].max(1e-4),
+            g[0],
+            g[1],
+        ) else {
+            lambda *= 10.0;
+            continue;
+        };
+
+        let cand = [p[0] + step[0], p[1] + step[1]];
+        let cand_cost: f64 = observations
+            .iter()
+            .map(|obs| {
+                let res = wrap_pi(
+                    obs.bearing_rad
+                        - (cand[1] - obs.station_xy_m[1]).atan2(cand[0] - obs.station_xy_m[0]),
+                );
+                (res * res) / (obs.sigma_rad * obs.sigma_rad)
+            })
+            .sum();
+        let cur_cost: f64 = observations
+            .iter()
+            .map(|obs| {
+                let res = wrap_pi(
+                    obs.bearing_rad
+                        - (p[1] - obs.station_xy_m[1]).atan2(p[0] - obs.station_xy_m[0]),
+                );
+                (res * res) / (obs.sigma_rad * obs.sigma_rad)
+            })
+            .sum();
+
+        if cand_cost <= cur_cost {
+            p = cand;
+            lambda = (lambda * 0.4).max(1e-7);
+            if step[0].hypot(step[1]) < 1e-7 {
+                break;
+            }
+        } else {
+            lambda = (lambda * 5.0).min(1e6);
+        }
+    }
+
+    let det = fisher[0][0] * fisher[1][1] - fisher[0][1] * fisher[1][0];
+    if !det.is_finite() || det <= 1e-12 {
+        return Err(CoreError::Render(
+            "singular Fisher matrix for DF bearing geometry (collinear stations & target)"
+                .to_owned(),
+        ));
+    }
+    let inv_det = 1.0 / det;
+    let c_xx = fisher[1][1] * inv_det;
+    let c_yy = fisher[0][0] * inv_det;
+    let c_xy = -fisher[0][1] * inv_det;
+    let (major, minor, angle_deg, peb) = cov_2x2_to_ellipse(c_xx, c_xy, c_yy);
+
+    Ok(PassiveGeoFix2D {
+        est_xy_m: p,
+        ellipse_major_m: major,
+        ellipse_minor_m: minor,
+        ellipse_angle_deg: angle_deg,
+        peb_1sigma_m: peb,
+        rms_residual: rms_rad,
+        iterations: iters,
+    })
+}
+
+/// Passive Hyperbolic Time-Difference-of-Arrival (TDOA) 2D Geolocation.
+///
+/// Given `N >= 4` synchronized passive receiver positions `stations_xy_m` and measured arrival-time
+/// differences `tdoa_ns[k] = t_{k+1} - t_0` (nanoseconds, length `N - 1`) relative to reference
+/// receiver `0`, solves the exact nonlinear hyperbolic intersection via Levenberg–Marquardt using
+/// the exact Sherman–Morrison correlated-reference inverse covariance
+/// `R^{-1} = sigma_d^{-2} (I - (1/N) 1 1^T)` and returns the exact 95% Fisher CRLB ellipse.
+pub fn solve_tdoa_hyperbolic_2d(
+    stations_xy_m: &[[f64; 2]],
+    tdoa_ns: &[f64],
+    sigma_t_ns: f64,
+) -> Result<PassiveGeoFix2D, CoreError> {
+    let n = stations_xy_m.len();
+    if n < 4 || tdoa_ns.len() != n - 1 {
+        return Err(CoreError::Render(
+            "2D passive hyperbolic TDOA requires >= 4 synchronized receivers and N-1 TDOA values"
+                .to_owned(),
+        ));
+    }
+    if !sigma_t_ns.is_finite() || sigma_t_ns <= 0.0 {
+        return Err(CoreError::NonFiniteValue(
+            "solve_tdoa_hyperbolic_2d::sigma_t_ns",
+        ));
+    }
+    for s in stations_xy_m {
+        if !s[0].is_finite() || !s[1].is_finite() {
+            return Err(CoreError::NonFiniteValue(
+                "solve_tdoa_hyperbolic_2d::stations",
+            ));
+        }
+    }
+    for &dt in tdoa_ns {
+        if !dt.is_finite() {
+            return Err(CoreError::NonFiniteValue(
+                "solve_tdoa_hyperbolic_2d::tdoa_ns",
+            ));
+        }
+    }
+
+    let ns_to_m = SPEED_OF_LIGHT_MPS * 1e-9;
+    let obs_dd: Vec<f64> = tdoa_ns.iter().map(|&dt| dt * ns_to_m).collect();
+    let sigma_d = sigma_t_ns * ns_to_m;
+    let inv_sig2 = 1.0 / (sigma_d * sigma_d);
+    let m = n - 1;
+    let inv_n = 1.0 / (n as f64);
+
+    let cx = stations_xy_m.iter().map(|s| s[0]).sum::<f64>() * inv_n;
+    let cy = stations_xy_m.iter().map(|s| s[1]).sum::<f64>() * inv_n;
+    let mut p = [cx, cy];
+
+    let eval_cost = |pt: [f64; 2]| -> f64 {
+        let d0 = (pt[0] - stations_xy_m[0][0])
+            .hypot(pt[1] - stations_xy_m[0][1])
+            .max(1e-4);
+        let mut sum_r = 0.0_f64;
+        let mut sum_r2 = 0.0_f64;
+        for i in 0..m {
+            let di = (pt[0] - stations_xy_m[i + 1][0])
+                .hypot(pt[1] - stations_xy_m[i + 1][1])
+                .max(1e-4);
+            let r = obs_dd[i] - (di - d0);
+            sum_r += r;
+            sum_r2 += r * r;
+        }
+        inv_sig2 * (sum_r2 - inv_n * sum_r * sum_r)
+    };
+
+    let mut cur_cost = eval_cost(p);
+    let mut lambda = 1e-2_f64;
+    let mut iters = 0usize;
+    let mut fisher = [[0.0_f64; 2]; 2];
+    let mut rms_m = 0.0_f64;
+
+    for iter in 0..48 {
+        iters = iter + 1;
+        let dx0 = p[0] - stations_xy_m[0][0];
+        let dy0 = p[1] - stations_xy_m[0][1];
+        let d0 = dx0.hypot(dy0).max(1e-4);
+        let u0x = dx0 / d0;
+        let u0y = dy0 / d0;
+
+        let mut jx = Vec::with_capacity(m);
+        let mut jy = Vec::with_capacity(m);
+        let mut res = Vec::with_capacity(m);
+        let mut sum_jx = 0.0_f64;
+        let mut sum_jy = 0.0_f64;
+        let mut sum_r = 0.0_f64;
+        let mut sq_r = 0.0_f64;
+
+        for i in 0..m {
+            let dxi = p[0] - stations_xy_m[i + 1][0];
+            let dyi = p[1] - stations_xy_m[i + 1][1];
+            let di = dxi.hypot(dyi).max(1e-4);
+            let ji_x = dxi / di - u0x;
+            let ji_y = dyi / di - u0y;
+            let ri = obs_dd[i] - (di - d0);
+            jx.push(ji_x);
+            jy.push(ji_y);
+            res.push(ri);
+            sum_jx += ji_x;
+            sum_jy += ji_y;
+            sum_r += ri;
+            sq_r += ri * ri;
+        }
+        rms_m = (sq_r / (m as f64)).sqrt();
+
+        let mut h00 = 0.0_f64;
+        let mut h01 = 0.0_f64;
+        let mut h11 = 0.0_f64;
+        let mut g0 = 0.0_f64;
+        let mut g1 = 0.0_f64;
+        for i in 0..m {
+            h00 += jx[i] * jx[i];
+            h01 += jx[i] * jy[i];
+            h11 += jy[i] * jy[i];
+            g0 += jx[i] * res[i];
+            g1 += jy[i] * res[i];
+        }
+        h00 = inv_sig2 * (h00 - inv_n * sum_jx * sum_jx);
+        h01 = inv_sig2 * (h01 - inv_n * sum_jx * sum_jy);
+        h11 = inv_sig2 * (h11 - inv_n * sum_jy * sum_jy);
+        g0 = inv_sig2 * (g0 - inv_n * sum_jx * sum_r);
+        g1 = inv_sig2 * (g1 - inv_n * sum_jy * sum_r);
+
+        fisher = [[h00, h01], [h01, h11]];
+        let Some(step) = solve_2x2(
+            h00 + lambda * h00.max(1e-3),
+            h01,
+            h01,
+            h11 + lambda * h11.max(1e-3),
+            g0,
+            g1,
+        ) else {
+            lambda *= 10.0;
+            continue;
+        };
+
+        let cand = [p[0] + step[0], p[1] + step[1]];
+        let next_cost = eval_cost(cand);
+        if next_cost <= cur_cost {
+            p = cand;
+            cur_cost = next_cost;
+            lambda = (lambda * 0.35).max(1e-7);
+            if step[0].hypot(step[1]) < 1e-7 {
+                break;
+            }
+        } else {
+            lambda = (lambda * 5.0).min(1e6);
+        }
+    }
+
+    let det = fisher[0][0] * fisher[1][1] - fisher[0][1] * fisher[1][0];
+    if !det.is_finite() || det <= 1e-12 {
+        return Err(CoreError::Render(
+            "singular Fisher matrix for TDOA receiver geometry".to_owned(),
+        ));
+    }
+    let inv_det = 1.0 / det;
+    let c_xx = fisher[1][1] * inv_det;
+    let c_yy = fisher[0][0] * inv_det;
+    let c_xy = -fisher[0][1] * inv_det;
+    let (major, minor, angle_deg, peb) = cov_2x2_to_ellipse(c_xx, c_xy, c_yy);
+
+    Ok(PassiveGeoFix2D {
+        est_xy_m: p,
+        ellipse_major_m: major,
+        ellipse_minor_m: minor,
+        ellipse_angle_deg: angle_deg,
+        peb_1sigma_m: peb,
+        rms_residual: rms_m,
+        iterations: iters,
+    })
 }
 
 fn solve_3x3(a: [[f64; 3]; 3], b: [f64; 3]) -> [f64; 3] {
@@ -571,12 +978,12 @@ fn jacobi_sym_3x3(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
     ([a[0][0], a[1][1], a[2][2]], v)
 }
 
-fn jacobi_sym_8x8(mut a: [[f64; 8]; 8]) -> ([f64; 8], [[f64; 8]; 8]) {
-    let mut v = [[0.0_f64; 8]; 8];
+fn jacobi_sym_10x10(mut a: [[f64; 10]; 10]) -> ([f64; 10], [[f64; 10]; 10]) {
+    let mut v = [[0.0_f64; 10]; 10];
     for (i, row) in v.iter_mut().enumerate() {
         row[i] = 1.0;
     }
-    for _ in 0..80 {
+    for _ in 0..120 {
         let mut p = 0;
         let mut q = 1;
         let mut max_off = 0.0_f64;
@@ -607,7 +1014,7 @@ fn jacobi_sym_8x8(mut a: [[f64; 8]; 8]) -> ([f64; 8], [[f64; 8]; 8]) {
         a[q][q] = aqq + t * apq;
         a[p][q] = 0.0;
         a[q][p] = 0.0;
-        for r in 0..8 {
+        for r in 0..10 {
             if r != p && r != q {
                 let arp = a[r][p];
                 let arq = a[r][q];
@@ -622,7 +1029,7 @@ fn jacobi_sym_8x8(mut a: [[f64; 8]; 8]) -> ([f64; 8], [[f64; 8]; 8]) {
             v[r][q] = s * vrp + c * vrq;
         }
     }
-    let mut evals = [0.0_f64; 8];
+    let mut evals = [0.0_f64; 10];
     for (i, slot) in evals.iter_mut().enumerate() {
         *slot = a[i][i];
     }
@@ -632,11 +1039,17 @@ fn jacobi_sym_8x8(mut a: [[f64; 8]; 8]) -> ([f64; 8], [[f64; 8]; 8]) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::run_canonical_localization;
+    use super::{
+        DfBearingObservation, compute_uca_music_spectrum, run_canonical_localization,
+        solve_bearing_triangulation_2d, solve_tdoa_hyperbolic_2d,
+    };
+    use crate::holography::SPEED_OF_LIGHT_MPS;
+    use crate::render3d::Vec3;
 
     #[test]
-    fn ftm_3d_multilateration_and_uca_music_recover_emitters_and_bearings() {
+    fn ftm_3d_multilateration_and_5_el_krakensdr_uca_music_recover_emitters() {
         let frame = run_canonical_localization(0.0, 0.14).unwrap();
+        assert_eq!(frame.music.num_elements, 5);
         assert_eq!(frame.emitters.len(), 3);
         for em in &frame.emitters {
             let err = em.true_error_m.unwrap();
@@ -649,7 +1062,6 @@ mod tests {
                 assert!(r.is_finite() && r > 0.10 && r < 1.50);
             }
         }
-        // MUSIC must recover both strongest bearings accurately (within 5 deg)
         assert_eq!(frame.music.peak_bearings_deg.len(), 2);
         for em in frame.emitters.iter().take(2) {
             let best_ang_err = frame
@@ -662,10 +1074,66 @@ mod tests {
                 })
                 .fold(f32::INFINITY, f32::min);
             assert!(
-                best_ang_err < 6.0,
-                "MUSIC AoA bearing error {best_ang_err:.2} deg too large for {}",
+                best_ang_err < 5.0,
+                "5-el UCA MUSIC AoA bearing error {best_ang_err:.2} deg too large for {}",
                 em.label
             );
         }
+
+        // Verify odd M=5 eliminates the classic M=4 rank-1 ambiguity at 12.33 deg!
+        let amb = compute_uca_music_spectrum(Vec3::ZERO, &[12.33_f64.to_radians()], 20.0, 0x5555);
+        assert_eq!(amb.peak_bearings_deg.len(), 1);
+        let d = (amb.peak_bearings_deg[0] - 12.33).abs();
+        assert!(
+            d.min(360.0 - d) < 1.5,
+            "got peak {:?}",
+            amb.peak_bearings_deg
+        );
+    }
+
+    #[test]
+    fn multi_station_df_triangulation_and_passive_hyperbolic_tdoa_recover_tx_and_crlb() {
+        // 1. Multi-Station DF Line-of-Bearing triangulation (3 passive DF vans around a 200 m block)
+        let true_tx = [35.0_f64, 48.0_f64];
+        let stations = [[-80.0, -40.0], [110.0, -35.0], [-25.0, 125.0]];
+        let bearing_errs_deg = [0.8_f64, -1.1_f64, 0.6_f64];
+        let sigma_rad = 1.5_f64.to_radians();
+        let obs: Vec<DfBearingObservation> = stations
+            .iter()
+            .zip(bearing_errs_deg)
+            .map(|(&st, e_deg)| {
+                let true_ang = (true_tx[1] - st[1]).atan2(true_tx[0] - st[0]);
+                DfBearingObservation {
+                    station_xy_m: st,
+                    bearing_rad: true_ang + e_deg.to_radians(),
+                    sigma_rad,
+                }
+            })
+            .collect();
+        let df_fix = solve_bearing_triangulation_2d(&obs).unwrap();
+        let df_err = (df_fix.est_xy_m[0] - true_tx[0]).hypot(df_fix.est_xy_m[1] - true_tx[1]);
+        assert!(df_err < 3.5, "DF triangulation err={df_err:.2} m");
+        assert!(
+            df_fix.ellipse_major_m > df_err,
+            "95% DF Fisher ellipse ({:.2} m) should enclose error ({df_err:.2} m)",
+            df_fix.ellipse_major_m
+        );
+
+        // 2. 4-Station Synchronized Passive Hyperbolic TDOA Geolocation inside a 20x20 m courtyard
+        let rx_net = [[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0]];
+        let tx_tdoa = [2.4_f64, -1.8_f64];
+        let d0 = (tx_tdoa[0] - rx_net[0][0]).hypot(tx_tdoa[1] - rx_net[0][1]);
+        let m_to_ns = 1e9 / SPEED_OF_LIGHT_MPS;
+        let jitter_ns = [0.35_f64, -0.45_f64, 0.25_f64];
+        let tdoa_ns: Vec<f64> = (1..4)
+            .map(|i| {
+                let di = (tx_tdoa[0] - rx_net[i][0]).hypot(tx_tdoa[1] - rx_net[i][1]);
+                (di - d0) * m_to_ns + jitter_ns[i - 1]
+            })
+            .collect();
+        let tdoa_fix = solve_tdoa_hyperbolic_2d(&rx_net, &tdoa_ns, 0.6).unwrap();
+        let tdoa_err = (tdoa_fix.est_xy_m[0] - tx_tdoa[0]).hypot(tdoa_fix.est_xy_m[1] - tx_tdoa[1]);
+        assert!(tdoa_err < 0.35, "TDOA hyperbolic err={tdoa_err:.3} m");
+        assert!(tdoa_fix.ellipse_major_m > tdoa_err);
     }
 }

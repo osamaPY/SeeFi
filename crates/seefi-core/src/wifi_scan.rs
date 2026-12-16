@@ -14,7 +14,9 @@
 use std::process::Command;
 
 use crate::error::CoreError;
+use crate::palette::{PaletteKind, PaletteLut, Rgb8, tokens};
 use crate::provenance::SourceKind;
+use crate::render::FrameBuffer;
 use crate::sha256::sha256_hex;
 use crate::spectrum::{BinSample, SpectrumTimeline, SweepRow};
 use crate::units::{
@@ -765,6 +767,394 @@ pub fn solve_walkaround_rss_2d(
     })
 }
 
+/// Walk-around log-distance RSSI localization with **Gudmundson correlated-shadowing covariance**
+/// $C_{ij} = \sigma_s^2 \exp(-\|\mathbf{x}_i - \mathbf{x}_j\| / d_{\text{corr}}) + \sigma_m^2 \delta_{ij}$
+/// (Monograph #15 §4.5, Table 4.4).
+///
+/// Unlike naive i.i.d. solvers whose 95% ellipse falsely collapses to zero if a user takes many
+/// closely spaced measurements in one spot, Gudmundson correlated Fisher information
+/// $\mathbf{F} = \mathbf{J}^T \mathbf{C}^{-1} \mathbf{J}$ saturates honestly at the true
+/// spatially correlated shadowing floor!
+pub fn solve_walkaround_rss_correlated_2d(
+    stops: &[WalkaroundMeasurement],
+    path_loss_n: f32,
+    sigma_shadow_db: f32,
+    sigma_meas_db: f32,
+    d_corr_m: f32,
+) -> Result<WalkaroundLocalization, CoreError> {
+    if !sigma_shadow_db.is_finite()
+        || !sigma_meas_db.is_finite()
+        || !d_corr_m.is_finite()
+        || sigma_shadow_db <= 0.0
+        || sigma_meas_db < 0.0
+        || d_corr_m <= 0.0
+    {
+        return Err(CoreError::NonFiniteValue(
+            "solve_walkaround_rss_correlated_2d",
+        ));
+    }
+    let total_sigma = (sigma_shadow_db * sigma_shadow_db + sigma_meas_db * sigma_meas_db).sqrt();
+    let mut base = solve_walkaround_rss_2d(stops, path_loss_n, total_sigma)?;
+
+    let m = stops.len();
+    if m > 512 {
+        return Err(CoreError::Render(
+            "correlated walk-around solver supports up to 512 stops".to_owned(),
+        ));
+    }
+
+    // Build M x M Gudmundson SPD covariance matrix C_ij = sig_s^2 * exp(-d_ij / d_corr) + sig_m^2 * I
+    let s2 = f64::from(sigma_shadow_db).powi(2);
+    let m2 = f64::from(sigma_meas_db).powi(2).max(0.04);
+    let dc = f64::from(d_corr_m);
+    let mut l_mat = vec![0.0_f64; m * m];
+    for i in 0..m {
+        for j in 0..=i {
+            let d = (f64::from(stops[i].x_m) - f64::from(stops[j].x_m))
+                .hypot(f64::from(stops[i].y_m) - f64::from(stops[j].y_m));
+            let c_ij = s2 * (-d / dc).exp() + if i == j { m2 } else { 0.0 };
+            let mut sum = c_ij;
+            for k in 0..j {
+                sum -= l_mat[i * m + k] * l_mat[j * m + k];
+            }
+            if i == j {
+                if !sum.is_finite() || sum <= 1e-12 {
+                    return Err(CoreError::Render(
+                        "Gudmundson shadowing covariance failed Cholesky check".to_owned(),
+                    ));
+                }
+                l_mat[i * m + j] = sum.sqrt();
+            } else {
+                l_mat[i * m + j] = sum / l_mat[j * m + j];
+            }
+        }
+    }
+
+    // Solve L * W = J (M x 3) so F_corr = J^T C^{-1} J = W^T W
+    let k_log = 10.0 * f64::from(path_loss_n) / core::f64::consts::LN_10;
+    let mut w_mat = vec![[0.0_f64; 3]; m];
+    for i in 0..m {
+        let dx = f64::from(base.est_x_m - stops[i].x_m);
+        let dy = f64::from(base.est_y_m - stops[i].y_m);
+        let d2 = (dx * dx + dy * dy).max(0.0625);
+        let j_row = [-k_log * dx / d2, -k_log * dy / d2, 1.0];
+        for col in 0..3 {
+            let mut sum = j_row[col];
+            for k in 0..i {
+                sum -= l_mat[i * m + k] * w_mat[k][col];
+            }
+            w_mat[i][col] = sum / l_mat[i * m + i];
+        }
+    }
+
+    let mut f_corr = [[0.0_f64; 3]; 3];
+    for row in &w_mat {
+        for r in 0..3 {
+            for c in 0..3 {
+                f_corr[r][c] += row[r] * row[c];
+            }
+        }
+    }
+    f_corr[0][0] += 1e-4;
+    f_corr[1][1] += 1e-4;
+    f_corr[2][2] += 1e-6;
+
+    let inv = invert_3x3(f_corr).ok_or_else(|| {
+        CoreError::Render("singular Gudmundson correlated Fisher matrix".to_owned())
+    })?;
+    let c_xx = inv[0][0].max(1e-4);
+    let c_yy = inv[1][1].max(1e-4);
+    let c_xy = inv[0][1];
+
+    let trace = c_xx + c_yy;
+    let diff = c_xx - c_yy;
+    let disc = (diff * diff + 4.0 * c_xy * c_xy).sqrt();
+    let eig_max = (0.5 * (trace + disc)).max(1e-4);
+    let eig_min = (0.5 * (trace - disc)).max(1e-4);
+    const CHI2_2_95: f64 = 5.991_464_5;
+    base.ellipse_major_m = (eig_max * CHI2_2_95).sqrt().clamp(0.10, 25.0) as f32;
+    base.ellipse_minor_m = (eig_min * CHI2_2_95).sqrt().clamp(0.08, 25.0) as f32;
+    base.ellipse_angle_deg = (0.5 * (2.0 * c_xy).atan2(diff)).to_degrees() as f32;
+    Ok(base)
+}
+
+/// Parse a walk-around RSSI survey CSV (`x_m,y_m,rssi_dbm`) skipping `#` comments and header rows.
+pub fn parse_walkaround_csv(csv_text: &str) -> Result<Vec<WalkaroundMeasurement>, CoreError> {
+    let mut out = Vec::new();
+    for (line_idx, raw) in csv_text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+        if parts.len() < 3 {
+            return Err(CoreError::Format(format!(
+                "walk-around CSV line {} requires 3 columns (x_m,y_m,rssi_dbm)",
+                line_idx + 1
+            )));
+        }
+        // Tolerate an optional header row on the first non-comment line
+        if out.is_empty() && parts[0].eq_ignore_ascii_case("x_m") {
+            continue;
+        }
+        let x_m = parts[0]
+            .parse::<f32>()
+            .map_err(|_| CoreError::Format(format!("invalid x_m on CSV line {}", line_idx + 1)))?;
+        let y_m = parts[1]
+            .parse::<f32>()
+            .map_err(|_| CoreError::Format(format!("invalid y_m on CSV line {}", line_idx + 1)))?;
+        let rssi_dbm = parts[2].parse::<f32>().map_err(|_| {
+            CoreError::Format(format!("invalid rssi_dbm on CSV line {}", line_idx + 1))
+        })?;
+        if !x_m.is_finite() || !y_m.is_finite() || !rssi_dbm.is_finite() {
+            return Err(CoreError::NonFiniteValue("parse_walkaround_csv"));
+        }
+        out.push(WalkaroundMeasurement { x_m, y_m, rssi_dbm });
+    }
+    if out.len() < 4 {
+        return Err(CoreError::Format(format!(
+            "walk-around CSV must contain at least 4 valid stops (got {})",
+            out.len()
+        )));
+    }
+    Ok(out)
+}
+
+/// Render a dark-studio 2D walk-around RSSI localization floorplan with exact 95% Fisher ellipse.
+pub fn render_walkaround_floorplan(
+    stops: &[WalkaroundMeasurement],
+    loc: &WalkaroundLocalization,
+    d_corr_m: f32,
+    width: u32,
+    height: u32,
+    palette: PaletteKind,
+) -> Result<FrameBuffer, CoreError> {
+    if width < 480 || height < 360 {
+        return Err(CoreError::Render(
+            "walk-around floorplan viewport must be at least 480x360 pixels".to_owned(),
+        ));
+    }
+    let mut fb = FrameBuffer::new(width, height, tokens::CHASSIS);
+    let lut = PaletteLut::cached(palette);
+    let accent = match palette {
+        PaletteKind::RadioLight => tokens::AMBER_ACCENT,
+        PaletteKind::Mono => tokens::TEXT_PRIMARY,
+    };
+    let cyan = match palette {
+        PaletteKind::RadioLight => Rgb8::new(0x46, 0xC8, 0xE2),
+        PaletteKind::Mono => Rgb8::new(0xC8, 0xC8, 0xC8),
+    };
+    let grid_col = Rgb8::new(0x23, 0x2D, 0x3B);
+    let border_col = Rgb8::new(0x36, 0x45, 0x5A);
+
+    // Header chrome bar
+    fb.fill_rect(0, 0, width as i32, 38, tokens::BAR_BG);
+    fb.hline(0, width as i32 - 1, 38, border_col);
+    fb.draw_text_aa(
+        14.0,
+        12.5,
+        "SEEFI WALK-AROUND RSSI LOCALIZER",
+        11.0,
+        1.25,
+        tokens::TEXT_PRIMARY,
+        0.98,
+    );
+    fb.draw_text_aa(
+        332.0,
+        13.5,
+        &format!(
+            "STOPS {} · EST ({:.2}, {:.2}) m · 95% ELLIPSE {:.2}x{:.2} m · d_corr={:.1} m · RMS {:.2} dB",
+            loc.num_stops,
+            loc.est_x_m,
+            loc.est_y_m,
+            loc.ellipse_major_m,
+            loc.ellipse_minor_m,
+            d_corr_m,
+            loc.residual_rms_db,
+        ),
+        9.4,
+        1.1,
+        tokens::TEXT_MUTED,
+        0.95,
+    );
+
+    // Compute world bounding box covering all stops + 95% ellipse with margin
+    let mut min_x = loc.est_x_m - loc.ellipse_major_m;
+    let mut max_x = loc.est_x_m + loc.ellipse_major_m;
+    let mut min_y = loc.est_y_m - loc.ellipse_major_m;
+    let mut max_y = loc.est_y_m + loc.ellipse_major_m;
+    let mut min_rssi = f32::INFINITY;
+    let mut max_rssi = f32::NEG_INFINITY;
+    for s in stops {
+        min_x = min_x.min(s.x_m);
+        max_x = max_x.max(s.x_m);
+        min_y = min_y.min(s.y_m);
+        max_y = max_y.max(s.y_m);
+        min_rssi = min_rssi.min(s.rssi_dbm);
+        max_rssi = max_rssi.max(s.rssi_dbm);
+    }
+    let pad = ((max_x - min_x).max(max_y - min_y) * 0.16).max(0.8);
+    min_x -= pad;
+    max_x += pad;
+    min_y -= pad;
+    max_y += pad;
+
+    let plot_x = 58_i32;
+    let plot_y = 54_i32;
+    let plot_w = (width as i32) - 108;
+    let plot_h = (height as i32) - 96;
+    fb.fill_rect(plot_x, plot_y, plot_w, plot_h, Rgb8::new(0x0B, 0x0F, 0x16));
+    fb.stroke_rect(plot_x - 1, plot_y - 1, plot_w + 2, plot_h + 2, border_col);
+
+    // Equal-aspect mapping (1 meter X == 1 meter Y so confidence ellipses are geometrically exact!)
+    let span_x = (max_x - min_x).max(1.0);
+    let span_y = (max_y - min_y).max(1.0);
+    let scale = ((plot_w as f32) / span_x).min((plot_h as f32) / span_y);
+    let mid_wx = 0.5 * (min_x + max_x);
+    let mid_wy = 0.5 * (min_y + max_y);
+    let mid_px = (plot_x as f32) + 0.5 * (plot_w as f32);
+    let mid_py = (plot_y as f32) + 0.5 * (plot_h as f32);
+
+    let to_px = |wx: f32, wy: f32| -> (i32, i32) {
+        let px = (mid_px + (wx - mid_wx) * scale).round() as i32;
+        let py = (mid_py - (wy - mid_wy) * scale).round() as i32;
+        (px, py)
+    };
+
+    // 1-meter Cartesian grid lines
+    let gx0 = min_x.floor() as i32;
+    let gx1 = max_x.ceil() as i32;
+    for gx in gx0..=gx1 {
+        let (px, _) = to_px(gx as f32, mid_wy);
+        if px > plot_x && px < plot_x + plot_w {
+            fb.vline(px, plot_y, plot_y + plot_h - 1, grid_col);
+            fb.draw_text_aa(
+                (px - 8) as f32,
+                (plot_y + plot_h + 6) as f32,
+                &format!("{gx}m"),
+                8.5,
+                1.0,
+                tokens::TEXT_MUTED,
+                0.85,
+            );
+        }
+    }
+    let gy0 = min_y.floor() as i32;
+    let gy1 = max_y.ceil() as i32;
+    for gy in gy0..=gy1 {
+        let (_, py) = to_px(mid_wx, gy as f32);
+        if py > plot_y && py < plot_y + plot_h {
+            fb.hline(plot_x, plot_x + plot_w - 1, py, grid_col);
+            fb.draw_text_aa(
+                14.0,
+                (py - 4) as f32,
+                &format!("{gy}m"),
+                8.5,
+                1.0,
+                tokens::TEXT_MUTED,
+                0.85,
+            );
+        }
+    }
+
+    // Draw walk-around path polyline + RSSI-colored survey stop discs
+    let rssi_span = (max_rssi - min_rssi).max(4.0);
+    for w in stops.windows(2) {
+        let (x0, y0) = to_px(w[0].x_m, w[0].y_m);
+        let (x1, y1) = to_px(w[1].x_m, w[1].y_m);
+        draw_line_2d(&mut fb, x0, y0, x1, y1, Rgb8::new(0x3B, 0x52, 0x6E));
+    }
+    for s in stops {
+        let (px, py) = to_px(s.x_m, s.y_m);
+        let v = ((s.rssi_dbm - min_rssi) / rssi_span).clamp(0.15, 1.0);
+        let c = lut.sample(v);
+        draw_filled_disc(&mut fb, px, py, 5, c);
+        fb.stroke_rect(px - 6, py - 6, 13, 13, border_col);
+    }
+
+    // Draw exact rotated 95% Gudmundson correlated Fisher confidence ellipse
+    let ang = loc.ellipse_angle_deg.to_radians();
+    let (sa, ca) = ang.sin_cos();
+    let segs = 96usize;
+    for k in 0..segs {
+        let t0 = core::f32::consts::TAU * (k as f32) / (segs as f32);
+        let t1 = core::f32::consts::TAU * ((k + 1) as f32) / (segs as f32);
+        let lx0 = loc.ellipse_major_m * t0.cos();
+        let ly0 = loc.ellipse_minor_m * t0.sin();
+        let lx1 = loc.ellipse_major_m * t1.cos();
+        let ly1 = loc.ellipse_minor_m * t1.sin();
+        let wx0 = loc.est_x_m + lx0 * ca - ly0 * sa;
+        let wy0 = loc.est_y_m + lx0 * sa + ly0 * ca;
+        let wx1 = loc.est_x_m + lx1 * ca - ly1 * sa;
+        let wy1 = loc.est_y_m + lx1 * sa + ly1 * ca;
+        let (x0, y0) = to_px(wx0, wy0);
+        let (x1, y1) = to_px(wx1, wy1);
+        draw_line_2d(&mut fb, x0, y0, x1, y1, cyan);
+    }
+
+    // Estimated behind-wall emitter beacon crosshair
+    let (ex, ey) = to_px(loc.est_x_m, loc.est_y_m);
+    draw_filled_disc(&mut fb, ex, ey, 6, accent);
+    fb.hline(ex - 12, ex + 12, ey, accent);
+    fb.vline(ex, ey - 12, ey + 12, accent);
+    fb.draw_text_aa(
+        (ex + 12) as f32,
+        (ey - 10) as f32,
+        &format!("EST EMITTER ({:.2}, {:.2}) m", loc.est_x_m, loc.est_y_m),
+        9.2,
+        1.15,
+        accent,
+        0.96,
+    );
+
+    // Footer honesty disclaimer
+    fb.draw_text_aa(
+        14.0,
+        (height as f32) - 18.0,
+        "GUDMUNDSON CORRELATED-SHADOWING FISHER CRLB · UNCALIBRATED OS RSSI · ACTIVE EMITTERS ONLY",
+        8.4,
+        1.05,
+        tokens::TEXT_MUTED,
+        0.88,
+    );
+
+    Ok(fb)
+}
+
+fn draw_filled_disc(fb: &mut FrameBuffer, cx: i32, cy: i32, r: i32, col: Rgb8) {
+    let r2 = r * r;
+    for dy in -r..=r {
+        for dx in -r..=r {
+            if dx * dx + dy * dy <= r2 {
+                fb.set_px(cx + dx, cy + dy, col);
+            }
+        }
+    }
+}
+
+fn draw_line_2d(fb: &mut FrameBuffer, mut x0: i32, mut y0: i32, x1: i32, y1: i32, col: Rgb8) {
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    loop {
+        fb.set_px(x0, y0, col);
+        if x0 == x1 && y0 == y1 {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
 /// Run the full offline OS Wi-Fi scanner + privacy scrub + walk-around localization verification.
 pub fn verify_wifi_scan_suite() -> Result<WifiScanVerifyReport, CoreError> {
     let salt = 0x5EEF_CAFE_0015_u64;
@@ -982,5 +1372,43 @@ mod tests {
         assert!(rep.walkaround_err_m < 0.35, "err={}", rep.walkaround_err_m);
         assert!(rep.walkaround_crlb_major_m > rep.walkaround_err_m);
         assert_eq!(rep.timeline_sweeps, 12);
+
+        // Verify CSV parser, 2D floorplan renderer, and Gudmundson correlated-shadowing honesty:
+        // taking 5 repeated scans at each of 6 waypoints (30 total rows) causes naive i.i.d. CRLB
+        // to collapse falsely by ~sqrt(5), whereas Gudmundson correlated shadowing stays honestly large!
+        let mut dense_csv =
+            String::from("# repeated-waypoint walkaround survey\nx_m,y_m,rssi_dbm\n");
+        let (tx, ty) = (1.1_f32, 1.5_f32);
+        let waypoints = [
+            (-2.0_f32, -1.6_f32),
+            (0.0, -1.7),
+            (2.1, -1.4),
+            (-1.8, 0.2),
+            (0.2, 0.4),
+            (2.2, 0.6),
+        ];
+        for &(wx, wy) in &waypoints {
+            for rep in 0..5 {
+                let sx = wx + 0.015 * (rep as f32);
+                let sy = wy - 0.01 * (rep as f32);
+                let d = (sx - tx).hypot(sy - ty).max(0.25);
+                let rssi = -36.0 - 30.0 * d.log10();
+                dense_csv.push_str(&format!("{sx:.3},{sy:.3},{rssi:.2}\n"));
+            }
+        }
+        let stops = parse_walkaround_csv(&dense_csv).unwrap();
+        assert_eq!(stops.len(), 30);
+        let iid = solve_walkaround_rss_2d(&stops, 3.0, 2.5).unwrap();
+        let corr = solve_walkaround_rss_correlated_2d(&stops, 3.0, 2.5, 0.5, 1.5).unwrap();
+        assert!(
+            corr.ellipse_major_m > iid.ellipse_major_m * 1.6,
+            "repeated-waypoint Gudmundson ellipse ({:.2} m) must strongly exceed naive i.i.d. ({:.2} m)",
+            corr.ellipse_major_m,
+            iid.ellipse_major_m
+        );
+        let fb = render_walkaround_floorplan(&stops, &corr, 1.5, 800, 600, PaletteKind::RadioLight)
+            .unwrap();
+        let png = fb.to_png_bytes();
+        assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
     }
 }

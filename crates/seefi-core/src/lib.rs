@@ -41,6 +41,7 @@ pub mod scene_terrain;
 pub mod sha256;
 pub mod spectrum;
 pub mod summary;
+pub mod tracker;
 pub mod units;
 pub mod wifi_scan;
 
