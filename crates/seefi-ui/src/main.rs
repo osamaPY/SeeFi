@@ -5,11 +5,14 @@
 //! - Key `1`: 2D Studio Spectrum + Waterfall (Track 1)
 //! - Key `2`: 3D Topographic Spectral Landscape (Frequency x Time x Power)
 //! - Key `3`: 3D Through-Wall Radio Tomographic Imaging (12-node Tikhonov-MAP solver)
-//! - Key `4`: 3D Emitter Localization (802.11mc FTM multilateration + 4-antenna MUSIC AoA)
+//! - Key `4`: 3D Emitter Localization (802.11mc FTM multilateration + 5-antenna KrakenSDR UCA MUSIC)
 //! - Key `5`: 3D Fresnel-Zone & Multipath Electromagnetic Wavefield
+//! - Key `6`: 3D Wi-Fi Holography & Synthetic Aperture Backprojection (ASM)
+//! - Key `7`: 3D Passive Bistatic Wi-Fi Radar, ECA Clutter Cancel, CLEAN & Micro-Doppler STFT
 //!
-//! Mouse-drag to orbit 360 deg in 3D, scroll to zoom, `SPACE` to freeze/animate, `M` for Mono,
-//! `S` to save bit-exact PNG still. No GPU shaders, no Electron, no Qt, and `#![forbid(unsafe_code)]`.
+//! Mouse-drag to orbit 360 deg in 3D, `T` for turntable orbit, scroll to zoom, `SPACE` to
+//! freeze/animate, `M` for Mono, `S` to save bit-exact PNG still. No GPU shaders, no Electron,
+//! no Qt, and `#![forbid(unsafe_code)]`.
 
 #![forbid(unsafe_code)]
 
@@ -27,23 +30,30 @@ use std::time::{Duration, Instant};
 use seefi_core::fixture::generate_canonical_v1;
 use seefi_core::fresnel::FresnelLinkModel;
 use seefi_core::holography::{
-    AxialFocusSlice, PlanarHologram, reconstruct_asm_2d, run_canonical_holography,
+    AxialFocusSlice, HologramReconstruction, PlanarHologram, reconstruct_asm_2d,
+    run_canonical_holography,
 };
 use seefi_core::live_hackrf::{HackRfSweepArgs, LiveEvent, LiveSessionOptions, LiveSweepSession};
-use seefi_core::localize::run_canonical_localization;
+use seefi_core::localize::{EmitterLocalizationFrame, run_canonical_localization};
 use seefi_core::palette::PaletteKind;
 use seefi_core::provenance::{DetectorMode, GainConfig, SourceKind};
+use seefi_core::radar::{
+    CafDisplayStage, PassiveRadarFrame, RadarFixtureKind, run_canonical_passive_radar,
+};
 use seefi_core::render::{
     FrameBuffer, RenderConfig, ScaleBounds, benchmark_render_latency, plot_x_bounds,
     render_instrument,
 };
-use seefi_core::render3d::{OrbitCamera, draw_mode_dock, draw_universal_help_overlay};
+use seefi_core::render3d::{
+    OrbitCamera, draw_hud_toast, draw_mode_dock, draw_universal_help_overlay,
+};
 use seefi_core::replay::read_paired_replay;
 use seefi_core::rti::{RtiReconstruction, RtiRoomGeometry, RtiSolver, canonical_rti_scatterers};
 use seefi_core::rti_ingest::{RtiMeshTracker, parse_room_topology_json, parse_rti_mesh_line};
 use seefi_core::scene_fresnel::{Fresnel3DConfig, render_fresnel_3d};
 use seefi_core::scene_holography::{Holography3DConfig, render_holography_3d};
 use seefi_core::scene_localize::{Localize3DConfig, render_emitters_3d};
+use seefi_core::scene_radar::{Radar3DConfig, render_radar_3d};
 use seefi_core::scene_rti::{Rti3DConfig, render_rti_3d};
 use seefi_core::scene_terrain::{Terrain3DConfig, render_terrain_3d};
 use seefi_core::sha256::sha256_hex;
@@ -70,6 +80,7 @@ enum ViewMode {
     Emitters3D,
     Fresnel3D,
     Holography3D,
+    Radar3D,
 }
 
 impl ViewMode {
@@ -81,9 +92,22 @@ impl ViewMode {
             "emitters" | "localize" => Ok(Self::Emitters3D),
             "fresnel" => Ok(Self::Fresnel3D),
             "holography" | "holo" => Ok(Self::Holography3D),
+            "radar" | "passive-radar" => Ok(Self::Radar3D),
             other => Err(format!(
-                "unknown --mode '{other}' (expected spectrum, terrain, rti, emitters, fresnel, or holography)"
+                "unknown --mode '{other}' (expected spectrum, terrain, rti, emitters, fresnel, holography, or radar)"
             )),
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Spectrum2D => "MODE 1 · 2D SPECTRUM",
+            Self::Terrain3D => "MODE 2 · 3D TERRAIN",
+            Self::Rti3D => "MODE 3 · 3D THROUGH-WALL RTI",
+            Self::Emitters3D => "MODE 4 · 3D EMITTER LOCALIZATION",
+            Self::Fresnel3D => "MODE 5 · 3D FRESNEL WAVEFIELD",
+            Self::Holography3D => "MODE 6 · 3D WI-FI HOLOGRAPHY",
+            Self::Radar3D => "MODE 7 · 3D PASSIVE BISTATIC RADAR",
         }
     }
 
@@ -95,6 +119,7 @@ impl ViewMode {
             Self::Emitters3D => 3,
             Self::Fresnel3D => 4,
             Self::Holography3D => 5,
+            Self::Radar3D => 6,
         }
     }
 
@@ -106,6 +131,7 @@ impl ViewMode {
             3 => Some(Self::Emitters3D),
             4 => Some(Self::Fresnel3D),
             5 => Some(Self::Holography3D),
+            6 => Some(Self::Radar3D),
             _ => None,
         }
     }
@@ -151,6 +177,13 @@ impl ViewMode {
                 pitch_deg: 21.0,
                 fov_y_deg: 37.0,
             },
+            Self::Radar3D => OrbitCamera {
+                target: seefi_core::render3d::Vec3::new(0.45, 0.05, 0.92),
+                distance: 10.6,
+                yaw_deg: -38.0,
+                pitch_deg: 27.0,
+                fov_y_deg: 37.0,
+            },
         }
     }
 }
@@ -158,13 +191,21 @@ impl ViewMode {
 struct InstrumentApp {
     mode: ViewMode,
     camera: OrbitCamera,
+    turntable_orbit: bool,
     dragging_orbit: bool,
     last_cursor_xy: Option<(f64, f64)>,
     cursor_xy: (f64, f64),
-    dock_rects: [(i32, i32, i32, i32); 6],
+    dock_rects: [(i32, i32, i32, i32); 7],
     show_help: bool,
+    toast: Option<(String, Instant)>,
     holo_cache: Option<(PlanarHologram, AxialFocusSlice)>,
     holo_focus_m: f32,
+    cached_holo_recon: Option<(i32, HologramReconstruction)>,
+    cached_rti_synth: Option<(i32, RtiReconstruction)>,
+    cached_emitters: Option<(i32, EmitterLocalizationFrame)>,
+    radar_fixture: RadarFixtureKind,
+    radar_caf_stage: CafDisplayStage,
+    cached_radar: Option<(i32, RadarFixtureKind, PassiveRadarFrame)>,
     anim_time_sec: f32,
     rti_solver: Option<RtiSolver>,
     live_rti_active: bool,
@@ -223,13 +264,21 @@ impl InstrumentApp {
         Ok(Self {
             mode: initial_mode,
             camera: initial_mode.default_camera(),
+            turntable_orbit: false,
             dragging_orbit: false,
             last_cursor_xy: None,
             cursor_xy: (0.0, 0.0),
-            dock_rects: [(0, 0, 0, 0); 6],
+            dock_rects: [(0, 0, 0, 0); 7],
             show_help: false,
+            toast: None,
             holo_cache: run_canonical_holography(2.00).ok().map(|(h, _, a)| (h, a)),
             holo_focus_m: 2.00,
+            cached_holo_recon: None,
+            cached_rti_synth: None,
+            cached_emitters: None,
+            radar_fixture: RadarFixtureKind::TwinBladeRotor,
+            radar_caf_stage: CafDisplayStage::PostClean,
+            cached_radar: None,
             anim_time_sec: 0.0,
             rti_solver: RtiSolver::build_default(RtiRoomGeometry::default()).ok(),
             live_rti_active: false,
@@ -276,13 +325,21 @@ impl InstrumentApp {
         Ok(Self {
             mode: initial_mode,
             camera: initial_mode.default_camera(),
+            turntable_orbit: false,
             dragging_orbit: false,
             last_cursor_xy: None,
             cursor_xy: (0.0, 0.0),
-            dock_rects: [(0, 0, 0, 0); 6],
+            dock_rects: [(0, 0, 0, 0); 7],
             show_help: false,
+            toast: None,
             holo_cache: run_canonical_holography(2.00).ok().map(|(h, _, a)| (h, a)),
             holo_focus_m: 2.00,
+            cached_holo_recon: None,
+            cached_rti_synth: None,
+            cached_emitters: None,
+            radar_fixture: RadarFixtureKind::TwinBladeRotor,
+            radar_caf_stage: CafDisplayStage::PostClean,
+            cached_radar: None,
             anim_time_sec: 0.0,
             rti_solver: RtiSolver::build_default(RtiRoomGeometry::default()).ok(),
             live_rti_active: false,
@@ -322,11 +379,16 @@ impl InstrumentApp {
         self.live_session.is_some() || self.live_wifi_rx.is_some() || self.live_rti_active
     }
 
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+    }
+
     fn set_mode(&mut self, next: ViewMode) {
         if self.mode != next {
             self.mode = next;
             self.camera = next.default_camera();
             self.dragging_orbit = false;
+            self.show_toast(next.label());
         }
     }
 
@@ -497,10 +559,11 @@ impl InstrumentApp {
         changed
     }
 
-    fn render_current_frame(&self) -> Result<FrameBuffer, String> {
+    fn render_current_frame(&mut self) -> Result<FrameBuffer, String> {
         let w = self.config.width;
         let h = self.config.height;
         let palette = self.config.palette;
+        let time_bucket = (self.anim_time_sec * 15.0).round() as i32;
 
         match self.mode {
             ViewMode::Spectrum2D => {
@@ -528,7 +591,6 @@ impl InstrumentApp {
                     let recon = match self.live_rti_recon.as_ref() {
                         Some(r) => r.clone(),
                         None => {
-                            // Honest live calibrating state: never render fake synthetic walkers!
                             let empty = vec![None; solver.links.len()];
                             solver
                                 .reconstruct_masked(SourceKind::Live, &empty)
@@ -549,16 +611,29 @@ impl InstrumentApp {
                     )
                     .map_err(|e| e.to_string());
                 }
-                let targets = canonical_rti_scatterers(self.anim_time_sec);
-                let seed = 0x5EEF_1010_u64
-                    .wrapping_add(((self.anim_time_sec * 10.0).round() as i64) as u64);
-                let deltas = solver.simulate_link_deltas(&targets, 0.16, seed);
-                let recon = solver
-                    .reconstruct(SourceKind::Synthetic, &deltas)
-                    .map_err(|e| e.to_string())?;
+                // Cache physics solve across camera-orbit drags at unchanged time_bucket
+                let needs_rti = self
+                    .cached_rti_synth
+                    .as_ref()
+                    .is_none_or(|(tb, _)| *tb != time_bucket);
+                if needs_rti {
+                    let targets = canonical_rti_scatterers(self.anim_time_sec);
+                    let seed = 0x5EEF_1010_u64
+                        .wrapping_add(((self.anim_time_sec * 10.0).round() as i64) as u64);
+                    let deltas = solver.simulate_link_deltas(&targets, 0.16, seed);
+                    let recon = solver
+                        .reconstruct(SourceKind::Synthetic, &deltas)
+                        .map_err(|e| e.to_string())?;
+                    self.cached_rti_synth = Some((time_bucket, recon));
+                }
+                let recon = &self
+                    .cached_rti_synth
+                    .as_ref()
+                    .ok_or_else(|| "RTI cache unavailable".to_owned())?
+                    .1;
                 render_rti_3d(
                     solver,
-                    &recon,
+                    recon,
                     Rti3DConfig {
                         width: w,
                         height: h,
@@ -571,10 +646,22 @@ impl InstrumentApp {
                 .map_err(|e| e.to_string())
             }
             ViewMode::Emitters3D => {
-                let frame = run_canonical_localization(self.anim_time_sec, 0.14)
-                    .map_err(|e| e.to_string())?;
+                let needs_em = self
+                    .cached_emitters
+                    .as_ref()
+                    .is_none_or(|(tb, _)| *tb != time_bucket);
+                if needs_em {
+                    let frame = run_canonical_localization(self.anim_time_sec, 0.14)
+                        .map_err(|e| e.to_string())?;
+                    self.cached_emitters = Some((time_bucket, frame));
+                }
+                let frame = &self
+                    .cached_emitters
+                    .as_ref()
+                    .ok_or_else(|| "emitters cache unavailable".to_owned())?
+                    .1;
                 render_emitters_3d(
-                    &frame,
+                    frame,
                     Localize3DConfig {
                         width: w,
                         height: h,
@@ -598,15 +685,32 @@ impl InstrumentApp {
             )
             .map_err(|e| e.to_string()),
             ViewMode::Holography3D => {
+                let focus_key = (self.holo_focus_m * 100.0).round() as i32;
+                let needs_holo = self
+                    .cached_holo_recon
+                    .as_ref()
+                    .is_none_or(|(fk, _)| *fk != focus_key);
+                if needs_holo {
+                    let (holo, _) = self
+                        .holo_cache
+                        .as_ref()
+                        .ok_or_else(|| "holography cache failed to initialize".to_owned())?;
+                    let recon = reconstruct_asm_2d(holo, self.holo_focus_m, true)
+                        .map_err(|e| e.to_string())?;
+                    self.cached_holo_recon = Some((focus_key, recon));
+                }
                 let (holo, axial) = self
                     .holo_cache
                     .as_ref()
                     .ok_or_else(|| "holography cache failed to initialize".to_owned())?;
-                let recon =
-                    reconstruct_asm_2d(holo, self.holo_focus_m, true).map_err(|e| e.to_string())?;
+                let recon = &self
+                    .cached_holo_recon
+                    .as_ref()
+                    .ok_or_else(|| "holography recon cache unavailable".to_owned())?
+                    .1;
                 render_holography_3d(
                     holo,
-                    &recon,
+                    recon,
                     axial,
                     Holography3DConfig {
                         width: w,
@@ -616,6 +720,38 @@ impl InstrumentApp {
                         focus_range_m: self.holo_focus_m,
                         time_sec: self.anim_time_sec,
                         show_inset: true,
+                    },
+                )
+                .map_err(|e| e.to_string())
+            }
+            ViewMode::Radar3D => {
+                // Recompute heavy ECA + Batch-FFT CAF + CLEAN + STFT at ~6 Hz or on fixture switch
+                let radar_bucket = (self.anim_time_sec * 6.0).round() as i32;
+                let needs_radar = self
+                    .cached_radar
+                    .as_ref()
+                    .is_none_or(|(rb, fx, _)| *rb != radar_bucket || *fx != self.radar_fixture);
+                if needs_radar {
+                    let frame = run_canonical_passive_radar(self.radar_fixture, self.anim_time_sec)
+                        .map_err(|e| e.to_string())?;
+                    self.cached_radar = Some((radar_bucket, self.radar_fixture, frame));
+                }
+                let frame = &self
+                    .cached_radar
+                    .as_ref()
+                    .ok_or_else(|| "passive radar cache unavailable".to_owned())?
+                    .2;
+                render_radar_3d(
+                    frame,
+                    Radar3DConfig {
+                        width: w,
+                        height: h,
+                        palette,
+                        camera: self.camera,
+                        fixture: self.radar_fixture,
+                        caf_stage: self.radar_caf_stage,
+                        time_sec: self.anim_time_sec,
+                        show_insets: true,
                     },
                 )
                 .map_err(|e| e.to_string())
@@ -647,14 +783,20 @@ impl InstrumentApp {
                     Ok(fb) => {
                         let png = fb.to_png_bytes();
                         match fs::write(&candidate, &png) {
-                            Ok(()) => eprintln!(
-                                "saved {candidate} ({}x{}, {} bytes, sha256={})",
-                                fb.width,
-                                fb.height,
-                                png.len(),
-                                &sha256_hex(&png)[..16]
-                            ),
-                            Err(err) => eprintln!("error saving {candidate}: {err}"),
+                            Ok(()) => {
+                                eprintln!(
+                                    "saved {candidate} ({}x{}, {} bytes, sha256={})",
+                                    fb.width,
+                                    fb.height,
+                                    png.len(),
+                                    &sha256_hex(&png)[..16]
+                                );
+                                self.show_toast(format!("SAVED {candidate}"));
+                            }
+                            Err(err) => {
+                                eprintln!("error saving {candidate}: {err}");
+                                self.show_toast("SNAPSHOT SAVE FAILED");
+                            }
                         }
                     }
                     Err(err) => eprintln!("error rendering snapshot: {err}"),
@@ -679,8 +821,17 @@ impl InstrumentApp {
         let Ok(mut fb) = self.render_current_frame() else {
             return;
         };
-        // Overlay interactive clickable 6-mode dock + universal ? help modal
+        // Overlay interactive clickable 7-mode dock, fading HUD toast & universal ? help modal
         self.dock_rects = draw_mode_dock(&mut fb, self.mode.index(), self.config.palette);
+        if let Some((msg, since)) = self.toast.as_ref() {
+            let age = since.elapsed().as_secs_f32();
+            if age < 2.2 {
+                let alpha = if age > 1.7 { (2.2 - age) / 0.5 } else { 1.0 };
+                draw_hud_toast(&mut fb, msg, alpha, self.config.palette);
+            } else {
+                self.toast = None;
+            }
+        }
         if self.show_help {
             draw_universal_help_overlay(&mut fb, self.mode.index(), self.config.palette);
         }
@@ -711,7 +862,8 @@ impl ApplicationHandler for InstrumentApp {
         }
         let attrs = Window::default_attributes()
             .with_title(format!(
-                "SeeFi — {} [{}] · Keys 1-6: 2D/3D Modes",
+                "SeeFi {} — {} [{}] · Keys 1-7: 2D/3D Modes",
+                env!("CARGO_PKG_VERSION"),
                 self.timeline.source().badge(),
                 self.timeline.calibration().power_unit().display_label()
             ))
@@ -763,7 +915,11 @@ impl ApplicationHandler for InstrumentApp {
         let elapsed_ms = now.duration_since(self.last_tick).as_millis() as u64;
         if elapsed_ms >= 33 {
             self.last_tick = now;
-            self.anim_time_sec += (elapsed_ms as f32) * 0.001;
+            let dt_s = (elapsed_ms as f32) * 0.001;
+            self.anim_time_sec += dt_s;
+            if self.turntable_orbit && self.mode.is_3d() && !self.dragging_orbit {
+                self.camera.yaw_deg = (self.camera.yaw_deg + dt_s * 12.0).rem_euclid(360.0);
+            }
             if !is_live {
                 self.playhead_ms = self.playhead_ms.saturating_add(elapsed_ms);
                 if self.playhead_ms > self.max_t_ms {
@@ -895,6 +1051,7 @@ impl ApplicationHandler for InstrumentApp {
                         "4" => self.set_mode(ViewMode::Emitters3D),
                         "5" => self.set_mode(ViewMode::Fresnel3D),
                         "6" => self.set_mode(ViewMode::Holography3D),
+                        "7" => self.set_mode(ViewMode::Radar3D),
                         "q" | "Q" => {
                             event_loop.exit();
                             return;
@@ -904,21 +1061,100 @@ impl ApplicationHandler for InstrumentApp {
                                 PaletteKind::RadioLight => PaletteKind::Mono,
                                 PaletteKind::Mono => PaletteKind::RadioLight,
                             };
+                            self.show_toast(format!("PALETTE: {}", self.config.palette.as_label()));
                         }
                         "d" | "D" => {
                             self.config.detector = match self.config.detector {
                                 DetectorMode::PositivePeak => DetectorMode::LinearRms,
                                 DetectorMode::LinearRms => DetectorMode::PositivePeak,
                             };
+                            self.show_toast(format!(
+                                "DETECTOR: {}",
+                                self.config.detector.as_label()
+                            ));
                         }
                         "l" | "L" => {
                             self.config.scale.locked = !self.config.scale.locked;
+                            self.show_toast(if self.config.scale.locked {
+                                "SCALE: LOCKED"
+                            } else {
+                                "SCALE: AUTO"
+                            });
+                        }
+                        "t" | "T" => {
+                            self.turntable_orbit = !self.turntable_orbit;
+                            self.show_toast(if self.turntable_orbit {
+                                "3D TURNTABLE ORBIT: ON"
+                            } else {
+                                "3D TURNTABLE ORBIT: OFF"
+                            });
+                        }
+                        "c" | "C" => {
+                            if self.mode == ViewMode::Radar3D {
+                                self.radar_caf_stage = self.radar_caf_stage.next();
+                                self.show_toast(format!(
+                                    "CAF STAGE: {}",
+                                    self.radar_caf_stage.badge()
+                                ));
+                            } else {
+                                needs_redraw = false;
+                            }
+                        }
+                        "f" | "F" => {
+                            if self.mode == ViewMode::Radar3D {
+                                self.radar_fixture = match self.radar_fixture {
+                                    RadarFixtureKind::TwinBladeRotor => {
+                                        RadarFixtureKind::CarriagePendulum
+                                    }
+                                    RadarFixtureKind::CarriagePendulum => {
+                                        RadarFixtureKind::DualTargetContrast
+                                    }
+                                    RadarFixtureKind::DualTargetContrast => {
+                                        RadarFixtureKind::NullSceneH0
+                                    }
+                                    RadarFixtureKind::NullSceneH0 => {
+                                        RadarFixtureKind::TwinBladeRotor
+                                    }
+                                };
+                                self.cached_radar = None;
+                                self.show_toast(format!(
+                                    "RADAR FIXTURE: {}",
+                                    self.radar_fixture.label()
+                                ));
+                            } else {
+                                needs_redraw = false;
+                            }
+                        }
+                        "b" | "B" => {
+                            if self.live_wifi_rx.is_some() {
+                                self.live_wifi_band = match self.live_wifi_band {
+                                    WifiBand::Band24Ghz => WifiBand::Band5Ghz,
+                                    WifiBand::Band5Ghz => WifiBand::Band6Ghz,
+                                    WifiBand::Band6Ghz => WifiBand::Band24Ghz,
+                                };
+                                if let Ok(tl) = wifi_snapshots_to_timeline(
+                                    SourceKind::Live,
+                                    self.live_wifi_band,
+                                    &self.live_wifi_history,
+                                    1_500,
+                                ) {
+                                    self.timeline = tl;
+                                    self.config.freq_view = None;
+                                }
+                                self.show_toast(format!(
+                                    "LIVE WI-FI BAND: {}",
+                                    self.live_wifi_band.label()
+                                ));
+                            } else {
+                                needs_redraw = false;
+                            }
                         }
                         "+" | "=" => self.zoom(true),
                         "-" | "_" => self.zoom(false),
                         "[" => {
                             if self.mode == ViewMode::Holography3D {
                                 self.holo_focus_m = (self.holo_focus_m - 0.05).clamp(1.10, 2.90);
+                                self.show_toast(format!("HOLO FOCUS: {:.2} m", self.holo_focus_m));
                             } else {
                                 self.config.scale.min_db -= 5.0;
                                 self.config.scale.max_db -= 5.0;
@@ -927,6 +1163,7 @@ impl ApplicationHandler for InstrumentApp {
                         "]" => {
                             if self.mode == ViewMode::Holography3D {
                                 self.holo_focus_m = (self.holo_focus_m + 0.05).clamp(1.10, 2.90);
+                                self.show_toast(format!("HOLO FOCUS: {:.2} m", self.holo_focus_m));
                             } else {
                                 self.config.scale.min_db += 5.0;
                                 self.config.scale.max_db += 5.0;
@@ -936,8 +1173,10 @@ impl ApplicationHandler for InstrumentApp {
                             self.config.freq_view = None;
                             self.config.scale = ScaleBounds::default();
                             self.show_help = false;
+                            self.turntable_orbit = false;
                             self.holo_focus_m = 2.00;
                             self.camera = self.mode.default_camera();
+                            self.show_toast("VIEW RESET");
                         }
                         "?" | "h" | "H" => {
                             self.show_help = !self.show_help;
@@ -1109,6 +1348,18 @@ fn run_bench_mode() -> Result<(), String> {
         )
         .map_err(|e| e.to_string())
     })?;
+    let radar_bench = run_canonical_passive_radar(RadarFixtureKind::TwinBladeRotor, 0.0)
+        .map_err(|e| e.to_string())?;
+    bench_3d_scene("3d-radar", w3, h3, 12, |i| {
+        let mut cfg = Radar3DConfig {
+            width: w3,
+            height: h3,
+            time_sec: (i as f32) * 0.10,
+            ..Radar3DConfig::default()
+        };
+        cfg.camera.yaw_deg += (i as f32) * 2.5;
+        render_radar_3d(&radar_bench, cfg).map_err(|e| e.to_string())
+    })?;
 
     let parity_cfg = RenderConfig {
         width: 1440,
@@ -1142,7 +1393,7 @@ fn main() -> ExitCode {
             );
             println!();
             println!("USAGE:");
-            println!("  seefi-ui [--mode spectrum|terrain|rti|emitters|fresnel|holography]");
+            println!("  seefi-ui [--mode spectrum|terrain|rti|emitters|fresnel|holography|radar]");
             println!(
                 "                                   Open canonical offline 2D/3D RF workstation"
             );
@@ -1155,7 +1406,7 @@ fn main() -> ExitCode {
             println!(
                 "                                   Open ephemeral live receive-only waterfall"
             );
-            println!("  seefi-ui --live-wifi [--band 2.4|5] [--mode spectrum|terrain]");
+            println!("  seefi-ui --live-wifi [--band 2.4|5|6] [--mode spectrum|terrain]");
             println!(
                 "                                   Zero-hardware live OS Wi-Fi scanner (MAC-scrubbed)"
             );
@@ -1167,7 +1418,7 @@ fn main() -> ExitCode {
             println!("  seefi-ui --version               Print version");
             println!();
             println!(
-                "CONTROLS: Keys 1-6 or bottom dock switch modes | Drag orbit | Scroll zoom | [ / ] holo focus | Space freeze | M mono | ? help | S save PNG"
+                "CONTROLS: Keys 1-7 or bottom dock switch modes | Drag orbit | T turntable | C/F Mode 7 CAF/fixture | B live Wi-Fi band | [ / ] holo focus | Space freeze | M mono | ? help | S save PNG"
             );
             return ExitCode::SUCCESS;
         }

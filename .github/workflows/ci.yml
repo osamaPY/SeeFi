@@ -64,11 +64,13 @@ jobs:
       - name: Run Wave 6 streaming ESP-CSI ingestor and MAC-scrub verification
         run: cargo run --locked --bin seefi -- verify-csi-stream
 
-      - name: Run Wave 10-15 3D RTI, FTM/MUSIC, Holography & live stream verifiers
+      - name: Run Wave 10-19 3D RTI, FTM/MUSIC/TDOA, Holography, Passive Radar, Tracker & live verifiers
         run: |
           cargo run --locked --bin seefi -- rti-verify
           cargo run --locked --bin seefi -- localize-verify
           cargo run --locked --bin seefi -- holo-verify
+          cargo run --locked --bin seefi -- radar-verify
+          cargo run --locked --bin seefi -- track-verify
           cargo run --locked --bin seefi -- verify-rti-stream
           cargo run --locked --bin seefi -- verify-wifi-scan
 

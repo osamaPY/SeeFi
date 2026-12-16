@@ -1609,7 +1609,7 @@ pub fn render_instrument(
         );
 
         let bindings: [(&str, &str); 12] = [
-            ("1 - 6", "Switch 2D Spectrum & 3D RF physics modes"),
+            ("1 - 7", "Switch 2D Spectrum & 3D RF physics modes"),
             ("SPACE", "Freeze / resume timeline or 3D motion"),
             ("UP / DOWN", "Scrub frozen time +/- 200 ms (or 3D pitch)"),
             ("M", "Toggle Radio-Light / Mono palette"),

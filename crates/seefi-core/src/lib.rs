@@ -46,7 +46,7 @@ pub mod units;
 pub mod wifi_scan;
 
 /// Semantic version of the `seefi-core` epistemic data schema.
-pub const CORE_SCHEMA_VERSION: &str = "0.1.0-phase1";
+pub const CORE_SCHEMA_VERSION: &str = "0.4.0";
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

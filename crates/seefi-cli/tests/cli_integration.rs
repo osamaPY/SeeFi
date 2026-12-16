@@ -108,7 +108,7 @@ fn cli_end_to_end_fixture_summarize_preview_render_and_import() {
     assert!(imp.status.success());
     assert!(tmp.join("hrf.seefi-meta.json").is_file());
 
-    // 6. All built-in verification gates (Track 1, Live SDR, Track 2 CSI, 3D RTI, FTM/MUSIC, Holography & Live Streams)
+    // 6. All built-in verification gates (Track 1, Live SDR, Track 2 CSI, 3D RTI, FTM/MUSIC/TDOA, Holography, Passive Radar, Tracker & Live Streams)
     for gate in [
         "verify",
         "verify-live-adapter",
@@ -117,6 +117,8 @@ fn cli_end_to_end_fixture_summarize_preview_render_and_import() {
         "rti-verify",
         "localize-verify",
         "holo-verify",
+        "radar-verify",
+        "track-verify",
         "verify-rti-stream",
         "verify-wifi-scan",
     ] {
@@ -128,8 +130,15 @@ fn cli_end_to_end_fixture_summarize_preview_render_and_import() {
         );
     }
 
-    // 7. 3D headless render CLI subcommands
-    for mode in ["terrain", "rti", "emitters", "fresnel", "holography"] {
+    // 7. 3D headless render CLI subcommands (all 6 3D modes)
+    for mode in [
+        "terrain",
+        "rti",
+        "emitters",
+        "fresnel",
+        "holography",
+        "radar",
+    ] {
         let out_3d = tmp.join(format!("test-{mode}.png"));
         let res = seefi_cmd()
             .args(["render-3d", mode, "--out"])
@@ -145,6 +154,29 @@ fn cli_end_to_end_fixture_summarize_preview_render_and_import() {
         let bytes = fs::read(&out_3d).unwrap();
         assert_eq!(&bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
     }
+
+    // 8. Walk-around RSSI CSV localizer with Gudmundson correlated-shadowing floorplan PNG
+    let walk_csv = tmp.join("walk.csv");
+    fs::write(
+        &walk_csv,
+        "x_m,y_m,rssi_dbm\n-2.0,-1.6,-55.0\n0.0,-1.7,-51.0\n2.1,-1.4,-52.0\n-1.8,0.2,-50.0\n0.2,0.4,-45.5\n2.2,0.6,-46.0\n",
+    )
+    .unwrap();
+    let walk_png = tmp.join("walk.png");
+    let walk_res = seefi_cmd()
+        .arg("walkaround-localize")
+        .arg(&walk_csv)
+        .arg("--out")
+        .arg(&walk_png)
+        .output()
+        .unwrap();
+    assert!(
+        walk_res.status.success(),
+        "`seefi walkaround-localize` failed: {}",
+        String::from_utf8_lossy(&walk_res.stderr)
+    );
+    let walk_bytes = fs::read(&walk_png).unwrap();
+    assert_eq!(&walk_bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
 
     let _ = fs::remove_dir_all(&tmp);
 }

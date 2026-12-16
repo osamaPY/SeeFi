@@ -39,13 +39,19 @@ jobs:
 
       - name: Run final verification gates on release artifacts
         run: |
+          cargo run --release --locked --bin seefi -- self-check
           cargo run --release --locked --bin seefi -- verify
+          cargo run --release --locked --bin seefi -- verify-live-adapter
           cargo run --release --locked --bin seefi -- csi-verify
+          cargo run --release --locked --bin seefi -- verify-csi-stream
           cargo run --release --locked --bin seefi -- rti-verify
           cargo run --release --locked --bin seefi -- localize-verify
           cargo run --release --locked --bin seefi -- holo-verify
+          cargo run --release --locked --bin seefi -- radar-verify
+          cargo run --release --locked --bin seefi -- track-verify
           cargo run --release --locked --bin seefi -- verify-rti-stream
           cargo run --release --locked --bin seefi -- verify-wifi-scan
+          cargo run --release --locked --bin seefi-ui -- --bench
           cargo run --release --locked --bin seefi -- repo-check
 
       - name: Package Unix archive and SHA-256 checksum
@@ -74,7 +80,7 @@ jobs:
           $archive = "seefi-${{ matrix.target }}.zip"
           Compress-Archive -Path "dist/stage/*" -DestinationPath "dist/$archive" -Force
           $hash = (Get-FileHash -Path "dist/$archive" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $archive" | Out-File -FilePath "dist/$archive.sha256" -Encoding ascii -NoNewline
+          "$hash  $archive" | Out-File -FilePath "dist/$archive.sha256" -Encoding ascii
           Get-Content "dist/$archive.sha256"
 
       - name: Upload release artifacts

@@ -1,13 +1,15 @@
-# 3D Spatial & Electromagnetic Physics Verification (SeeFi v0.3)
+# 3D Spatial & Electromagnetic Physics Verification (SeeFi v0.4)
 
-> **Epistemic Status:** All five 3D visualizations below are generated deterministically by `seefi-core` (`0` external crates, pure Rust, `#![forbid(unsafe_code)]`, zero GPU shaders, exact Reverse-Z `1/z` depth buffer) from explicit physical forward models (`SYNTHETIC`) and verified inverse solvers. **Synthetic fixtures are never evidence of a physical sensor or live room measurement.** None of these modes uses camera training, neural pose hallucination, or human-silhouette overlays.
+> **Epistemic Status:** All six 3D visualizations below are generated deterministically by `seefi-core` (`0` external crates, pure Rust, `#![forbid(unsafe_code)]`, zero GPU shaders, exact Reverse-Z `1/z` depth buffer) from explicit physical forward models (`SYNTHETIC`) and verified inverse solvers. **Synthetic fixtures are never evidence of a physical sensor or live room measurement.** None of these modes uses camera training, neural pose hallucination, or human-silhouette overlays.
 
-Reproduce all five headless `1440 × 860` 3D renders and run the exact mathematical verification gates locally:
+Reproduce all six headless `1440 × 860` 3D renders and run every automated mathematical verification suite locally:
 
 ```sh
 seefi rti-verify
 seefi localize-verify
 seefi holo-verify
+seefi radar-verify
+seefi track-verify
 seefi verify-rti-stream
 seefi verify-wifi-scan
 seefi render-3d terrain     --out terrain-3d.png
@@ -15,14 +17,16 @@ seefi render-3d rti         --out rti-through-wall-3d.png
 seefi render-3d emitters    --out emitters-3d.png
 seefi render-3d fresnel     --out fresnel-wavefield-3d.png
 seefi render-3d holography  --out holography-3d.png
+seefi render-3d radar       --out passive-radar-3d.png
 ```
 
-Or explore all **six 2D + 3D modes** interactively with the clickable bottom dock, 360° mouse-drag orbit, real-time `[` / `]` holographic depth focusing, and live zero-hardware OS Wi-Fi scanning in `seefi-ui` (`winit` + `softbuffer`):
+Or explore all **seven 2D + 3D modes** interactively with the clickable bottom dock, 360° mouse-drag orbit, `T` turntable auto-orbit, real-time `[` / `]` holographic depth focusing, `C` / `F` Mode 7 CAF/fixture controls, and live zero-hardware OS Wi-Fi scanning in `seefi-ui` (`winit` + `softbuffer`):
 
 ```sh
-seefi-ui                    # Keys 1-6 or bottom dock switch 2D/3D modes
-seefi-ui --mode holography  # Launch directly into 3D Wi-Fi Holography ([ / ] focuses depth)
-seefi-ui --live-wifi        # Zero-hardware live OS Wi-Fi spectrum (MAC-scrubbed)
+seefi-ui                    # Keys 1-7 or bottom dock switch 2D/3D modes
+seefi-ui --mode radar       # Launch directly into Mode 7 Passive Bistatic Radar ([C]/[F] interactive)
+seefi-ui --mode holography  # Launch directly into Mode 6 3D Wi-Fi Holography ([ / ] focuses depth)
+seefi-ui --live-wifi        # Zero-hardware live OS Wi-Fi spectrum ([B] cycles 2.4/5/6 GHz)
 ```
 
 ---
@@ -54,20 +58,24 @@ $$\hat{\mathbf{x}} = \mathbf{C}\mathbf{W}^T\bigl(\mathbf{W}\mathbf{C}\mathbf{W}^
 
 ---
 
-## 3. Mode 4 — 3D RF Emitter Localization (802.11mc FTM + 4-Antenna MUSIC AoA)
+## 3. Mode 4 — 3D RF Emitter Localization (802.11mc FTM, 5-El KrakenSDR UCA MUSIC, DF LOB & Hyperbolic TDOA)
 
-![SeeFi 3D emitter localization with FTM multilateration and MUSIC AoA](assets/emitters-3d.png)
+![SeeFi 3D emitter localization with FTM multilateration and 5-antenna KrakenSDR MUSIC AoA](assets/emitters-3d.png)
 
-- **Physical Requirement:** Localizes **actively transmitting RF devices** (walking cell phones, APs, laptops, BLE beacons) through interior drywall using **`4` known FTM/RTT ranging anchors** plus a **phase-coherent Uniform Circular Array (UCA)** (e.g., 5-channel KrakenSDR / coherent MIMO receiver; see [Foundations #12](foundations/12-array-signal-processing-music-esprit-and-ftm.md)). For single-laptop walk-around router surveys (`$0` extra hardware), `wifi_scan::solve_walkaround_rss_2d` solves nonlinear log-distance multilateration with exact 2D 95% Fisher CRLB ellipses (`seefi verify-wifi-scan`: `0.095 m` error on a homogeneous `n = 3.0` synthetic fixture; expect `1.5–4.0 m` in real indoor rooms with correlated shadowing and body blockage).
+- **Physical Requirement:** Localizes **actively transmitting RF devices** (walking cell phones, APs, laptops, BLE beacons) through interior drywall using **`4` known FTM/RTT ranging anchors**, an **ambiguity-free odd 5-element phase-coherent KrakenSDR UCA** ($M = 5, R = 0.42\lambda$ — eliminating the $M = 4$ antipodal rank-1 ambiguity proved in [Foundations #12](foundations/12-array-signal-processing-music-esprit-and-ftm.md) Theorem 1.1), multi-station passive DF stations, or `4` synchronized passive TDOA receivers. For single-laptop walk-around surveys (`$0` extra hardware), `seefi walkaround-localize <CSV> --out map.png` solves log-distance multilateration with **Gudmundson correlated-shadowing Fisher covariance** ($d_{\text{corr}} = 1.5\text{ m}$) so clustered waypoints cannot falsely collapse the 95% confidence ellipse.
 - **Exact Solvers ([localize.rs](../crates/seefi-core/src/localize.rs)):**
   1. **3D Weighted Gauss–Newton Multilateration** with Levenberg–Marquardt damping and closed-form Fisher covariance $\mathbf{\Sigma} = (\mathbf{J}^T \mathbf{W} \mathbf{J})^{-1}$, yielding exact rotated **3D 95% confidence ellipsoids** ($\chi^2_3(0.95) = 7.8147$).
-  2. **Complex Hermitian MUSIC AoA** solved by lifting the `4 × 4` Hermitian sample covariance $\mathbf{R}$ into an exact `8 × 8` real-symmetric block matrix diagonalized via pure-Rust Jacobi eigensolver:
+  2. **Odd 5-Element KrakenSDR UCA Complex Hermitian MUSIC AoA** solved by lifting the `5 × 5` Hermitian sample covariance $\mathbf{R}$ into an exact `10 × 10` real-symmetric block matrix diagonalized via pure-Rust Jacobi eigensolver + 3-point parabolic sub-degree peak interpolation:
 
 $$P_{\text{MUSIC}}(\theta) = \frac{1}{\|\mathbf{E}_N^H \mathbf{a}(\theta)\|_2^2}$$
 
+  3. **Multi-Station Passive DF Bearing Triangulation (`solve_bearing_triangulation_2d`):** Nonlinear ML LOB intersection on wrapped circular residuals with exact 95% Fisher ellipse (honoring the 1970s Watson-Watt / 1993 Medellín DF triangulation heritage).
+  4. **Synchronized Passive Hyperbolic TDOA Geolocation (`solve_tdoa_hyperbolic_2d`):** Levenberg–Marquardt hyperbolic solver with exact Sherman–Morrison correlated-reference inverse covariance $\mathbf{R}^{-1} = \sigma_d^{-2}(\mathbf{I} - \frac{1}{N}\mathbf{1}\mathbf{1}^T)$ and exact 95% CRLB ellipse.
 - **Verified Accuracy (`seefi localize-verify`):**
-  - 3D multilateration across 3 active emitters (`5 GHz AP` behind drywall, `2.4 GHz Laptop/Handset`, `BLE Sensor`): **worst-case 3D position error `0.156 m`**.
-  - 4-element UCA MUSIC azimuth bearings: **worst-case bearing error `0.68°`**, displayed both as 3D amber bearing rays and in the top-right polar MUSIC spatial pseudospectrum rose.
+  - 3D FTM multilateration across 3 active emitters (`5 GHz AP` behind drywall, `2.4 GHz Laptop/Handset`, `BLE Sensor`): **worst-case 3D position error `0.156 m`**.
+  - 5-element KrakenSDR UCA MUSIC azimuth bearings: **worst-case bearing error `0.74°`** (zero ambiguity at `12.33°`), displayed as 3D amber bearing rays and in the top-right polar MUSIC rose.
+  - 3-station Passive DF Bearing Triangulation (200 m urban block): **`2.52 m`** error inside `9.37 m` 95% Fisher ellipse.
+  - 4-station Synchronized Passive Hyperbolic TDOA (`0.6 ns` jitter): **`0.077 m` (`7.7 cm`)** error inside `0.319 m` 95% Fisher ellipse.
 
 ---
 
@@ -100,16 +108,43 @@ $$P_{\text{MUSIC}}(\theta) = \frac{1}{\|\mathbf{E}_N^H \mathbf{a}(\theta)\|_2^2}
 
 ---
 
-## 6. Pure-CPU Interactive Latency (`seefi-ui --bench`, Reverse-Z `1/z`)
+## 6. Mode 7 — 3D Passive Bistatic Wi-Fi Radar & Mechanical Micro-Doppler
+
+![SeeFi 3D passive bistatic Wi-Fi radar and micro-Doppler STFT](assets/passive-radar-3d.png)
+
+- **Physical Basis ([radar.rs](../crates/seefi-core/src/radar.rs), [16-cyclostationary-spectrum-sensing-and-rf-fingerprinting.md](foundations/16-cyclostationary-spectrum-sensing-and-rf-fingerprinting.md) §5):** Pure-Rust dual-channel shared-LO passive bistatic Wi-Fi radar at `5.800 GHz` (`80 MHz` BW, `PRF = 256 Hz`) paired with strictly **non-human mechanical calibration fixtures** (`TwinBladeRotor`, `CarriagePendulum`, `DualTargetContrast`, `NullSceneH0`), honoring SeeFi's privacy-by-design exclusion against human biometric sensing or device re-identification.
+- **All 6 Quantitative Verification Gates (`seefi radar-verify`):**
+  - **Gate 1 (Lifted $2K \times 2K$ Hermitian Cholesky ECA):** Zero-Doppler DSI suppressed by **`140.0 dB`** subspace / **`89.9 dB`** CAF peak (`orthogonality = 9.99e-11`, moving-target SNR gain `+48.5 dB`, `< 0.01 dB` self-cancellation).
+  - **Gate 2 (Batch-FFT CAF Accuracy & Coherent Gain):** Exact range bin (`Δlag = 0`), `32.04 Hz` vs. `32.00 Hz` true Doppler, output SNR `25.17 dB` vs. `25.38 dB` theory (`0.22 dB` error at `-15 dB` pre-integration SNR).
+  - **Gate 3 (Iterative Högbom/Kulpa `CLEAN` 22 dB Unmasking):** Weak `-22 dB` secondary target rises from `5.6 dB` (buried below `13.5 dB` CFAR) to **`29.7 dB`**, with `32.1 dB` primary peeling and strictly monotonic residual energy decay.
+  - **Gate 4 (Chen–Boulic–Thalmann Mechanical Micro-Doppler STFT):** Rotating `0.25 m` twin-blade aluminum calibration rotor at `2.0 Hz` matches `121.56 Hz` tip Doppler (`116.0 Hz` local crest) and exact **`0.2500 s`** blade-flash period (`0.0000 s` error).
+  - **Gate 5 (Null-Scene $H_0$ Non-Hallucination):** `0 / 20` false alarms across 20 independent seeds (`20 / 20` iteration-0 CLEAN stops).
+  - **Gate 6 (Sub-Thermal 802.11 OFDM CP-CAF vs. Tandra–Sahai SNR Wall):** At `-12.0 dB` SNR under `+1.0 dB` noise drift (where scalar energy detection is provably blind), Dandawaté–Giannakis CP-CAF $\chi^2_2$ hits **`86.4`** vs. `3.75` null (`threshold η = 13.82`).
+
+---
+
+## 7. Multi-Target Kalman Tracker, Robust NLOS Filtering & RF-SLAM (`seefi track-verify`)
+
+Implements [Foundations #15](foundations/15-multi-sensor-rf-fusion-kalman-tracking-and-slam.md) §6 in zero-heap stack-allocated `Mat<R, C>` safe Rust ([tracker.rs](../crates/seefi-core/src/tracker.rs)):
+- **Gate 1 (Singer Kinematics & Joseph SPD Stress):** Small-$\beta$ Taylor-stabilized Singer discretization matches quadrature to `2.60e-5`; `10,000`-step mixed-scale FTM (`1e-4 m`) + MUSIC (`0.5°`) Joseph-form loop records **`0` SPD failures** and `0.00e0` asymmetry.
+- **Gate 2 (PCRLB Efficiency & NEES Consistency):** `160`-trial Mode 3 RTI Monte Carlo hits `0.1606 m` vs. `0.1627 m` exact DARE PCRLB (`0.987×`) with `mean_2d_nees = 1.950` (ideal `2.00`).
+- **Gate 3 (15% Heavy-Tailed NLOS Multipath Rejection):** Standard Gaussian EKF degrades to `0.767 m` RMSE while **Asymmetric Huber-NLOS (`0.085 m`)** and **Variational Student-$t$ (`0.148 m`)** achieve `5.18×–9.0×` error reduction.
+- **Gate 4 (Hungarian GNN, `3/5` Clutter & Crossing `swap_risk`):** `0.00e0` optimality gap vs. brute force across random `5 × 5` matrices + greedy counterexample, **`0 / 500`** false confirmed clutter tracks, and explicit `swap_risk = 1.00` during behind-wall crossing overlap.
+- **Gate 5 (Method-of-Images RF-SLAM & 20 MHz Guard):** Wideband `500 MHz` Virtual Anchor trilateration recovers all 4 unknown room walls to **`3.05 cm`** (`< 8 cm`), while narrowband `20 MHz` Wi-Fi deterministically emits `UnresolvedMultipathWarning` without hallucinating walls.
+
+---
+
+## 8. Pure-CPU Interactive Latency (`seefi-ui --bench`, v0.4.0 Reverse-Z `1/z`)
 
 Measured via `seefi-ui --bench` (`--release`, Windows x64, 100% pure single-threaded CPU `softbuffer`, zero GPU shaders):
 
 | Mode | Still Artifact | Interactive `1280 × 760` (`p50` / `p99`) | Hardware Needed for Live Mode |
 |---|---|---:|---|
-| 3D Terrain | [assets/terrain-3d.png](assets/terrain-3d.png) | `42.7 ms` / `44.2 ms` (`23 FPS`) | `$0` laptop Wi-Fi (`--live-wifi`), 1 SDR (`hackrf_sweep`), or replay |
-| 3D RTI Through-Wall | [assets/rti-through-wall-3d.png](assets/rti-through-wall-3d.png) | `34.2 ms` / `36.3 ms` (`29 FPS`) | 8–12 ESP32 perimeter mesh nodes (`--live-rti`) |
-| 3D Emitter Localization | [assets/emitters-3d.png](assets/emitters-3d.png) | `17.3 ms` / `18.1 ms` (`58 FPS`) | 4 FTM/RTT anchors + coherent UCA (e.g., KrakenSDR) |
-| 3D Fresnel EM Wavefield | [assets/fresnel-wavefield-3d.png](assets/fresnel-wavefield-3d.png) | `17.8 ms` / `18.2 ms` (`56 FPS`) | Any TX–RX Wi-Fi link geometry |
-| 3D Wi-Fi Holography | [assets/holography-3d.png](assets/holography-3d.png) | **`16.2 ms` / `20.8 ms` (`62 FPS`)** | Shared-LO dual-RX SDR + mm-tracked 2D scan gantry |
+| 3D Terrain | [assets/terrain-3d.png](assets/terrain-3d.png) | `45.7 ms` / `50.1 ms` (`22 FPS`) | `$0` laptop Wi-Fi (`--live-wifi`), 1 SDR (`hackrf_sweep`), or replay |
+| 3D RTI Through-Wall | [assets/rti-through-wall-3d.png](assets/rti-through-wall-3d.png) | `37.9 ms` / `39.9 ms` (`26 FPS`) | 8–12 ESP32 perimeter mesh nodes (`--live-rti`) |
+| 3D Emitter Localization | [assets/emitters-3d.png](assets/emitters-3d.png) | **`20.7 ms` / `23.8 ms` (`48 FPS`)** | 4 FTM/RTT anchors + 5-el KrakenSDR UCA / TDOA receivers |
+| 3D Fresnel EM Wavefield | [assets/fresnel-wavefield-3d.png](assets/fresnel-wavefield-3d.png) | **`21.4 ms` / `23.5 ms` (`47 FPS`)** | Any TX–RX Wi-Fi link geometry |
+| 3D Wi-Fi Holography | [assets/holography-3d.png](assets/holography-3d.png) | **`22.3 ms` / `24.4 ms` (`45 FPS`)** | Shared-LO dual-RX SDR + mm-tracked 2D scan gantry |
+| 3D Passive Bistatic Radar | [assets/passive-radar-3d.png](assets/passive-radar-3d.png) | **`20.8 ms` / `22.4 ms` (`48 FPS`)** | Shared-LO dual-RX SDR (USRP B210 / BladeRF 2.0 / KrakenSDR) |
 
-See also: [Foundations #14 (Pure-CPU 3D & Reverse-Z)](foundations/14-zero-dep-software-3d-and-scientific-rendering.md) · [Visual Verification (2D)](visual-verification.md) · [Legal & Responsible Use](legal-and-responsible-use.md) · [Engineering Roadmap](roadmap.md).
+See also: [Foundations #14 (Pure-CPU 3D & Reverse-Z)](foundations/14-zero-dep-software-3d-and-scientific-rendering.md) · [Foundations #15 (Kalman & RF-SLAM)](foundations/15-multi-sensor-rf-fusion-kalman-tracking-and-slam.md) · [Foundations #16 (Passive Radar & Cyclostationary)](foundations/16-cyclostationary-spectrum-sensing-and-rf-fingerprinting.md) · [Visual Verification (2D)](visual-verification.md) · [Legal & Responsible Use](legal-and-responsible-use.md) · [Engineering Roadmap](roadmap.md).

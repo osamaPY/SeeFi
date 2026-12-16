@@ -111,8 +111,8 @@ impl<const N: usize> Mat<N, N> {
     #[must_use]
     pub fn eye() -> Self {
         let mut out = Self::zero();
-        for i in 0..N {
-            out.0[i][i] = 1.0;
+        for (i, row) in out.0.iter_mut().enumerate() {
+            row[i] = 1.0;
         }
         out
     }

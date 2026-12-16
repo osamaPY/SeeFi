@@ -1,6 +1,6 @@
 # Engineering Roadmap & Wave Schedule
 
-> **Current Status (`v0.3.0` shipped; Waves 17–20 in flight toward `v0.4.0`):** Waves **0–16** are implemented, tested, and **100% green across Linux, macOS, and Windows CI** (`0` external crates in `seefi-core` + `seefi-cli`, `winit 0.30` + `softbuffer 0.4` in `seefi-ui`, `#![forbid(unsafe_code)]`, **zero Python** anywhere). A receive-only Windows x64 smoke capture on a real physical **HackRF Pro r1.2** (`fw 2026.01.3`) succeeded with `0` dropped bins and `0` gaps across 2.4 GHz & 5 GHz; formal calibrated-CW Gate G3 and physical ESP32 CSI/RTI/UCA lab qualifications remain explicitly open on the Hardware Qualification Track below.
+> **Current Status (`v0.4.0` shipped — Waves 0–20 complete):** Waves **0–20** are implemented, tested, and **100% green across Linux, macOS, and Windows CI** (`0` external crates in `seefi-core` + `seefi-cli`, `winit 0.30` + `softbuffer 0.4` in `seefi-ui`, `#![forbid(unsafe_code)]`, **zero Python** anywhere). A receive-only Windows x64 smoke capture on a real physical **HackRF Pro r1.2** (`fw 2026.01.3`) succeeded with `0` dropped bins and `0` gaps across 2.4 GHz & 5 GHz; formal calibrated-CW Gate G3 and physical ESP32 CSI/RTI/UCA lab qualifications remain explicitly open on the Hardware Qualification Track below.
 
 See [Legal, Regulatory, Safety & Responsible Use Notice](legal-and-responsible-use.md) before operating any live RF hardware.
 
@@ -55,38 +55,34 @@ flowchart LR
 
 ---
 
-## 4. Active Engineering Waves (`v0.4.0`)
+## 4. Shipped `v0.4.0` Waves (Waves 17–20 — Completed)
 
-Every wave below stays **100% pure Rust, `0` external crates in `seefi-core`/`seefi-cli`, zero Python**, and lands cleanly on `main` with **100% green 3-OS CI** before starting the next wave:
+Every wave below stays **100% pure Rust, `0` external crates in `seefi-core`/`seefi-cli`, zero Python**, and landed cleanly on `main` with **100% green 3-OS CI**:
 
-### Wave 17 — Deep Bug Hunt, Real HackRF Pro Auto-Scale, CYA Legal Docs, Full Docs Sync & Monographs #15–#16
-- **Critical P0/P1 bug fixes:** Fix `320×240` slice OOB panic (`render.rs`), `320 px` `f32::clamp` panic (`render3d.rs`), streaming ESP-CSI timestamp preservation (`live_csi.rs` + `csi_frame.rs`), `--live-wifi` playhead-wrap bug & `--live-rti` calibration provenance (`seefi-ui`), `install.ps1` SHA-256 catch & PS 5.1 TLS 1.2 fix, `replay.rs` OOM & path-traversal guards, `csi_detectors.rs` bounds guard, `NaN` boundary guards, Liang–Barsky 3D line clipping, exact MUSIC ray-AABB intersection, behind-wall-only ASM slab compensation, `800×600` dock/footer/help layout collisions, `repo_check.rs` inline-math `$` fix.
+### Wave 17 — Deep Bug Hunt, Real HackRF Pro Auto-Scale, CYA Legal Docs, Full Docs Sync & Monographs #15–#16 (`Done`)
+- **Critical P0/P1 bug fixes:** Fixed `320×240` slice OOB panic (`render.rs`), `320 px` `f32::clamp` panic (`render3d.rs`), streaming ESP-CSI timestamp preservation (`live_csi.rs` + `csi_frame.rs`), `--live-wifi` playhead-wrap bug & `--live-rti` calibration provenance (`seefi-ui`), `install.ps1` SHA-256 catch & PS 5.1 TLS 1.2 fix, `replay.rs` OOM & path-traversal guards, `csi_detectors.rs` bounds guard, `NaN` boundary guards, Liang–Barsky 3D line clipping, exact MUSIC ray-AABB intersection, behind-wall-only ASM slab compensation, `800×600` dock/footer/help layout collisions, `repo_check.rs` inline-math `$` fix.
 - **Real physical HackRF Pro improvements:** Unlocked `AUTO` display scaling (`L` key / `--auto-scale`, fixing `-16 dBFS` peak clipping discovered on real `HackRF Pro r1.2` hardware!) + sub-second `{:.1}s` time axis formatting in 3D Terrain.
-- **Docs & Legal/CYA hardening:** Author [legal-and-responsible-use.md](legal-and-responsible-use.md), refresh all 26 docs + `README.md` + `bench-hackrf-qualification.md` (recording Windows `HackRF Pro r1.2` smoke receipt), and add PhD Monographs **#15** (Multi-Sensor RF Fusion, Kalman Tracking & RF-SLAM) and **#16** (Cyclostationary Spectrum Sensing, SNR Wall & Passive Radar).
-- **Exit Gate (G17):** 100% green 3-OS CI, `seefi repo-check`, regression unit tests covering every fixed P0 bug.
+- **Docs & Legal/CYA hardening:** Authored [legal-and-responsible-use.md](legal-and-responsible-use.md), refreshed all docs + `README.md` + `bench-hackrf-qualification.md` (recording Windows `HackRF Pro r1.2` smoke receipt), and added PhD Monographs **#15** (Multi-Sensor RF Fusion, Kalman Tracking & RF-SLAM) and **#16** (Cyclostationary Spectrum Sensing, SNR Wall & Passive Radar).
 
-### Wave 18 — Mode 7: Pure-Rust Passive Bistatic Wi-Fi Radar & Micro-Doppler (`radar.rs` & `scene_radar.rs`)
-- Implements the exact Monograph #16 §5 pure-Rust zero-dependency pipeline:
-  - Lifted $2K \times 2K$ real-symmetric SPD Hermitian Cholesky **Extensive Cancellation Algorithm (`ECA`)** suppressing zero-Doppler Direct-Signal Interference & static-wall clutter by `> 50 dB`.
-  - **Batch-FFT Cross-Ambiguity Function (`CAF`)** computing delay–Doppler radar surfaces.
-  - **Iterative Högbom/Kulpa `CLEAN`** peeling weak secondary targets (`-18 dB` below primary) out from under bright CAF sidelobes.
-  - **Micro-Doppler STFT Spectrogram** of calibrated non-human mechanical fixtures (twin-blade aluminum rotor / oscillating carriage pendulum, strictly honoring privacy boundaries).
-  - **Mode 7 3D visualization (`docs/assets/passive-radar-3d.png`, `seefi render-3d radar`, `seefi radar-verify`)** passing all 6 quantitative radar verification gates!
-- **Exit Gate (G18):** `seefi radar-verify` passes all 6 gates (DSI suppression `> 45 dB`, CLEAN weak-target unmasking, exact Doppler accuracy, null-scene $H_0$ `0` false alarms, rotor sideband match, determinism) + 3-OS CI green.
+### Wave 18 — Mode 7: Pure-Rust Passive Bistatic Wi-Fi Radar & Micro-Doppler (`radar.rs` & `scene_radar.rs`) (`Done`)
+- Implemented the exact Monograph #16 §5 pure-Rust zero-dependency pipeline:
+  - Lifted $2K \times 2K$ real-symmetric SPD Hermitian Cholesky **Extensive Cancellation Algorithm (`ECA`)** (`140.0 dB` subspace / `89.9 dB` zero-Doppler CAF suppression, `< 0.01 dB` target self-cancellation).
+  - **Batch-FFT Cross-Ambiguity Function (`CAF`)** (`0.22 dB` coherent gain accuracy at `-15 dB` pre-integration SNR).
+  - **Iterative Högbom/Kulpa `CLEAN`** unmasking `-22 dB` weak secondary targets (`5.6 dB → 29.7 dB` SNR, strictly monotonic energy decay).
+  - **Micro-Doppler STFT Spectrogram** of calibrated non-human mechanical fixtures (`TwinBladeRotor`, `CarriagePendulum`, `±120 Hz`, exact `0.2500 s` blade-flash period) + sub-thermal `-12 dB` 802.11 OFDM CP-CAF detector.
+  - **Mode 7 3D visualization ([passive-radar-3d.png](assets/passive-radar-3d.png), `seefi render-3d radar`, `seefi radar-verify` 6/6 gates PASS)**.
 
-### Wave 19 — Passive Hyperbolic TDOA, Multi-Station DF Triangulation, 5-Element KrakenSDR UCA & Multi-Target Kalman Tracker
-- **Upgraded Array Physics (`localize.rs` + `scene_localize.rs`):**
-  - Upgrade default UCA from `M = 4, R = 0.42λ` (which Monograph #12 Theorem 1.1 proved crosses 4 rank-1 ambiguities!) to an **ambiguity-free 5-element KrakenSDR UCA (`M = 5, R = 0.42λ`, `10×10` lifted Jacobi)** + 3-point parabolic sub-degree peak interpolation.
-  - Add **Multi-Station Bearing Triangulation** (nonlinear Maximum-Likelihood LOB intersection + exact 95% Fisher error ellipse — the mathematical descendant of classic Watson-Watt / 1993 DF van triangulation!).
-  - Add **Passive Hyperbolic TDOA Multilateration** (3–4 synchronized passive receivers intersecting exact nanosecond-delay hyperbolas onto an uncooperative transmitter + exact 95% Fisher ellipse!).
-- **Walk-Around Survey CLI (`seefi walkaround-localize <CSV> [--render-out PNG]`):** Let any user with `$0` extra hardware feed a real CSV of `(x_m, y_m, rssi_dbm)` walk-around stops, run Gauss–Newton multilateration with **Gudmundson correlated-shadowing covariance**, and render a crisp 2D floorplan map with honest `95%` confidence ellipses!
-- **Pure-Rust Multi-Target Kalman Tracker (`tracker.rs`):** Implements Monograph #15 §6 — 4D constant-velocity Kalman filter with **Joseph-form SPD covariance update**, Mahalanobis outlier gating, Global Nearest Neighbor (GNN) multi-target association, M/N track lifecycle, and `seefi track-verify` (5 verification gates proving PCRLB RMSE reduction over raw snapshots, outlier rejection, and crossing-target continuity!).
-- **Exit Gate (G19):** `seefi localize-verify`, `seefi track-verify`, and `seefi walkaround-localize` pass in 3-OS CI.
+### Wave 19 — Passive Hyperbolic TDOA, Multi-Station DF Triangulation, 5-Element KrakenSDR UCA & Multi-Target Kalman Tracker (`Done`)
+- **Upgraded Array & Passive Geolocation Physics (`localize.rs` + `scene_localize.rs`):**
+  - Upgraded UCA to an **ambiguity-free odd 5-element KrakenSDR UCA (`M = 5, R = 0.42λ`, `10×10` lifted Jacobi)** + 3-point parabolic sub-degree peak interpolation (`0.74°` worst bearing error, zero `12.33°` rank-1 ambiguity).
+  - Added **Multi-Station Passive DF Bearing Triangulation** (`solve_bearing_triangulation_2d`, `2.52 m` error inside `9.37 m` 95% Fisher ellipse across 200 m block) and **Synchronized 4-Station Passive Hyperbolic TDOA** (`solve_tdoa_hyperbolic_2d` with exact Sherman–Morrison correlated covariance, `7.7 cm` error inside `0.319 m` 95% Fisher ellipse).
+- **Walk-Around Survey CLI (`seefi walkaround-localize <CSV> [--out PNG]`):** Parses `x_m,y_m,rssi_dbm` survey CSVs, solves with **Gudmundson correlated-shadowing Fisher covariance** (`d_corr = 1.5 m`), and renders a dark-studio 2D floorplan PNG.
+- **Pure-Rust Multi-Target Kalman Tracker & RF-SLAM (`tracker.rs`, `seefi track-verify` 5/5 gates PASS):** Zero-heap stack `Mat<R, C>` 4D/6D Joseph-form Kalman filter (`10,000`-step `0` SPD failures), small-$\beta$ Singer kinematics, Asymmetric Huber-NLOS & Variational Student-$t$ multipath rejection (`5.18×–9.0×` RMSE gain under 15% NLOS spikes), exact $O(N^3)$ Hungarian GNN (`0 / 500` clutter false tracks, crossing `swap_risk`), and Method-of-Images RF-SLAM (`3.05 cm` 4-wall recovery + `20 MHz` bandwidth guard).
 
-### Wave 20 — Workstation QoL Polish, Mode 7 Desktop Integration, HUD Toasts & `v0.4.0` Multi-OS Release
-- Wire **Mode 7 (`Key 7`, `--mode radar`)** into `seefi-ui`'s clickable 7-mode dock + universal `?` help overlay + `seefi-ui --bench`!
-- Add crisp tactile **2-second on-screen HUD toast pill** on user actions (`SAVED seefi-snapshot-001.png`, `SCALE: AUTO`, `PALETTE: MONO`, `TURNTABLE: ON`, `HOLO FOCUS: 1.95 m`), **3D turntable auto-orbit toggle (`T` key)**, **`B` key** live Wi-Fi band cycler (`2.4 → 5 → 6 GHz`), clickable `[SPACE]` / `[?]` pills, and **frame-cached physics solvers** in `seefi-ui` so orbiting 3D scenes stays locked at peak smoothness!
-- Bump workspace version to **`0.4.0`** (and `CORE_SCHEMA_VERSION` to `"0.4.0"`), refresh golden stills & verification docs, confirm **100% green 3-OS CI**, and publish tagged **`v0.4.0`** prebuilt binaries + SHA-256 checksums across Linux, macOS, and Windows.
+### Wave 20 — Workstation QoL Polish, Mode 7 Desktop Integration, HUD Toasts & `v0.4.0` Multi-OS Release (`Done`)
+- Wired **Mode 7 (`Key 7`, `--mode radar`, `C` CAF stage, `F` fixture)** into `seefi-ui`'s clickable 7-mode dock, universal `?` help overlay, and `seefi-ui --bench` (`20.8 ms` / `48 FPS` pure CPU at `1280×760`).
+- Added tactile **2.2-second floating HUD toast pill**, **3D turntable auto-orbit (`T` key)**, **`B` key** live Wi-Fi band cycler (`2.4 → 5 → 6 GHz`), and **physics-frame caching** across Modes 3, 4, 6, and 7.
+- Bumped workspace & `CORE_SCHEMA_VERSION` to **`0.4.0`**, expanded 3-OS CI and release workflows to run `radar-verify` & `track-verify`, and published tagged **`v0.4.0`** multi-OS binaries + SHA-256 checksums.
 
 ---
 

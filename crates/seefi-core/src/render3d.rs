@@ -1072,7 +1072,7 @@ impl Canvas3D {
         cur_x += (mode_w as f32) + 12.0;
 
         // Right controls pill
-        let ctrl_lbl = "[1-6] MODES  ·  DRAG ORBIT";
+        let ctrl_lbl = "[1-7] MODES  ·  DRAG ORBIT";
         let ctrl_w = (measure_text(ctrl_lbl, 9.2) + 16.0).round() as i32;
         let ctrl_x = w - 12 - ctrl_w;
         if (cur_x + measure_text(telemetry, 10.0) + 16.0) < (ctrl_x as f32) {
@@ -1282,42 +1282,83 @@ fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
 
 /// Draw the floating anodized 6-mode interactive bottom dock for `seefi-ui` and return
 /// the exact `(x, y, w, h)` click hit-boxes for modes `1..=6`.
-#[must_use]
+/// Draw a floating translucent HUD toast notification pill (top-center) for tactile UX feedback.
+pub fn draw_hud_toast(fb: &mut FrameBuffer, message: &str, alpha: f32, palette: PaletteKind) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.02 || message.is_empty() {
+        return;
+    }
+    let w = fb.width as i32;
+    let font_sz = 10.2;
+    let pad_x = 14.0;
+    let pill_w = ((measure_text(message, font_sz) + pad_x * 2.0).round() as i32).min(w - 24);
+    let pill_h = 26;
+    let x = ((w - pill_w) / 2).max(12);
+    let y = 46;
+    let accent = match palette {
+        PaletteKind::RadioLight => tokens::AMBER_ACCENT,
+        PaletteKind::Mono => tokens::TEXT_PRIMARY,
+    };
+    fb.fill_rounded_rect_aa(
+        x,
+        y,
+        pill_w,
+        pill_h,
+        6.0,
+        Rgb8::new(0x0D, 0x13, 0x1D),
+        0.90 * a,
+        Some((accent, 0.90 * a)),
+    );
+    fb.draw_text_aa(
+        (x as f32) + pad_x,
+        (y as f32) + 8.0,
+        message,
+        font_sz,
+        1.22,
+        tokens::TEXT_PRIMARY,
+        0.98 * a,
+    );
+}
+
+/// Draw the interactive clickable 7-mode bottom navigation dock across all 2D & 3D modes.
 pub fn draw_mode_dock(
     fb: &mut FrameBuffer,
     active_index: usize,
     palette: PaletteKind,
-) -> [(i32, i32, i32, i32); 6] {
-    const LABELS_FULL: [&str; 6] = [
+) -> [(i32, i32, i32, i32); 7] {
+    const LABELS_FULL: [&str; 7] = [
         "[1] 2D SPEC",
         "[2] 3D TERRAIN",
         "[3] 3D RTI",
         "[4] 3D EMITTERS",
         "[5] 3D FRESNEL",
         "[6] 3D HOLO",
+        "[7] 3D RADAR",
     ];
-    const LABELS_COMPACT: [&str; 6] = ["1 SPEC", "2 TRN", "3 RTI", "4 LOC", "5 FRN", "6 HOLO"];
+    const LABELS_COMPACT: [&str; 7] = [
+        "1 SPEC", "2 TRN", "3 RTI", "4 LOC", "5 FRN", "6 HOLO", "7 RDR",
+    ];
 
     let w = fb.width as i32;
     let h = fb.height as i32;
-    let compact = w < 940;
+    let compact = w < 1060;
     let labels = if compact {
         &LABELS_COMPACT
     } else {
         &LABELS_FULL
     };
-    let font_sz = if compact { 8.4 } else { 9.3 };
-    let pad_x = if compact { 7.0 } else { 11.0 };
-    let gap = if compact { 4 } else { 6 };
+    let font_sz = if compact { 8.3 } else { 9.2 };
+    let pad_x = if compact { 6.5 } else { 10.0 };
+    let gap = if compact { 4 } else { 5 };
     let pill_h = 22;
-    let mut widths = [0i32; 6];
+    let mut widths = [0i32; 7];
     let mut total_w = 0i32;
     for (i, &lbl) in labels.iter().enumerate() {
         let pw = (measure_text(lbl, font_sz) + pad_x * 2.0).round() as i32;
         widths[i] = pw;
         total_w += pw;
     }
-    total_w += gap * 5;
+    total_w += gap * 6;
 
     let dock_pad = 6;
     let dock_w = total_w + dock_pad * 2;
@@ -1354,7 +1395,7 @@ pub fn draw_mode_dock(
         Some((border_col, 0.85)),
     );
 
-    let mut rects = [(0i32, 0i32, 0i32, 0i32); 6];
+    let mut rects = [(0i32, 0i32, 0i32, 0i32); 7];
     let mut cx = dock_x + dock_pad;
     let py = dock_y + dock_pad;
     for (i, &lbl) in labels.iter().enumerate() {
@@ -1385,12 +1426,12 @@ pub fn draw_mode_dock(
     rects
 }
 
-/// Draw the universal keyboard & mouse control overlay across all six 2D and 3D workstation modes.
+/// Draw the universal keyboard & mouse control overlay across all seven 2D and 3D workstation modes.
 pub fn draw_universal_help_overlay(fb: &mut FrameBuffer, mode_index: usize, palette: PaletteKind) {
     let w = fb.width as i32;
     let h = fb.height as i32;
-    let card_w = 560.min(w - 40);
-    let card_h = 318.min(h - 90);
+    let card_w = 580.min(w - 40);
+    let card_h = 342.min(h - 90);
     let x = (w - card_w) / 2;
     let y = (h - card_h) / 2;
 
@@ -1413,7 +1454,7 @@ pub fn draw_universal_help_overlay(fb: &mut FrameBuffer, mode_index: usize, pale
     fb.draw_text_aa(
         (x + 18) as f32,
         (y + 16) as f32,
-        "SEEFI 2D + 3D WORKSTATION CONTROLS",
+        "SEEFI 2D + 3D WORKSTATION CONTROLS (7 MODES)",
         12.0,
         1.40,
         accent,
@@ -1421,20 +1462,20 @@ pub fn draw_universal_help_overlay(fb: &mut FrameBuffer, mode_index: usize, pale
     );
     fb.hline(x + 16, x + card_w - 16, y + 36, border_col);
 
-    let mode_note = if mode_index == 5 {
-        "Sweep 3D Wi-Fi Holography ASM focus depth R (1.10 - 2.90 m)"
-    } else {
-        "Shift 2D display scale bounds +/- 5 dB"
+    let mode_note = match mode_index {
+        5 => "Sweep 3D Wi-Fi Holography ASM focus depth R (1.10 - 2.90 m)",
+        6 => "Mode 7: [C] cycle CAF (PRE-ECA/ECA/CLEAN) · [F] cycle fixture",
+        _ => "Shift 2D display scale bounds +/- 5 dB · [B] live Wi-Fi band",
     };
 
-    let rows: [(&str, &str); 11] = [
+    let rows: [(&str, &str); 12] = [
         (
-            "1 - 6 / CLICK",
-            "Switch modes: 2D Spec, Terrain, RTI, Emitters, Fresnel, Holo",
+            "1 - 7 / CLICK",
+            "Switch modes: 2D Spec, Terrain, RTI, Emitters, Fresnel, Holo, Radar",
         ),
         (
-            "LEFT DRAG",
-            "Orbit 3D camera 360 deg (az / el) around active scene",
+            "LEFT DRAG / T",
+            "Orbit 3D camera 360 deg  /  Toggle turntable auto-orbit",
         ),
         (
             "SCROLL / + -",
@@ -1447,10 +1488,14 @@ pub fn draw_universal_help_overlay(fb: &mut FrameBuffer, mode_index: usize, pale
         ("SPACE", "Freeze / resume live replay & 3D animation"),
         ("M", "Toggle Radio-Light Oklab vs. CIE-Y Monochrome palette"),
         (
-            "D",
-            "Toggle Positive-Peak vs. Linear-RMS detector (2D Spectrum)",
+            "D  /  L",
+            "Toggle Peak vs. Linear-RMS  /  Toggle Locked vs. Auto scale",
         ),
-        ("L", "Toggle locked vs. auto display scale bounds"),
+        (
+            "C  /  F",
+            "Mode 7 Radar: cycle CAF stage  /  cycle mechanical fixture",
+        ),
+        ("B", "Live OS Wi-Fi mode: cycle band (2.4 -> 5 -> 6 GHz)"),
         ("[ / ]", mode_note),
         (
             "S  /  R",
@@ -1468,7 +1513,7 @@ pub fn draw_universal_help_overlay(fb: &mut FrameBuffer, mode_index: usize, pale
             (x + 20) as f32,
             cy,
             k,
-            9.5,
+            9.4,
             1.25,
             tokens::TEXT_PRIMARY,
             0.96,
@@ -1477,7 +1522,7 @@ pub fn draw_universal_help_overlay(fb: &mut FrameBuffer, mode_index: usize, pale
             (x + 132) as f32,
             cy,
             desc,
-            9.4,
+            9.2,
             1.08,
             tokens::TEXT_MUTED,
             0.94,
