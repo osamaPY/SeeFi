@@ -25,6 +25,7 @@ use seefi_core::live_hackrf::{HackRfSweepArgs, LiveSessionOptions, LiveSweepSess
 use seefi_core::localize::run_canonical_localization;
 use seefi_core::palette::PaletteKind;
 use seefi_core::provenance::{DetectorMode, GainConfig, SourceKind};
+use seefi_core::radar::{CafDisplayStage, RadarFixtureKind, verify_passive_radar_gates};
 use seefi_core::render::{
     RenderConfig, ScaleBounds, render_ascii_preview, render_instrument, render_trace_svg,
 };
@@ -36,6 +37,7 @@ use seefi_core::rti_ingest::{
 use seefi_core::scene_fresnel::{Fresnel3DConfig, render_canonical_fresnel_3d};
 use seefi_core::scene_holography::{Holography3DConfig, render_canonical_holography_3d};
 use seefi_core::scene_localize::{Localize3DConfig, render_canonical_emitters_3d};
+use seefi_core::scene_radar::{Radar3DConfig, render_canonical_radar_3d};
 use seefi_core::scene_rti::{Rti3DConfig, render_canonical_rti_3d, render_rti_3d};
 use seefi_core::scene_terrain::{Terrain3DConfig, render_terrain_3d};
 use seefi_core::sha256::sha256_hex;
@@ -90,20 +92,24 @@ fn print_help() {
         "                                          Render bit-exact headless instrument still"
     );
     println!(
-        "  render-3d <terrain|rti|emitters|fresnel|holography> --out <FILE.png> [--meta <META_JSON>]"
+        "  render-3d <terrain|rti|emitters|fresnel|holography|radar> --out <FILE.png> [--meta <META_JSON>]"
     );
     println!(
-        "            [--yaw DEG] [--pitch DEG] [--time-s SEC] [--focus-m R] [--auto-scale] [--width W] [--height H] [--mono]"
+        "            [--yaw DEG] [--pitch DEG] [--time-s SEC] [--focus-m R] [--fixture rotor|pendulum|dual|null]"
+    );
+    println!(
+        "            [--stage pre-eca|post-eca|post-clean] [--auto-scale] [--width W] [--height H] [--mono]"
     );
     println!("                                          Render pure-Rust 3D visualization still");
     println!(
         "  rti-verify                              Verify multi-node through-wall RTI inverse solver"
     );
-    println!(
-        "  localize-verify                         Verify 3D FTM multilateration + 4-antenna MUSIC AoA"
-    );
+    println!("  localize-verify                         Verify 3D FTM multilateration + MUSIC AoA");
     println!(
         "  holo-verify                             Verify 6-gate 3D Wi-Fi holography / ASM / TDBP suite"
+    );
+    println!(
+        "  radar-verify                            Verify 6-gate passive bistatic radar / ECA / CLEAN / STFT"
     );
     println!("  verify [--out-dir <DIR>]                Run full Gate G1 offline acceptance suite");
     println!("  live-hackrf --low-mhz <M> --high-mhz <M> [--bin-hz <W>] [--lna <DB>] [--vga <DB>]");
@@ -656,9 +662,48 @@ fn cmd_render_3d(args: &[String]) -> Result<(), String> {
                 .map_err(|e| e.to_string())?
                 .1
         }
+        "radar" | "passive-radar" => {
+            let fixture = match parse_flag_value(args, "--fixture").unwrap_or("rotor") {
+                "rotor" | "twin-blade" => RadarFixtureKind::TwinBladeRotor,
+                "pendulum" | "carriage" => RadarFixtureKind::CarriagePendulum,
+                "dual" | "contrast" => RadarFixtureKind::DualTargetContrast,
+                "null" | "h0" => RadarFixtureKind::NullSceneH0,
+                other => {
+                    return Err(format!(
+                        "unknown --fixture '{other}' (expected rotor, pendulum, dual, or null)"
+                    ));
+                }
+            };
+            let caf_stage = match parse_flag_value(args, "--stage").unwrap_or("post-clean") {
+                "pre-eca" | "raw" => CafDisplayStage::PreEca,
+                "post-eca" | "eca" => CafDisplayStage::PostEca,
+                "post-clean" | "clean" => CafDisplayStage::PostClean,
+                other => {
+                    return Err(format!(
+                        "unknown --stage '{other}' (expected pre-eca, post-eca, or post-clean)"
+                    ));
+                }
+            };
+            let mut cfg = Radar3DConfig {
+                width,
+                height,
+                palette,
+                fixture,
+                caf_stage,
+                time_sec,
+                ..Radar3DConfig::default()
+            };
+            if let Some(y) = yaw_opt {
+                cfg.camera.yaw_deg = y;
+            }
+            if let Some(p) = pitch_opt {
+                cfg.camera.pitch_deg = p;
+            }
+            render_canonical_radar_3d(cfg).map_err(|e| e.to_string())?.1
+        }
         other => {
             return Err(format!(
-                "unknown 3D mode '{other}' (expected 'terrain', 'rti', 'emitters', 'fresnel', or 'holography')"
+                "unknown 3D mode '{other}' (expected 'terrain', 'rti', 'emitters', 'fresnel', 'holography', or 'radar')"
             ));
         }
     };
@@ -787,6 +832,23 @@ fn run_holo_verify() -> Result<(), String> {
         r.gate6_free_space_shift_m,
         r.gate6_compensated_err_m,
         r.gate6_strehl_gain,
+    );
+    Ok(())
+}
+
+fn run_radar_verify() -> Result<(), String> {
+    let report = verify_passive_radar_gates().map_err(|e| e.to_string())?;
+    for gate in &report.gates {
+        let status = if gate.passed { "PASS" } else { "FAIL" };
+        println!("  [{status}] {} — {}", gate.name, gate.detail);
+    }
+    if !report.all_passed() {
+        return Err("one or more passive radar verification gates failed".to_owned());
+    }
+    println!(
+        "PASS: 6-gate passive bistatic Wi-Fi radar verified ({}/{} gates PASS)",
+        report.gates.len(),
+        report.gates.len()
     );
     Ok(())
 }
@@ -1738,6 +1800,13 @@ fn main() -> ExitCode {
             }
         },
         Some("holo-verify") | Some("holography-verify") => match run_holo_verify() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("FAIL: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("radar-verify") => match run_radar_verify() {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("FAIL: {err}");
