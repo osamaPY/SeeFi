@@ -90,7 +90,7 @@ fn check_markdown_docs(root: &Path, errors: &mut Vec<String>) -> usize {
         let mut fence_count: usize = 0;
         let mut stripped_lines = Vec::new();
         for line in text.lines() {
-            if line.starts_with("```") {
+            if line.trim_start().starts_with("```") {
                 fence_count += 1;
                 in_fence = !in_fence;
                 continue;
@@ -172,9 +172,27 @@ fn strip_math_and_inline_code(input: &str) -> String {
             continue;
         }
         if bytes[i] == b'$' && (i == 0 || bytes[i - 1] != b'\\') {
-            in_inline_math = !in_inline_math;
-            i += 1;
-            continue;
+            if in_inline_math {
+                in_inline_math = false;
+                i += 1;
+                continue;
+            }
+            // Only enter inline math if a matching unescaped '$' exists later on the same line
+            // (so prose currency like "$0 hardware [link](path.md)" never blinds link checks).
+            let mut k = i + 1;
+            let mut has_close = false;
+            while k < len && bytes[k] != b'\n' {
+                if bytes[k] == b'$' && bytes[k - 1] != b'\\' {
+                    has_close = true;
+                    break;
+                }
+                k += 1;
+            }
+            if has_close {
+                in_inline_math = true;
+                i += 1;
+                continue;
+            }
         }
         if in_inline_math {
             if bytes[i] == b'\n' {

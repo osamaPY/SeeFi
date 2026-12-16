@@ -13,10 +13,10 @@ Click the bottom mode dock or press **`1`–`6`** in `seefi-ui` to switch live b
 | 3D Topographic Spectral Landscape (Key `2`) | 3D Through-Wall Radio Tomographic Imaging (Key `3`) |
 |---|---|
 | ![SeeFi 3D spectral terrain](docs/assets/terrain-3d.png) | ![SeeFi 3D through-wall RTI room heatmap](docs/assets/rti-through-wall-3d.png) |
-| Peak-preserving `(Freq × Time × Power)` topography with carved unbridged gap canyons (works with **`$0` laptop Wi-Fi**, **1 SDR**, or offline replay). | Exact Wilson–Patwari Tikhonov-MAP Cholesky inverse solver across **12 ESP32 nodes / 66 links** (`0.110 m` through-wall accuracy even with 26% dropped links, 90% uncertainty rings, top-down slice). |
+| Peak-preserving `(Freq × Time × Power)` topography with carved unbridged gap canyons (works with **`$0` laptop Wi-Fi**, **1 SDR**, or offline replay). | Exact Wilson–Patwari Tikhonov-MAP Cholesky inverse solver across **12 ESP32 nodes / 66 links** (`0.110 m` synthetic through-wall error even with 26% dropped links, 90% uncertainty rings, top-down slice). |
 | **3D Emitter Localization & MUSIC AoA (Key `4`)** | **3D Fresnel-Zone & Multipath EM Wavefield (Key `5`)** |
 | ![SeeFi 3D emitter localization and MUSIC AoA](docs/assets/emitters-3d.png) | ![SeeFi 3D Fresnel-zone and multipath EM wavefield](docs/assets/fresnel-wavefield-3d.png) |
-| 802.11mc FTM 3D multilateration (`0.156 m` accuracy) + **4-antenna complex Hermitian MUSIC AoA** (`0.68°` bearing error), exact 95% Fisher confidence ellipsoids & polar rose. | Exact `2.437 GHz` nested 3D Fresnel ellipsoids ($n=1, 2$), Method-of-Images wall/ceiling/floor specular bounces, and bistatic phase-sensitivity wave fringes. |
+| 802.11mc FTM 3D multilateration (`0.156 m` synthetic error) + **coherent complex Hermitian MUSIC AoA** (`0.68°` synthetic bearing error), exact 95% Fisher confidence ellipsoids & polar rose. | Exact `2.437 GHz` nested 3D Fresnel ellipsoids ($n=1, 2$), Method-of-Images wall/ceiling/floor specular bounces, and bistatic phase-sensitivity wave fringes. |
 
 ### Mode 6 — 3D Wi-Fi Holography & Synthetic Aperture Backprojection (Key `6`)
 
@@ -47,7 +47,7 @@ seefi scan-wifi                     # Zero-hardware live OS Wi-Fi scan (Windows/
 seefi-ui --live-wifi                # Live scrolling 2D & 3D spectrum from your own Wi-Fi radio!
 seefi-ui                            # Keys 1-6 or clickable dock | Drag orbit | [ / ] holo focus | ? help
 seefi-ui --mode holography          # Launch directly into Mode 6 3D Wi-Fi Holography
-seefi-ui --live-rti mesh.csv        # Stream real multi-node ESP32 through-wall RTI telemetry
+seefi-ui --live-rti <MESH_LOG.csv>  # Stream recorded/piped ESP32 through-wall RTI telemetry
 
 # Run all built-in offline physics & ingestor verification suites:
 seefi doctor && seefi verify && seefi rti-verify && seefi localize-verify && seefi holo-verify
@@ -61,16 +61,21 @@ seefi verify-rti-stream && seefi verify-wifi-scan
 
 ## Documentation
 
+- [Legal, Regulatory, Safety & Responsible Use Notice](docs/legal-and-responsible-use.md) — warranty disclaimer, FCC/ETSI/ISED RF compliance, consent & privacy boundaries, and SDR front-end hardware input-power safety.
 - [Hardware & Live Sensing Guide (Zero Python)](docs/hardware-mesh-guide.md) — `$0` laptop Wi-Fi scanning & walk-around localization, copy-pasteable pure-C ESP-NOW firmware for an 8–12 node through-wall ESP32 RTI mesh (`seefi live-rti`), ESP32-S3/C5 CSI bench (`seefi live-csi`), and HackRF Pro / KrakenSDR notes.
-- [3D spatial & EM physics verification](docs/spatial-3d-verification.md) — mathematical derivations, 6-gate holography & solver verification (`0.110 m` through-wall RTI, `0.156 m` FTM, `0.68°` MUSIC AoA, `0.095 m` walk-around RSS), hardware requirements, and pure-CPU 3D redraw benchmarks (`16–43 ms` @ `1280×760`).
+- [3D spatial & EM physics verification](docs/spatial-3d-verification.md) — mathematical derivations, 6-gate holography & synthetic solver verification (`0.110 m` RTI, `0.156 m` FTM, `0.68°` MUSIC AoA, `0.095 m` homogeneous synthetic walk-around RSS vs. `1.5–4.0 m` real-world shadowing), hardware requirements, and pure-CPU 3D redraw benchmarks (`16–43 ms` @ `1280×760`).
 - [2D visual verification, Gate G1 stills & desktop benchmarks](docs/visual-verification.md) — `1440×860` studio-metrology hero, paused hop/burst/gap, zoomed help overlay, `800×600`, high-contrast monochrome, matched textual summary, and `seefi-ui` `p99` redraw latency.
-- [Engineering roadmap & wave schedule](docs/roadmap.md) — locked ADRs, 0-external-crate core/CLI policy, and gated waves.
-- [HackRF Pro Linux bench qualification runbook](docs/bench-hackrf-qualification.md) — receive-only process-isolated `hackrf_sweep` adapter & bench checklist (software adapter verified in 3-OS CI; physical hardware run pending owned equipment).
+- [Engineering roadmap & wave schedule](docs/roadmap.md) — locked ADRs, completed Waves 0–16, active Waves 17–20 (`v0.4.0`), and physical hardware qualification track.
+- [HackRF Pro receive-only bench qualification runbook](docs/bench-hackrf-qualification.md) — receive-only `hackrf_sweep` adapter, recorded Windows x64 `HackRF Pro r1.2` (`fw 2026.01.3`) smoke test (`120 sweeps/s` @ 2.4 GHz, `12 GHz/s` @ 5 GHz, `0` drops/gaps), and open calibrated-CW Gate G3 checklist.
 - [Track 2 offline CSI verification & Gate G4 baselines](docs/csi-offline-verification.md) — 4 frozen zero-dep non-ML baselines (`b1-espectre-mvs`, `b2-rmt-eigen`, `b3-widetect-acf`, `b4-cusum-glrt`), cross-day Garwood/Clopper–Pearson evaluation, spillover gate, and abstention verification on synthetic physics fixtures.
 - [Consented lab ESP32-S3 / ESP32-C5 CSI bench runbook](docs/bench-csi-qualification.md) — MAC-scrubbing USB-UART streaming ingestor, calibrated vertical-cylinder fixture, multi-day holdout & spillover gate protocol (physical hardware bench run pending owned equipment).
 - [Research and test plan](docs/research.md) · [How Wi-Fi sensing works](docs/how-wifi-sensing-works.md) · [Visual direction](docs/visual-direction.md).
-- [PhD-level foundational library](docs/foundations/README.md) — **14 monographs (~8,400 lines)** covering RF propagation, SDR spectral estimation, Wi-Fi CSI/802.11bf, detection theory & privacy, perceptual color science, harmonic/inverse math, EM scattering, art in technology, open-source teardown, minimal-dependency Rust architecture, Radio Tomographic Imaging & inverse scattering, MUSIC/ESPRIT/SpotFi/FTM array processing, Wi-Fi holography & passive radar, and zero-dep safe-Rust 3D scientific rendering.
+- [PhD-level foundational library](docs/foundations/README.md) — **16 monographs (~10,400 lines)** covering RF propagation, SDR spectral estimation, Wi-Fi CSI/802.11bf, detection theory & privacy, perceptual color science, harmonic/inverse math, EM scattering, art in technology, open-source teardown, minimal-dependency Rust architecture, Radio Tomographic Imaging & inverse scattering, MUSIC/ESPRIT/SpotFi/FTM array processing, Wi-Fi holography & passive radar, zero-dep safe-Rust 3D rendering, multi-sensor RF fusion/Kalman tracking/RF-SLAM, and cyclostationary spectrum sensing & RF fingerprinting limits.
+
+## Legal, Regulatory & Responsible Use Notice
+
+> **Provided "AS IS" for educational, scientific, and hobbyist RF experimentation only** (MIT OR Apache-2.0). **Not certified or suitable for life-safety, medical/vital-sign monitoring, intrusion/security alarms, emergency response, or covert/non-consensual surveillance.** Operate live SDR, Wi-Fi, or ESP32 sensing strictly inside owned or explicitly consented spaces and in compliance with local RF & privacy laws (FCC Part 15, ETSI/CE, ISED, etc.). Never connect transmitters directly to an SDR RX port without adequate attenuation (HackRF max RX input: `-5 dBm` amp ON / `+10 dBm` OFF). See [docs/legal-and-responsible-use.md](docs/legal-and-responsible-use.md) for full terms, safety rules, and privacy boundaries.
 
 Pure-Rust, minimal-dependency architecture: **`0` external crates** in `seefi-core` + `seefi-cli`, and only **`winit` + `softbuffer`** in `seefi-ui` (`#![forbid(unsafe_code)]`, zero GPU crates, zero Python anywhere in the repo or CI — enforced automatically by `seefi repo-check`). No account, telemetry, background capture, sharing, or Electron.
 
-**Status:** Waves 0–16 (`v0.3.0`) are implemented and CI-verified across Linux, macOS, and Windows (pure-Rust 2D studio-metrology waterfall + 5 interactive 3D RF physics modes with clickable 6-mode dock & Reverse-Z `1/z` rasterizer, Mode 6 Wi-Fi Holography ASM/TDBP with 6 verification gates, live multi-node ESP32 RTI mesh ingestor with masked dropped-link inversion, zero-hardware 3-OS Wi-Fi scanner & walk-around AP localizer, receive-only `hackrf_sweep` adapter, 4 frozen Track 2 CSI baselines, 14 PhD monographs, 1-command `.sh`/`.ps1` installers, and multi-OS release workflow). Physical HackRF Pro, ESP32-S3/C5, and coherent UCA hardware bench qualification runs remain explicitly pending owned equipment.
+**Status:** Waves 0–17 are implemented and CI-verified across Linux, macOS, and Windows (pure-Rust 2D studio-metrology waterfall + 5 interactive 3D RF physics modes with clickable 6-mode dock, Reverse-Z `1/z`, auto-scale verified on physical `HackRF Pro r1.2` hardware, Mode 6 Wi-Fi Holography ASM/TDBP, live multi-node ESP32 RTI ingestor with masked dropped-link inversion, zero-hardware 3-OS Wi-Fi scanner & walk-around localizer, 4 frozen Track 2 CSI baselines, 16 PhD monographs, 1-command `.sh`/`.ps1` installers, and multi-OS release workflow). Formal calibrated-CW Gate G3 and physical ESP32 CSI/RTI/UCA lab qualifications remain explicitly open.

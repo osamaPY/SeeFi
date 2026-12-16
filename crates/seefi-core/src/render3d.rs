@@ -216,7 +216,7 @@ impl CameraBasis {
     #[must_use]
     pub fn project(&self, world: Vec3) -> Option<(f32, f32, f32)> {
         let (rx, uy, depth) = self.to_cam(world);
-        if depth <= 0.15 {
+        if !depth.is_finite() || depth <= 0.15 || !rx.is_finite() || !uy.is_finite() {
             return None;
         }
         let inv_z = self.focal_px / depth;
@@ -266,7 +266,8 @@ impl Canvas3D {
         let vp_x = 0;
         let vp_y = status_h;
         let vp_w = width as i32;
-        let vp_h = ((height as i32) - status_h - footer_h).max(64);
+        let vp_h =
+            ((height as i32) - status_h - footer_h).clamp(32, (height as i32 - status_h).max(32));
 
         // Deep atmospheric radial studio vignette inside the 3D cavity
         let cx = (vp_x as f32) + (vp_w as f32) * 0.5;
@@ -499,7 +500,7 @@ impl Canvas3D {
         write_z: bool,
     ) {
         let area = edge_fn(s0.0, s0.1, s1.0, s1.1, s2.0, s2.1);
-        if area.abs() < 0.05 {
+        if !area.is_finite() || area.abs() < 0.05 {
             return;
         }
         let inv_area = 1.0 / area;
@@ -609,19 +610,38 @@ impl Canvas3D {
         let (Some(sa), Some(sb)) = (self.cam.project(a), self.cam.project(b)) else {
             return;
         };
-        let dx = sb.0 - sa.0;
-        let dy = sb.1 - sa.1;
-        let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
+        let iza_full = 1.0 / (sa.2 - z_bias).max(0.05);
+        let izb_full = 1.0 / (sb.2 - z_bias).max(0.05);
+
+        let Some((t0, t1)) = clip_line_2d(
+            (sa.0, sa.1),
+            (sb.0, sb.1),
+            (
+                (self.vp_x - 2) as f32,
+                (self.vp_y - 2) as f32,
+                (self.vp_x + self.vp_w + 1) as f32,
+                (self.vp_y + self.vp_h + 1) as f32,
+            ),
+        ) else {
+            return;
+        };
+        let x0 = sa.0 + (sb.0 - sa.0) * t0;
+        let y0 = sa.1 + (sb.1 - sa.1) * t0;
+        let x1 = sa.0 + (sb.0 - sa.0) * t1;
+        let y1 = sa.1 + (sb.1 - sa.1) * t1;
+        let iza = iza_full + (izb_full - iza_full) * t0;
+        let izb = iza_full + (izb_full - iza_full) * t1;
+
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let steps = (dx.abs().max(dy.abs()).ceil().clamp(1.0, 4096.0)) as i32;
         let inv_steps = 1.0 / (steps as f32);
         let fb_w = self.fb.width as usize;
 
-        let iza = 1.0 / (sa.2 - z_bias).max(0.05);
-        let izb = 1.0 / (sb.2 - z_bias).max(0.05);
-
         for i in 0..=steps {
             let t = (i as f32) * inv_steps;
-            let fx = sa.0 + dx * t;
-            let fy = sa.1 + dy * t;
+            let fx = x0 + dx * t;
+            let fy = y0 + dy * t;
             let inv_z = iza + (izb - iza) * t;
 
             let ix = fx.floor() as i32;
@@ -809,28 +829,35 @@ impl Canvas3D {
             f0, floor_c, f1, floor_c, f2, floor_c, f3, floor_c, 0.92, 0.08,
         );
 
-        // 1-meter architectural floor grid
-        let nx = room_w.round() as i32;
-        let ny = room_d.round() as i32;
-        for ix in 0..=nx {
-            let x = -hx + (ix as f32);
-            let is_edge = ix == 0 || ix == nx;
+        // 1-meter architectural floor grid (exact borders even for fractional room sizes)
+        let mut x = -hx + 1.0;
+        while x < hx - 0.05 {
             self.draw_line_3d(
                 Vec3::new(x, -hy, 0.002),
                 Vec3::new(x, hy, 0.002),
-                if is_edge { border_c } else { grid_c },
-                if is_edge { 0.80 } else { 0.42 },
+                grid_c,
+                0.42,
                 0.015,
             );
+            x += 1.0;
         }
-        for iy in 0..=ny {
-            let y = -hy + (iy as f32);
-            let is_edge = iy == 0 || iy == ny;
+        let mut y = -hy + 1.0;
+        while y < hy - 0.05 {
             self.draw_line_3d(
                 Vec3::new(-hx, y, 0.002),
                 Vec3::new(hx, y, 0.002),
-                if is_edge { border_c } else { grid_c },
-                if is_edge { 0.80 } else { 0.42 },
+                grid_c,
+                0.42,
+                0.015,
+            );
+            y += 1.0;
+        }
+        for (a, b) in [(f0, f1), (f1, f2), (f2, f3), (f3, f0)] {
+            self.draw_line_3d(
+                Vec3::new(a.x, a.y, 0.002),
+                Vec3::new(b.x, b.y, 0.002),
+                border_c,
+                0.80,
                 0.015,
             );
         }
@@ -882,14 +909,12 @@ impl Canvas3D {
         let card_w = (w1.max(w2) + 20.0).round() as i32;
         let card_h = if subtitle.is_some() { 32 } else { 20 };
 
-        let lx = (ax + offset_px.0).clamp(
-            (self.vp_x + 8) as f32,
-            (self.vp_x + self.vp_w - card_w - 86) as f32,
-        );
-        let ly = (ay + offset_px.1).clamp(
-            (self.vp_y + 8) as f32,
-            (self.vp_y + self.vp_h - card_h - 8) as f32,
-        );
+        let lo_x = (self.vp_x + 8) as f32;
+        let hi_x = ((self.vp_x + self.vp_w - card_w - 86) as f32).max(lo_x);
+        let lo_y = (self.vp_y + 8) as f32;
+        let hi_y = ((self.vp_y + self.vp_h - card_h - 8) as f32).max(lo_y);
+        let lx = (ax + offset_px.0).clamp(lo_x, hi_x);
+        let ly = (ay + offset_px.1).clamp(lo_y, hi_y);
         let card_x = lx.round() as i32;
         let card_y = ly.round() as i32;
 
@@ -1078,7 +1103,10 @@ impl Canvas3D {
 
         // Right-margin calibrated vertical Oklab colorbar
         let cbar_w = 13;
-        let cbar_h = ((self.vp_h as f32) * 0.56).round().clamp(160.0, 420.0) as i32;
+        let max_cbar_h = (self.vp_h - 48).max(48) as f32;
+        let cbar_h = ((self.vp_h as f32) * 0.56)
+            .round()
+            .clamp(48.0, max_cbar_h.min(420.0)) as i32;
         let cbar_x = w - 72;
         let cbar_y = self.vp_y + (self.vp_h - cbar_h) / 2;
         let lut = PaletteLut::cached(palette);
@@ -1129,7 +1157,7 @@ impl Canvas3D {
             );
         }
 
-        // Bottom anodized footer bar
+        // Bottom anodized footer bar (hide right tagline on narrow viewports so text never collides)
         self.fb.fill_rect(0, footer_y, w, footer_h, tokens::BAR_BG);
         self.fb.hline(0, w - 1, footer_y, bezel);
         self.fb.draw_text_aa(
@@ -1141,15 +1169,19 @@ impl Canvas3D {
             tokens::TEXT_MUTED,
             0.94,
         );
-        self.fb.draw_text_right_aa(
-            (w - 14) as f32,
-            (footer_y + 9) as f32,
-            footer_right,
-            9.5,
-            1.12,
-            tokens::TEXT_MUTED,
-            0.82,
-        );
+        let left_w = measure_text(footer_left, 9.5);
+        let right_w = measure_text(footer_right, 9.5);
+        if 14.0 + left_w + 18.0 + right_w < (w - 14) as f32 {
+            self.fb.draw_text_right_aa(
+                (w - 14) as f32,
+                (footer_y + 9) as f32,
+                footer_right,
+                9.5,
+                1.12,
+                tokens::TEXT_MUTED,
+                0.82,
+            );
+        }
     }
 
     /// Draw a compact bottom-left 3D orientation triad gizmo (`X / Y / Z`).
@@ -1256,7 +1288,7 @@ pub fn draw_mode_dock(
     active_index: usize,
     palette: PaletteKind,
 ) -> [(i32, i32, i32, i32); 6] {
-    const LABELS: [&str; 6] = [
+    const LABELS_FULL: [&str; 6] = [
         "[1] 2D SPEC",
         "[2] 3D TERRAIN",
         "[3] 3D RTI",
@@ -1264,17 +1296,23 @@ pub fn draw_mode_dock(
         "[5] 3D FRESNEL",
         "[6] 3D HOLO",
     ];
+    const LABELS_COMPACT: [&str; 6] = ["1 SPEC", "2 TRN", "3 RTI", "4 LOC", "5 FRN", "6 HOLO"];
 
     let w = fb.width as i32;
     let h = fb.height as i32;
-    let compact = w < 900;
+    let compact = w < 940;
+    let labels = if compact {
+        &LABELS_COMPACT
+    } else {
+        &LABELS_FULL
+    };
     let font_sz = if compact { 8.4 } else { 9.3 };
-    let pad_x = if compact { 8.0 } else { 11.0 };
+    let pad_x = if compact { 7.0 } else { 11.0 };
     let gap = if compact { 4 } else { 6 };
     let pill_h = 22;
     let mut widths = [0i32; 6];
     let mut total_w = 0i32;
-    for (i, &lbl) in LABELS.iter().enumerate() {
+    for (i, &lbl) in labels.iter().enumerate() {
         let pw = (measure_text(lbl, font_sz) + pad_x * 2.0).round() as i32;
         widths[i] = pw;
         total_w += pw;
@@ -1284,7 +1322,9 @@ pub fn draw_mode_dock(
     let dock_pad = 6;
     let dock_w = total_w + dock_pad * 2;
     let dock_h = pill_h + dock_pad * 2;
-    let dock_x = ((w - dock_w) / 2).max(8);
+    let min_x = if w >= 560 { 134 } else { 8 };
+    let max_x = (w - dock_w - 8).max(8);
+    let dock_x = ((w - dock_w) / 2).clamp(min_x.min(max_x), max_x);
     let dock_y = (h - 28 - dock_h - 8).max(46);
 
     let (accent, active_fill, idle_fill, border_col) = match palette {
@@ -1317,7 +1357,7 @@ pub fn draw_mode_dock(
     let mut rects = [(0i32, 0i32, 0i32, 0i32); 6];
     let mut cx = dock_x + dock_pad;
     let py = dock_y + dock_pad;
-    for (i, &lbl) in LABELS.iter().enumerate() {
+    for (i, &lbl) in labels.iter().enumerate() {
         let pw = widths[i];
         let active = i == active_index;
         fb.fill_rounded_rect_aa(
@@ -1382,15 +1422,15 @@ pub fn draw_universal_help_overlay(fb: &mut FrameBuffer, mode_index: usize, pale
     fb.hline(x + 16, x + card_w - 16, y + 36, border_col);
 
     let mode_note = if mode_index == 5 {
-        "[ / ]          Sweep 3D Wi-Fi Holography ASM focus depth R (1.10 - 2.90 m)"
+        "Sweep 3D Wi-Fi Holography ASM focus depth R (1.10 - 2.90 m)"
     } else {
-        "[ / ]          Shift 2D display scale bounds +/- 5 dB"
+        "Shift 2D display scale bounds +/- 5 dB"
     };
 
     let rows: [(&str, &str); 11] = [
         (
             "1 - 6 / CLICK",
-            "Switch modes: 2D Spec, Terrain, RTI, Emitters, Fresnel, Holography",
+            "Switch modes: 2D Spec, Terrain, RTI, Emitters, Fresnel, Holo",
         ),
         (
             "LEFT DRAG",
@@ -1410,8 +1450,8 @@ pub fn draw_universal_help_overlay(fb: &mut FrameBuffer, mode_index: usize, pale
             "D",
             "Toggle Positive-Peak vs. Linear-RMS detector (2D Spectrum)",
         ),
-        ("L", "Lock / unlock display scale bounds"),
-        ("FOCUS / SCALE", mode_note),
+        ("L", "Toggle locked vs. auto display scale bounds"),
+        ("[ / ]", mode_note),
         (
             "S  /  R",
             "Save bit-exact PNG still  /  Reset camera, zoom & scale",
@@ -1433,15 +1473,10 @@ pub fn draw_universal_help_overlay(fb: &mut FrameBuffer, mode_index: usize, pale
             tokens::TEXT_PRIMARY,
             0.96,
         );
-        let text = if k == "FOCUS / SCALE" {
-            mode_note
-        } else {
-            desc
-        };
         fb.draw_text_aa(
             (x + 132) as f32,
             cy,
-            text,
+            desc,
             9.4,
             1.08,
             tokens::TEXT_MUTED,
@@ -1461,10 +1496,96 @@ pub fn draw_universal_help_overlay(fb: &mut FrameBuffer, mode_index: usize, pale
 }
 
 #[inline]
+fn clip_line_2d(
+    p0: (f32, f32),
+    p1: (f32, f32),
+    bounds: (f32, f32, f32, f32),
+) -> Option<(f32, f32)> {
+    let (x0, y0) = p0;
+    let (x1, y1) = p1;
+    let (xmin, ymin, xmax, ymax) = bounds;
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let mut t0 = 0.0_f32;
+    let mut t1 = 1.0_f32;
+    let checks = [
+        (-dx, x0 - xmin),
+        (dx, xmax - x0),
+        (-dy, y0 - ymin),
+        (dy, ymax - y0),
+    ];
+    for (p, q) in checks {
+        if p.abs() < 1e-8 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    Some((t0, t1))
+}
+
+#[inline]
 pub(crate) fn scale_rgb(c: Rgb8, factor: f32) -> Rgb8 {
     Rgb8::new(
         (f32::from(c.r) * factor).clamp(0.0, 255.0).round() as u8,
         (f32::from(c.g) * factor).clamp(0.0, 255.0).round() as u8,
         (f32::from(c.b) * factor).clamp(0.0, 255.0).round() as u8,
     )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::{Canvas3D, OrbitCamera, Vec3, draw_mode_dock, draw_universal_help_overlay};
+    use crate::palette::{PaletteKind, Rgb8};
+    use crate::scene_rti::{Rti3DConfig, render_canonical_rti_3d};
+
+    #[test]
+    fn small_viewport_320x240_and_nan_inputs_do_not_panic() {
+        let cam = OrbitCamera::default();
+        let mut canvas = Canvas3D::new(320, 240, PaletteKind::RadioLight, cam);
+        assert!(canvas.project(Vec3::new(f32::NAN, 0.0, 0.0)).is_none());
+        canvas.draw_line_3d(
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 1.0),
+            Rgb8::new(255, 255, 255),
+            1.0,
+            0.0,
+        );
+        canvas.draw_3d_callout(
+            Vec3::new(0.0, 0.0, 0.5),
+            (16.0, -16.0),
+            "VERY LONG CALLOUT LABEL FOR 320PX VIEWPORT",
+            Some("SUBTITLE"),
+            Rgb8::new(0x38, 0xD6, 0xFF),
+        );
+        let _ = draw_mode_dock(&mut canvas.fb, 2, PaletteKind::RadioLight);
+        draw_universal_help_overlay(&mut canvas.fb, 2, PaletteKind::RadioLight);
+
+        let (_, fb) = render_canonical_rti_3d(Rti3DConfig {
+            width: 320,
+            height: 240,
+            ..Rti3DConfig::default()
+        })
+        .unwrap();
+        assert_eq!(fb.width, 320);
+        assert_eq!(fb.height, 240);
+    }
 }

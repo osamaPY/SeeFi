@@ -61,20 +61,23 @@ try_release_install() {
     asset="${BIN_NAME}-${target}.tar.gz"
     base_url="https://github.com/${REPO}/releases/latest/download"
     tmp_dir="$(mktemp -d)"
-    trap 'rm -rf "$tmp_dir"' EXIT
+    trap 'rm -rf "$tmp_dir"' EXIT INT TERM
 
     if ! curl -fsSL "${base_url}/${asset}" -o "${tmp_dir}/${asset}" 2>/dev/null; then
         rm -rf "$tmp_dir"
-        trap - EXIT
+        trap - EXIT INT TERM
         return 1
     fi
     if ! curl -fsSL "${base_url}/${asset}.sha256" -o "${tmp_dir}/${asset}.sha256" 2>/dev/null; then
         rm -rf "$tmp_dir"
-        trap - EXIT
+        trap - EXIT INT TERM
         return 1
     fi
 
-    expected="$(awk '{print $1}' "${tmp_dir}/${asset}.sha256")"
+    expected="$(awk '{print tolower($1)}' "${tmp_dir}/${asset}.sha256")"
+    if [ -z "$expected" ] || [ "${#expected}" -ne 64 ]; then
+        err "invalid SHA-256 checksum file for ${asset}"
+    fi
     verify_sha256 "${tmp_dir}/${asset}" "$expected"
 
     mkdir -p "$INSTALL_DIR"
@@ -91,7 +94,7 @@ try_release_install() {
     fi
 
     rm -rf "$tmp_dir"
-    trap - EXIT
+    trap - EXIT INT TERM
 
     say "Installed ${BIN_NAME} (${target} release) to ${INSTALL_DIR}/${BIN_NAME}"
     case ":${PATH}:" in

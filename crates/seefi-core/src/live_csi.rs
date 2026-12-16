@@ -7,7 +7,7 @@
 use std::io::BufRead;
 
 use crate::CORE_SCHEMA_VERSION;
-use crate::csi_frame::{CsiFrame, EspCsiParseStats, parse_esp_csi_csv};
+use crate::csi_frame::{CsiFrame, EspCsiParseStats, parse_esp_csi_line};
 use crate::provenance::SourceKind;
 use crate::sha256::sha256_hex;
 
@@ -42,35 +42,22 @@ pub fn ingest_esp_csi_stream<R: BufRead>(
     let mut frames = Vec::new();
     let mut total_stats = EspCsiParseStats::default();
     let mut line = String::new();
-    let mut origin_ns: Option<u64> = None;
+    let mut first_ts_us: Option<u64> = None;
 
     while frames.len() < max_frames {
         line.clear();
         match reader.read_line(&mut line) {
             Ok(0) | Err(_) => break,
             Ok(_) => {
-                let (mut parsed, stats) = parse_esp_csi_csv(&line, source, default_channel);
-                total_stats.frames_parsed += stats.frames_parsed;
-                total_stats.lines_skipped += stats.lines_skipped;
-                total_stats.macs_scrubbed += stats.macs_scrubbed;
-                for mut frame in parsed.drain(..) {
-                    // Normalize monotonic timestamps cleanly across single-line parses when firmware
-                    // emits monotonic microsecond counters on every line.
-                    let raw_ns = frame.timestamp.monotonic.as_ns();
-                    if raw_ns == 0 && !frames.is_empty() {
-                        // Fallback 5 ms cadence if single-line parser reset relative origin.
-                        let synthetic_ns = (frames.len() as u64).saturating_mul(5_000_000);
-                        frame.timestamp.monotonic = crate::units::MonotonicNs::new(synthetic_ns);
-                    } else if let Some(orig) = origin_ns {
-                        frame.timestamp.monotonic =
-                            crate::units::MonotonicNs::new(raw_ns.saturating_sub(orig));
-                    } else {
-                        origin_ns = Some(raw_ns);
-                    }
+                if let Some(frame) = parse_esp_csi_line(
+                    &line,
+                    source,
+                    default_channel,
+                    &mut first_ts_us,
+                    frames.len(),
+                    &mut total_stats,
+                ) {
                     frames.push(frame);
-                    if frames.len() >= max_frames {
-                        break;
-                    }
                 }
             }
         }
@@ -145,13 +132,25 @@ pub fn format_csi_bench_receipt_json(
         Some((lo, hi)) => format!("[{lo}, {hi}]"),
         None => "null".to_owned(),
     };
+    let escaped_session: String = session_id
+        .chars()
+        .flat_map(|c| match c {
+            '"' => vec!['\\', '"'],
+            '\\' => vec!['\\', '\\'],
+            '\n' => vec!['\\', 'n'],
+            '\r' => vec!['\\', 'r'],
+            '\t' => vec!['\\', 't'],
+            c if (c as u32) < 0x20 => vec![' '],
+            c => vec![c],
+        })
+        .collect();
     format!(
         "{{\n\
   \"schema_version\": \"{CORE_SCHEMA_VERSION}\",\n\
   \"format\": \"seefi-csi-bench-receipt-v1\",\n\
   \"raw_payload_retained\": false,\n\
   \"mac_addresses_retained\": false,\n\
-  \"session_id\": \"{session_id}\",\n\
+  \"session_id\": \"{escaped_session}\",\n\
   \"source\": \"{}\",\n\
   \"frames_ingested\": {},\n\
   \"lines_skipped\": {},\n\
@@ -199,5 +198,28 @@ CSI_DATA,3,DE:AD:BE:EF:00:01,-42,11,0,0,0,0,0,0,0,36,0,0,18,3,1010000,128,[1,3,3
         let json = format_csi_bench_receipt_json("esp32-mock-01", SourceKind::Live, &summary);
         assert!(json.contains("\"mac_addresses_retained\": false"));
         assert!(!json.contains("DE:AD:BE:EF"));
+    }
+
+    #[test]
+    fn streaming_esp_csi_preserves_hardware_timestamps_and_escapes_session_id() {
+        // 25 ms spacing = 40.0 Hz (must not be rewritten to synthetic 5 ms / 200 Hz).
+        let stream = "\
+CSI_DATA,1,AA:BB:CC:DD:EE:FF,-40,11,0,0,0,0,0,0,0,36,0,0,18,2,2000000,128,[1,2,3,4,5,6,7,8]\n\
+CSI_DATA,2,AA:BB:CC:DD:EE:FF,-40,11,0,0,0,0,0,0,0,36,0,0,18,2,2025000,128,[1,2,3,4,5,6,7,8]\n\
+CSI_DATA,3,AA:BB:CC:DD:EE:FF,-40,11,0,0,0,0,0,0,0,36,0,0,18,2,2050000,128,[1,2,3,4,5,6,7,8]\n";
+        let (frames, summary) =
+            ingest_esp_csi_stream(Cursor::new(stream.as_bytes()), SourceKind::Live, 36, 100);
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].timestamp.monotonic.as_ns(), 0);
+        assert_eq!(frames[1].timestamp.monotonic.as_ns(), 25_000_000);
+        assert_eq!(frames[2].timestamp.monotonic.as_ns(), 50_000_000);
+        assert!(
+            (summary.effective_rate_hz - 40.0).abs() < 0.1,
+            "expected ~40 Hz, got {}",
+            summary.effective_rate_hz
+        );
+
+        let json = format_csi_bench_receipt_json("bench\"a\\b\nc", SourceKind::Live, &summary);
+        assert!(json.contains("\"session_id\": \"bench\\\"a\\\\b\\nc\""));
     }
 }

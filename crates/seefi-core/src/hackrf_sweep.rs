@@ -188,9 +188,11 @@ pub fn import_hackrf_sweep_csv(
             None,
             unified,
         )?;
-        let _ = timeline.push_sweep(row)?;
-        prev_mono_ns = Some(rel_ns);
-        stats.sweeps_assembled += 1;
+        let outcome = timeline.push_sweep(row)?;
+        if outcome == crate::spectrum::AppendOutcome::Appended {
+            prev_mono_ns = Some(rel_ns);
+            stats.sweeps_assembled += 1;
+        }
     }
 
     Ok((timeline, stats))

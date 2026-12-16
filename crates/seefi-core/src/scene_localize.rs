@@ -129,26 +129,43 @@ pub fn render_emitters_3d(
     );
 
     // Cast glowing MUSIC AoA bearing rays along every detected pseudospectrum peak
+    // (exact ray-AABB intersection preserves exact azimuth without clamping bend!)
+    let hx_lim = room.width_m * 0.49;
+    let hy_lim = room.depth_m * 0.49;
+    let ray_to_room = |origin: Vec3, dir: Vec3, max_t: f32| -> Vec3 {
+        let mut t = max_t;
+        if dir.x.abs() > 1e-6 {
+            let tx = if dir.x > 0.0 {
+                (hx_lim - origin.x) / dir.x
+            } else {
+                (-hx_lim - origin.x) / dir.x
+            };
+            if tx > 0.0 {
+                t = t.min(tx);
+            }
+        }
+        if dir.y.abs() > 1e-6 {
+            let ty = if dir.y > 0.0 {
+                (hy_lim - origin.y) / dir.y
+            } else {
+                (-hy_lim - origin.y) / dir.y
+            };
+            if ty > 0.0 {
+                t = t.min(ty);
+            }
+        }
+        origin + dir.scale(t.max(0.0))
+    };
+
     for &deg in &frame.music.peak_bearings_deg {
         let rad = deg.to_radians();
         let dir = Vec3::new(rad.cos(), rad.sin(), 0.0);
-        let end = uca_pos + dir.scale(6.2);
-        // Clamp cleanly inside the room bounds
-        let end_clamped = Vec3::new(
-            end.x.clamp(-room.width_m * 0.49, room.width_m * 0.49),
-            end.y.clamp(-room.depth_m * 0.49, room.depth_m * 0.49),
-            uca_pos.z,
-        );
+        let end_clamped = ray_to_room(uca_pos, dir, 6.2);
         canvas.draw_line_3d_thick(uca_pos, end_clamped, ray_col, 0.72, 0.02);
         // Subtle angular cone edges (+/- 2.8 deg MUSIC beamwidth indicator)
         for delta in [-2.8_f32, 2.8_f32] {
             let dr = (deg + delta).to_radians();
-            let c_end = uca_pos + Vec3::new(dr.cos(), dr.sin(), 0.0).scale(5.5);
-            let c_clamped = Vec3::new(
-                c_end.x.clamp(-room.width_m * 0.49, room.width_m * 0.49),
-                c_end.y.clamp(-room.depth_m * 0.49, room.depth_m * 0.49),
-                uca_pos.z,
-            );
+            let c_clamped = ray_to_room(uca_pos, Vec3::new(dr.cos(), dr.sin(), 0.0), 5.5);
             canvas.draw_line_3d(uca_pos, c_clamped, ray_col, 0.22, 0.015);
         }
     }

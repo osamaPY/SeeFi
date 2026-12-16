@@ -1,6 +1,6 @@
 # RF Channel Physics, Material Electromagnetics, and Inverse-Problem Limits for Indoor Wireless Sensing
 
-> **Epistemic Status & Scope:** This monograph is a **foundational RF propagation theory and literature synthesis**, not a report of SeeFi measurements. As documented in [README.md](../../README.md) and [docs/research.md](../research.md), SeeFi (repository slug: *RoomWave*) is at the design stage only: no SDR capture, Wi-Fi CSI recording, hardware qualification, or sensing experiment has been run. Every quantitative figure in this document is explicitly labeled as either an **analytical / physical-model calculation** (derived from closed-form physics or standardized ITU-R constitutive models) or an **empirical measurement from a cited published source**. No claim here qualifies any specific room, radio chipset, or future SeeFi prototype.
+> **Epistemic Status & Scope:** This monograph is a **foundational RF propagation theory and literature synthesis**, not a report of SeeFi hardware measurements. For current implementation and lab qualification status, see [README.md](../../README.md), [docs/bench-hackrf-qualification.md](../bench-hackrf-qualification.md), and [docs/bench-csi-qualification.md](../bench-csi-qualification.md). Every quantitative figure in this document is explicitly labeled as either an **analytical / physical-model calculation** (derived from closed-form physics or standardized ITU-R constitutive models) or an **empirical measurement from a cited published source**. No claim here qualifies any specific room or radio chipset.
 
 ---
 

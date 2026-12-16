@@ -1,6 +1,6 @@
 # What people mean by “seeing” with Wi-Fi
 
-Research note, 15 December 2026. These are published results, not SeeFi measurements. A spectrum waterfall, a motion flag, a radar map and a pose skeleton answer different questions. The fact that all four can be drawn on a screen does not make them interchangeable.
+Research note, 15 December 2026 (see [Engineering Roadmap](roadmap.md), [3D Spatial Verification](spatial-3d-verification.md), and [Legal & Responsible Use](legal-and-responsible-use.md) for current shipped capabilities and safety boundaries). These are published results, not SeeFi measurements. A spectrum waterfall, a motion flag, a radar map and a pose skeleton answer different questions. The fact that all four can be drawn on a screen does not make them interchangeable.
 
 ## 1. A room changes a radio signal
 
@@ -34,4 +34,4 @@ References: [Espressif ESP-CSI](https://github.com/espressif/esp-csi), [NIST WLA
 
 [CSI motion issue #1](https://github.com/pueo-labs/SeeFi/issues/1) is a separate research question. In a controlled authorized space, ask whether a simple change statistic can reliably distinguish a labelled mechanical fixture moving from no fixture motion. Easy negative controls are activity elsewhere, changed traffic, lost samples, a fan, and a quiet period with a stationary object. Compare whole held-out sessions, repeat on another day, and report detection delay, false alarms per hour, misses and abstention rate. If moving a chair or changing radios invalidates the result, surface that as a limit. A still response does not establish emptiness, and a confidence score is not an identity or occupancy claim.
 
-No human through-wall tracking, background capture, automatic export, payload decoding, public dashboards, or unannounced live tests. For the first UI there are only two distinct displays: spectrum, and *change detected / no change detected / unavailable* for a qualified local link. Draw no outline or room map that suggests precision we haven't measured. A private repo protects the work in progress, not people near a radio.
+No covert human through-wall surveillance, background capture, automatic export, payload decoding, public dashboards, or unannounced live tests. Track 1 (spectrum & aperture-honest 3D physics visualization, strictly badged `SYNTHETIC` until multi-node or coherent hardware is connected) and Track 2 (*change detected / no change detected / unavailable* for a qualified local CSI link) remain strictly separated. Draw no outline or room map that suggests precision we haven't measured; neither a private nor public repository protects people near a radio without explicit consent and physical boundaries.

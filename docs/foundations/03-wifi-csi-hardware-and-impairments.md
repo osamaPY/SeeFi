@@ -4,7 +4,7 @@
 > **Epistemic Status & Scope**
 > This document is a foundational Wi-Fi physical-layer (PHY) and Channel State Information (CSI) systems monograph prepared for the SeeFi / Roomwave research backlog (December 2026). It synthesizes IEEE 802.11 specifications, peer-reviewed wireless sensing literature, and vendor SDK/driver documentation.
 >
-> **No hardware qualification, live CSI capture, or sensing accuracy claim is made by SeeFi.** Consistent with [research.md](../research.md) and [how-wifi-sensing-works.md](../how-wifi-sensing-works.md), SeeFi remains in the design stage. Any future CSI experiments under Issue #1 are strictly bounded to a consented, owned local lab link with labelled controlled sessions (beginning with mechanical non-person fixtures), explicit abstention (`unavailable`), and no person identification, pose/vital-sign collection, through-shared-wall testing, background capture, or third-party payload decoding.
+> **No physical CSI lab qualification or sensing accuracy claim is made by this monograph.** Consistent with [research.md](../research.md), [bench-csi-qualification.md](../bench-csi-qualification.md), and [legal-and-responsible-use.md](../legal-and-responsible-use.md), any physical CSI experiments under Issue #1 are strictly bounded to a consented, owned local lab link with labelled controlled sessions (beginning with mechanical non-person fixtures), explicit abstention (`unavailable`), and no person identification, pose/vital-sign collection, through-shared-wall testing, background capture, or third-party payload decoding.
 
 ---
 

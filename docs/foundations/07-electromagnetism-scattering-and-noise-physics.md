@@ -1,9 +1,9 @@
 # Electromagnetism, Scattering Physics, and Fundamental Noise Limits for Indoor RF Sensing
 
 > **Epistemic Status & Scope**
-> - **Status:** Foundational physics reference monograph (design stage; **zero** SeeFi laboratory captures, hardware measurements, or sensing claims are reported here).
+> - **Status:** Foundational physics reference monograph (theory synthesis; see [`docs/bench-hackrf-qualification.md`](../bench-hackrf-qualification.md) and [`docs/bench-csi-qualification.md`](../bench-csi-qualification.md) for current hardware qualification status).
 > - **Scope:** Microscopic electromagnetic wave theory, scattering integral equations, canonical and resonant radar cross sections ($\sigma_{\text{RCS}}$), vector polarization and depolarization, bistatic radar energetics, and receiver thermodynamics, cascaded noise figure, and oscillator phase noise at Wi-Fi frequencies ($2.4\text{--}6\text{ GHz}$).
-> - **Project Alignment:** Complements macro multipath channel modeling, Fresnel-zone geometry, ITU-R wall attenuation, and Cramér–Rao bounds (`01-rf-channel-physics-and-inverse-limits.md`), and directly informs SeeFi's two strictly separated prototypes: [Issue #2 (receive-only HackRF Pro spectrum replay/display)](https://github.com/pueo-labs/roomwave/issues/2) and [Issue #1 (controlled non-person mechanical fixture CSI motion testing)](https://github.com/pueo-labs/roomwave/issues/1). See also [research.md](../research.md), [how-wifi-sensing-works.md](../how-wifi-sensing-works.md), and [visual-direction.md](../visual-direction.md).
+> - **Project Alignment:** Complements macro multipath channel modeling, Fresnel-zone geometry, ITU-R wall attenuation, and Cramér–Rao bounds (`01-rf-channel-physics-and-inverse-limits.md`), and directly informs SeeFi's two strictly separated hardware tracks: [Issue #2 (receive-only HackRF Pro spectrum replay/display)](https://github.com/pueo-labs/SeeFi/issues/2) and [Issue #1 (controlled non-person mechanical fixture CSI motion testing)](https://github.com/pueo-labs/SeeFi/issues/1). See also [research.md](../research.md), [how-wifi-sensing-works.md](../how-wifi-sensing-works.md), and [visual-direction.md](../visual-direction.md).
 > - **Sign Convention:** Engineering time-harmonic convention $e^{+j\omega t}$ is used throughout, so an outgoing spherical wave carries phase $e^{-j k_0 R}$, complex relative permittivity is $\tilde{\varepsilon}_r = \varepsilon_r' - j\varepsilon_r'' = \varepsilon_r' - j\frac{\sigma}{\omega\varepsilon_0}$, and causal passive losses correspond to $\varepsilon_r'' \ge 0$.
 
 ---
@@ -152,7 +152,7 @@ Look back at Table 2: everyday indoor objects (mugs, chair legs, metal brackets,
 
 ### 2.4 Designing a Calibrated Mechanical Lab Fixture for SeeFi Issue #1
 
-SeeFi [Issue #1](https://github.com/pueo-labs/roomwave/issues/1) explicitly requires a **controlled, non-person mechanical fixture** to evaluate whether a simple CSI change statistic reliably distinguishes labelled fixture motion from stationary/negative controls across days. Choosing the right canonical target geometry is critical—and requires distinguishing **monostatic** from **bistatic** Wi-Fi links!
+SeeFi [Issue #1](https://github.com/pueo-labs/SeeFi/issues/1) explicitly requires a **controlled, non-person mechanical fixture** to evaluate whether a simple CSI change statistic reliably distinguishes labelled fixture motion from stationary/negative controls across days. Choosing the right canonical target geometry is critical—and requires distinguishing **monostatic** from **bistatic** Wi-Fi links!
 
 Table 3 compares canonical PEC target geometries using verified Physical Optics formulas (Knott et al., 2004; Skolnik, 2008; Balanis, 2012), evaluated at $2.45\text{ GHz}$ and $5.20\text{ GHz}$.
 

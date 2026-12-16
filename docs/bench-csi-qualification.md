@@ -1,6 +1,6 @@
 # Consented Lab ESP32-S3 / ESP32-C5 CSI Qualification Runbook (Issue `#1`)
 
-> **Epistemic Status:** Track 2 offline baselines (`Gate G4`, [docs/csi-offline-verification.md](csi-offline-verification.md)) and the pure-Rust streaming `ESP-CSI` ingestor (`seefi verify-csi-stream`, zero Python, zero MAC/payload retention) are verified across Linux, Windows, and macOS in CI. **No physical ESP32-S3 / ESP32-C5 lab capture has been run yet.** Never claim room or hardware qualification until a signed multi-day physical bench receipt completes every hard gate below.
+> **Epistemic Status:** Track 2 offline baselines (`Gate G4`, [docs/csi-offline-verification.md](csi-offline-verification.md)) and the pure-Rust streaming `ESP-CSI` ingestor (`seefi verify-csi-stream`, zero Python, zero MAC/payload retention) are verified across Linux, Windows, and macOS in CI. **No physical ESP32-S3 / ESP32-C5 lab capture has been run yet.** Never claim room or hardware qualification until a signed multi-day physical bench receipt completes every hard gate below. Read [Legal, Regulatory, Safety & Responsible Use Notice](legal-and-responsible-use.md) and [Hardware & Live Sensing Guide](hardware-mesh-guide.md) before operating lab radios.
 
 ---
 

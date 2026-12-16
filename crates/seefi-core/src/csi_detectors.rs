@@ -255,7 +255,8 @@ pub fn calibrate_and_freeze(
 #[must_use]
 pub fn score_session(cfg: &FrozenBaseline, session: &CsiSession) -> Vec<WindowVerdict> {
     let mut verdicts = Vec::new();
-    if session.frames.len() < cfg.window_frames {
+    if cfg.window_frames == 0 || cfg.stride_frames == 0 || session.frames.len() < cfg.window_frames
+    {
         let t_ms = session
             .frames
             .last()
@@ -365,7 +366,7 @@ fn profile_l2_drift(norms: &[Vec<f64>], ref_mean: &[f64]) -> f64 {
     let mut win_mean = vec![0.0_f64; k_len];
     for row in norms {
         for (k, slot) in win_mean.iter_mut().enumerate() {
-            *slot += row[k];
+            *slot += row.get(k).copied().unwrap_or(0.0);
         }
     }
     let inv = 1.0 / (norms.len() as f64);

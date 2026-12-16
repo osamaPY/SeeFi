@@ -2,7 +2,7 @@
 
 This guide explains how to connect **real physical radio hardware** to SeeFi — from **`$0` extra hardware** using your laptop's built-in Wi-Fi card up to an **8–12 node ESP32 through-wall Radio Tomographic Imaging (RTI) mesh**, a consented single-link **ESP32-S3/C5 CSI bench**, and **HackRF Pro / KrakenSDR** setups.
 
-> **Epistemic & Legal Scope:** Only operate RF sensing hardware inside your own consented space and on equipment you own. SeeFi is strictly **receive-only** for SDR sweeps (`hackrf_sweep`), scrubs raw BSSID/MAC addresses at parser boundaries, hides raw SSIDs by default, and never retains raw I/Q recordings or claims a quiet room is empty.
+> **Epistemic, Legal & Safety Notice:** Read [Legal, Regulatory, Safety & Responsible Use Notice](legal-and-responsible-use.md) before connecting any radio hardware. Only operate RF sensing hardware inside your own consented space and on equipment you own. SeeFi is strictly **receive-only** for SDR sweeps (`hackrf_sweep`), scrubs raw BSSID/MAC addresses at parser boundaries, hides raw SSIDs by default, and never retains raw I/Q recordings or claims a quiet room is empty. **Not for life-safety, medical, security, or surveillance use.**
 
 ---
 
@@ -24,7 +24,7 @@ seefi-ui --live-wifi --band 5 --mode terrain
 
 ### Physical Capabilities & Honest Limits
 - **What this genuinely measures:** Occupied Wi-Fi channels, center frequencies, bandwidths, and relative received signal strength (`UNCALIBRATED RSSI`) across 2.4 / 5 / 6 GHz.
-- **Walk-around router/device localization:** By logging $\ge 4$ spatially separated `(x_m, y_m, rssi_dbm)` survey stops in your own space, `seefi_core::wifi_scan::solve_walkaround_rss_2d` solves nonlinear log-distance multilateration for `(x_ap, y_ap, P0)` and reports an honest **95% Fisher / Cramér–Rao confidence ellipse** ($\chi^2_2(0.95) = 5.9915$).
+- **Walk-around router/device localization:** By logging $\ge 4$ spatially separated `(x_m, y_m, rssi_dbm)` survey stops in your own space, [`wifi_scan::solve_walkaround_rss_2d`](../crates/seefi-core/src/wifi_scan.rs) solves nonlinear log-distance multilateration for `(x_ap, y_ap, P0)` and reports an honest **95% Fisher / Cramér–Rao confidence ellipse** ($\chi^2_2(0.95) = 5.9915$). Note that real indoor rooms exhibit Gudmundson spatially correlated shadowing ($\sigma_{\text{sh}} \approx 3\text{--}5\text{ dB}$) and operator body blockage, yielding typical real-world localization accuracy of **`1.5–4.0 m`** (see [Foundations #12](foundations/12-array-signal-processing-music-esprit-and-ftm.md)).
 - **What a single laptop antenna *cannot* do:** A single omnidirectional NIC antenna has no spatial phase aperture and cannot instantaneously compute Angle-of-Arrival or image passive non-transmitting bodies behind walls.
 
 ---
@@ -75,9 +75,9 @@ ts_ms,tx_id,rx_id,rssi_dbm
 {"ts_ms":1025,"tx":1,"rx":7,"rssi_dbm":-59.2}
 ```
 
-### 3. Minimal Pure-C ESP-NOW TDMA Companion Sketch (Arduino / ESP-IDF)
+### 3. Minimal Pure-C ESP-NOW Starter Beacon Sketch (Arduino / ESP-IDF)
 
-Flash this minimal C sketch onto each perimeter ESP32 (`NODE_ID = 0..11`, fixed Wi-Fi channel `6`, `10 ms` TDMA slots = `120 ms` full mesh epoch = **`8.3 Hz` live through-wall RTI frame rate**). Node `0` acts as the USB-UART gateway forwarding all received link measurements to SeeFi:
+Flash this minimal starter C sketch onto each perimeter ESP32 (`NODE_ID = 0..11`, fixed Wi-Fi channel `6`, `10 ms` staggered send intervals). Because `millis()` uses each board's independent boot clock, this starter sketch operates as unsynchronized CSMA/CA staggered beaconing (~`8 Hz` nominal); for collision-free synchronized TDMA at `> 10 Hz`, implement the token-passing `Spin` TDMA protocol specified in [Foundations #11 §5.2](foundations/11-radio-tomography-and-inverse-scattering.md). Node `0` acts as the USB-UART gateway forwarding all received link measurements to SeeFi:
 
 ```c
 // SeeFi TDMA ESP-NOW RTI Mesh Node (Pure C / ESP-IDF / Arduino-ESP32, zero Python)
@@ -151,7 +151,7 @@ void loop() {
 
 ### 4. Pipe Live ESP32 Serial Telemetry Directly Into SeeFi
 
-Leave the room still for the first ~2 seconds so SeeFi auto-learns the quiet-room trimmed-median baseline (`--cal-samples 5`), then walk behind the interior drywall:
+Leave the room still for the first ~2 seconds so SeeFi auto-learns the quiet-room trimmed-median baseline (`5` samples/link default in `seefi-ui`; customizable via `--cal-samples <N>` in `seefi live-rti`), then walk behind the interior drywall:
 
 ```sh
 # Linux / macOS: pipe USB-UART gateway directly into live 3D Through-Wall RTI GUI
@@ -189,5 +189,7 @@ See [bench-csi-qualification.md](bench-csi-qualification.md) for the full calibr
 | Hardware | Capabilities Supported by SeeFi | Required Notes |
 |---|---|---|
 | **HackRF One / HackRF Pro** (`1 MHz – 6 GHz`, single RX) | Live wideband 2D Spectrum + 3D Topographic Spectral Landscape via `seefi live-hackrf` / `seefi-ui --live-hackrf` | Strictly receive-only (`hackrf_sweep` subprocess); see [bench-hackrf-qualification.md](bench-hackrf-qualification.md). Single-channel RX cannot perform simultaneous coherent AoA or dual-antenna holography. |
-| **5-Channel KrakenSDR** (shared-LO RTL-SDR array) | Real 360° **MUSIC Angle-of-Arrival** tracking of active emitters (`Mode 4` physics in [localize.rs](../crates/seefi-core/src/localize.rs)) | Odd `M = 5` UCA geometry is strictly ambiguity-free at $R = 0.35\lambda$ (Theorem 1.1, [12-array-signal-processing-music-esprit-and-ftm.md](foundations/12-array-signal-processing-music-esprit-and-ftm.md)); requires built-in noise-source phase calibration before bearing extraction. |
-| **Dual-Channel Shared-LO SDR** (BladeRF 2.0 micro xA4 / USRP B210) | Real two-antenna cross-correlation **Through-Wall Wi-Fi Holography** (`Mode 6` physics in [holography.rs](../crates/seefi-core/src/holography.rs)) | Requires shared LO between `SCAN` and `REF` ports + millimeter-level probe tracking ($\sigma_p < 4\text{ mm}$ at `5.8 GHz`); see [13-rf-holography-sar-and-passive-bistatic-radar.md](foundations/13-rf-holography-sar-and-passive-bistatic-radar.md). |
+| **5-Channel KrakenSDR** (shared-LO RTL-SDR array) | Offline/synthetic **MUSIC Angle-of-Arrival** solver verified in [`localize.rs`](../crates/seefi-core/src/localize.rs); live KrakenSDR covariance pipe adapter planned (hardware-pending) | Odd `M = 5` UCA geometry is strictly ambiguity-free at $R = 0.42\lambda$ (Theorem 1.1, [Foundations #12](foundations/12-array-signal-processing-music-esprit-and-ftm.md)); requires built-in noise-source phase calibration before bearing extraction. |
+| **Dual-Channel Shared-LO SDR** (BladeRF 2.0 micro xA4 / USRP B210) | Offline/synthetic two-antenna **Through-Wall Wi-Fi Holography** solver verified in [`holography.rs`](../crates/seefi-core/src/holography.rs); live dual-RX hardware ingestor planned (hardware-pending) | Requires shared LO between `SCAN` and `REF` ports + millimeter-level probe tracking ($\sigma_p < 4\text{ mm}$ at `5.8 GHz`); see [Foundations #13](foundations/13-rf-holography-sar-and-passive-bistatic-radar.md). |
+
+See also: [Legal, Regulatory, Safety & Responsible Use Notice](legal-and-responsible-use.md) · [3D Spatial Verification](spatial-3d-verification.md) · [Engineering Roadmap](roadmap.md).

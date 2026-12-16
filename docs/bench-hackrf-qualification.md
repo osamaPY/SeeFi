@@ -1,6 +1,6 @@
-# Linux HackRF Pro Receive-Only Bench Qualification Runbook (Issue `#2`)
+# HackRF Pro Receive-Only Bench Qualification Runbook (Issue `#2`)
 
-> **Epistemic Status:** Software adapter & subprocess fault-handling verified across Linux, Windows, and macOS in CI (`seefi verify-live-adapter`). **No physical HackRF Pro hardware bench capture has been executed yet.** Do not treat this runbook as a completed qualification receipt until an operator runs the physical checks below on owned equipment and records the signed output receipt.
+> **Epistemic Status:** Software adapter & subprocess fault-handling verified across Linux, Windows, and macOS in CI (`seefi verify-live-adapter`). **Partial physical hardware smoke pass recorded on Windows x64 (`HackRF Pro r1.2`, `fw 2026.01.3`, see §3 below).** Formal calibrated-CW frequency accuracy ($\pm 1$ bin on attenuated bench coax), intentional USB disconnect receipt, and Linux host bench qualification remain open before marking Gate G3 fully qualified. Read [Legal, Regulatory, Safety & Responsible Use Notice](legal-and-responsible-use.md) (especially RF input power limits: max `-5 dBm` RF amp ON / `+10 dBm` OFF) before connecting any coax or antenna.
 
 ---
 
@@ -39,3 +39,21 @@ Qualify on a named Linux host with official `hackrf-tools` installed (verified f
    - Start a `seefi live-hackrf --max-sweeps 200 --record-out ./bench-disconnect` run and unplug the HackRF mid-session.
    - Confirm `seefi summarize` reports an explicit `DEVICE DISCONNECT` gap band and exits cleanly with zero orphaned `hackrf_sweep` process (`pgrep hackrf_sweep` returns empty).
 5. **Document Probability of Intercept (POI) caveat:** Per [Foundations #02](foundations/02-sdr-spectral-estimation-and-hackrf.md), a stepped wideband sweep is *not* a simultaneous snapshot—short ($50\text{--}500\,\mu\text{s}$) bursts will frequently be missed between dwell windows.
+
+---
+
+## 3. Recorded Physical Hardware Smoke Receipt (Windows x64, `HackRF Pro r1.2`)
+
+On December 15, 2026, an authorized receive-only smoke test ran `seefi live-hackrf` directly against an owned **Great Scott Gadgets HackRF Pro r1.2** (`VID 1D50 / PID 6089`, `Firmware 2026.01.3`, `libhackrf 2026.01.3`, RF amp OFF, indoor antenna, aggregate-only local scratch output):
+
+| Run | Band (`MHz`) | Quantized Bin Width | Gain (`LNA / VGA / Amp`) | Sweeps & Wall Time | Floor / Peak (`dBFS uncal`) | Quality & Gaps |
+|---|---|---:|---|---|---|---:|
+| **2.4 GHz ISM** | `2400..2500` | `238.1 kHz` | `16 / 24 / OFF` | `180` in `1.50 s` (`120 sweeps/s`) | `-67.57` / `-16.48` | `0` clipped, `0` missing, `0` gaps |
+| **5 GHz UNII-1..3** | `5150..5850` | `1.000 MHz` | `16 / 24 / OFF` | `60` in `3.49 s` (`12.0 GHz/s`) | `-62.01` / `-36.87` | `0` clipped, `0` missing, `0` gaps |
+| **VGA Linearity A/B** | `2400..2480` | `454.5 kHz` | `16 / 16→24 / OFF` | `40` each (`0.34 s` / `0.29 s`) | `-68.76 → -64.98` | `0` clipped, `0` missing, `0` gaps |
+
+**Key empirical observations fed directly into Wave 17:**
+1. Stock `hackrf_sweep` (`v2026.01.3`) quantizes upper frequency bounds to `20 MHz` steps and exhibits single-bin quarter-band DC-notch transitions every `10 MHz` — preserved honestly without artificial smoothing.
+2. Real indoor Wi-Fi bursts on `HackRF Pro` hit `-13.5..-16.5 dBFS` over a `-65..-68 dBFS` floor, motivating Wave 17's unlocked `AUTO` display scaling (`--auto-scale` / `L` key) and sub-second `{:.1}s` time-axis labels for `seefi-ui --live-hackrf --mode terrain`.
+
+See also: [Hardware & Live Sensing Guide](hardware-mesh-guide.md) · [Visual Verification](visual-verification.md) · [Engineering Roadmap](roadmap.md).

@@ -52,7 +52,7 @@ use seefi_core::wifi_scan::{
 
 fn print_help() {
     println!(
-        "seefi {} (Phase 1 offline replay & headless instrument — zero external crates)",
+        "seefi {} (pure-Rust 2D + 3D RF physics & Wi-Fi sensing CLI — zero external crates)",
         env!("CARGO_PKG_VERSION")
     );
     println!();
@@ -82,8 +82,10 @@ fn print_help() {
     println!(
         "  preview <META_JSON>                     Print compact ASCII waterfall with explicit gaps"
     );
-    println!("  render <META_JSON> --out <PNG|SVG> [--mono] [--rms] [--width W] [--height H]");
-    println!("         [--freeze-ms MS] [--cursor-mhz MHZ]");
+    println!("  render <META_JSON> --out <PNG|SVG> [--mono] [--rms] [--auto-scale]");
+    println!(
+        "         [--width W] [--height H] [--freeze-ms MS] [--cursor-mhz MHZ] [--zoom-mhz LO:HI]"
+    );
     println!(
         "                                          Render bit-exact headless instrument still"
     );
@@ -91,7 +93,7 @@ fn print_help() {
         "  render-3d <terrain|rti|emitters|fresnel|holography> --out <FILE.png> [--meta <META_JSON>]"
     );
     println!(
-        "            [--yaw DEG] [--pitch DEG] [--time-s SEC] [--focus-m R] [--width W] [--height H] [--mono]"
+        "            [--yaw DEG] [--pitch DEG] [--time-s SEC] [--focus-m R] [--auto-scale] [--width W] [--height H] [--mono]"
     );
     println!("                                          Render pure-Rust 3D visualization still");
     println!(
@@ -128,7 +130,7 @@ fn print_help() {
         "  verify-csi-stream                       Verify streaming ESP-CSI ingestion & MAC scrubbing"
     );
     println!(
-        "  live-rti --source-file <PATH|-> [--room <JSON>] [--max-packets <N>] [--render-out <PNG>]"
+        "  live-rti --source-file <PATH|-> [--room <JSON>] [--cal-samples <N>] [--max-packets <N>] [--render-out <PNG>]"
     );
     println!(
         "                                          Stream multi-node ESP32 RTI mesh (masked GP solver)"
@@ -136,7 +138,7 @@ fn print_help() {
     println!(
         "  verify-rti-stream                       Verify live RTI mesh stream & 25% link-drop masking"
     );
-    println!("  scan-wifi [--band 2.4|5|all] [--show-ssids] [--render-out <PNG>]");
+    println!("  scan-wifi [--band 2.4|5|6|all] [--show-ssids] [--render-out <PNG>]");
     println!(
         "                                          Zero-hardware live OS Wi-Fi scan (MAC-scrubbed)"
     );
@@ -151,18 +153,31 @@ fn print_status() {
     println!("  version:            {}", env!("CARGO_PKG_VERSION"));
     println!("  schema:             {CORE_SCHEMA_VERSION}");
     println!("  external_crates:    0 (seefi-core + seefi-cli)");
+    println!("  python_required:    no (zero Python)");
     println!(
-        "  track1_offline:     ready (synthetic fixtures, paired replay, hackrf_sweep CSV, PNG/SVG)"
+        "  track1_spectrum:    ready (synthetic fixtures, paired replay, hackrf_sweep CSV/live, PNG/SVG)"
     );
-    println!("  desktop_ui:         ready (seefi-ui on winit + softbuffer, Gate G2 verified)");
     println!(
-        "  live_sdr_adapter:   ready (receive-only hackrf_sweep pipe; physical bench pending hardware)"
+        "  spatial_3d_modes:   ready (Modes 2-6: Terrain, RTI, FTM+MUSIC, Fresnel EM, 3D Wi-Fi Holography)"
     );
-    println!("  hardware_qualified: false (Linux HackRF Pro bench run pending owned equipment)");
     println!(
-        "  csi_offline_gate:   ready (Gate G4: 4 frozen non-ML baselines, cross-day Garwood/Clopper-Pearson CI)"
+        "  desktop_ui:         ready (seefi-ui 6-mode clickable workstation, winit + softbuffer)"
     );
-    println!("  csi_hardware_bench: pending owned ESP32-S3/C5 lab hardware (Wave 6 runbook)");
+    println!(
+        "  live_wifi_scan:     ready (zero-hardware 3-OS Wi-Fi scanner & walk-around AP localizer)"
+    );
+    println!(
+        "  live_rti_mesh:      ready (streaming ESP32 RTI CSV/NDJSON ingestor + masked A_OO GP solver)"
+    );
+    println!(
+        "  live_sdr_adapter:   ready (receive-only hackrf_sweep pipe; Windows HackRF Pro r1.2 smoke-tested)"
+    );
+    println!(
+        "  csi_offline_gate:   ready (Gate G4: 4 frozen non-ML baselines, Garwood/Clopper-Pearson CI)"
+    );
+    println!(
+        "  hardware_bench:     Gate G3 CW-calibrated & ESP32 CSI/RTI physical lab qualification open"
+    );
 }
 
 fn print_doctor() {
@@ -183,6 +198,24 @@ fn print_doctor() {
         .status()
         .is_ok();
     let has_seefi_ui = has_tool("seefi-ui");
+    let wifi_tool_name = if cfg!(target_os = "windows") {
+        "netsh"
+    } else if cfg!(target_os = "macos") {
+        "system_profiler"
+    } else {
+        "nmcli"
+    };
+    let has_wifi_tool = Command::new(wifi_tool_name)
+        .arg(if cfg!(target_os = "windows") {
+            "/?"
+        } else {
+            "--help"
+        })
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok();
 
     println!("SEEFI ENVIRONMENT DOCTOR");
     println!("================================================================");
@@ -206,14 +239,25 @@ fn print_doctor() {
         }
     );
     println!(
+        "  os wifi scanner     {} ({})",
+        wifi_tool_name,
+        if has_wifi_tool {
+            "ready (`seefi scan-wifi`, $0 extra hardware)"
+        } else {
+            "not found on PATH"
+        }
+    );
+    println!(
         "  hackrf_sweep PATH   {}",
         if has_hackrf_sweep {
             "found (receive-only live ready)"
         } else {
-            "not found (offline synthetic & replay still work)"
+            "not found (use --bin-path <PATH> or offline/Wi-Fi modes)"
         }
     );
-    println!("  live_hw_qualified   false (physical HackRF Pro / ESP32 bench receipts pending)");
+    println!(
+        "  live_hw_qualified   partial (HackRF Pro r1.2 smoke verified; CW & ESP32 lab benches open)"
+    );
     println!("================================================================");
 }
 
@@ -408,6 +452,9 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
             .map_err(|e| e.to_string())?,
         );
     }
+    if flags.iter().any(|f| f == "--auto-scale") {
+        cfg.scale.locked = false;
+    }
     if let Some(w_str) = parse_flag_value(flags, "--width") {
         cfg.width = w_str
             .parse::<u32>()
@@ -469,10 +516,10 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_render_3d(args: &[String]) -> Result<(), String> {
-    let mode = args
-        .first()
-        .map(String::as_str)
-        .ok_or_else(|| "missing 3D mode (expected 'terrain')".to_owned())?;
+    let mode = args.first().map(String::as_str).ok_or_else(|| {
+        "missing 3D mode (expected 'terrain', 'rti', 'emitters', 'fresnel', or 'holography')"
+            .to_owned()
+    })?;
     let flags = &args[1..];
     let out_path = parse_flag_value(flags, "--out")
         .map(PathBuf::from)
@@ -497,29 +544,24 @@ fn cmd_render_3d(args: &[String]) -> Result<(), String> {
         })
         .transpose()?
         .unwrap_or(860);
-    let yaw_opt = parse_flag_value(flags, "--yaw")
-        .map(|s| s.parse::<f32>().map_err(|_| format!("invalid --yaw '{s}'")))
-        .transpose()?;
-    let pitch_opt = parse_flag_value(flags, "--pitch")
-        .map(|s| {
-            s.parse::<f32>()
-                .map_err(|_| format!("invalid --pitch '{s}'"))
-        })
-        .transpose()?;
-    let time_sec = parse_flag_value(flags, "--time-s")
-        .map(|s| {
-            s.parse::<f32>()
-                .map_err(|_| format!("invalid --time-s '{s}'"))
-        })
-        .transpose()?
-        .unwrap_or(0.0);
-    let focus_m = parse_flag_value(flags, "--focus-m")
-        .map(|s| {
-            s.parse::<f32>()
-                .map_err(|_| format!("invalid --focus-m '{s}'"))
-        })
-        .transpose()?
-        .unwrap_or(2.00);
+    let parse_finite_f32 = |flag: &str| -> Result<Option<f32>, String> {
+        parse_flag_value(flags, flag)
+            .map(|s| {
+                let v = s
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid {flag} '{s}'"))?;
+                if !v.is_finite() {
+                    return Err(format!("{flag} must be finite, got '{s}'"));
+                }
+                Ok(v)
+            })
+            .transpose()
+    };
+    let yaw_opt = parse_finite_f32("--yaw")?;
+    let pitch_opt = parse_finite_f32("--pitch")?;
+    let time_sec = parse_finite_f32("--time-s")?.unwrap_or(0.0);
+    let focus_m = parse_finite_f32("--focus-m")?.unwrap_or(2.00);
+    let auto_scale = flags.iter().any(|f| f == "--auto-scale");
 
     let fb = match mode {
         "terrain" => {
@@ -534,6 +576,9 @@ fn cmd_render_3d(args: &[String]) -> Result<(), String> {
                 palette,
                 ..Terrain3DConfig::default()
             };
+            if auto_scale {
+                cfg.scale.locked = false;
+            }
             if let Some(y) = yaw_opt {
                 cfg.camera.yaw_deg = y;
             }

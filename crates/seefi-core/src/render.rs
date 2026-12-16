@@ -577,12 +577,14 @@ pub fn render_instrument(
     let status_h = 38;
     let (plot_x, plot_w) = plot_x_bounds(config.width);
     let trace_y = status_h + 18;
-    let trace_h = ((h as f32) * 0.24).round().clamp(108.0, 210.0) as i32;
-    let divider_y = trace_y + trace_h + 12;
-    let wf_y = divider_y + 4;
     let footer_h = 30;
     let csi_strip_h = if config.csi_strip.is_some() { 26 } else { 0 };
-    let wf_h = (h - wf_y - footer_h - csi_strip_h).max(64);
+    let trace_min = if h < 320 { 48.0 } else { 108.0 };
+    let trace_h = ((h as f32) * 0.24).round().clamp(trace_min, 210.0) as i32;
+    let divider_y = trace_y + trace_h + 12;
+    let wf_y = divider_y + 4;
+    let avail_wf = (h - wf_y - footer_h - csi_strip_h).max(16);
+    let wf_h = avail_wf.min((h - wf_y).max(16));
     let cbar_x = plot_x + plot_w + 14;
     let cbar_w = 14;
 
@@ -607,18 +609,25 @@ pub fn render_instrument(
                 sweeps.push(row);
             }
             TimelineEntry::Gap(gap) => {
+                let mut g_end = gap.end().as_ns();
                 if let Some(h_ms) = horizon_ms {
                     let h_ns = h_ms.saturating_mul(1_000_000);
                     if gap.start().as_ns() >= h_ns {
                         continue;
                     }
+                    g_end = g_end.min(h_ns);
                 }
                 min_t_ns =
                     Some(min_t_ns.map_or(gap.start().as_ns(), |m| m.min(gap.start().as_ns())));
-                max_t_ns = max_t_ns.max(gap.end().as_ns());
+                max_t_ns = max_t_ns.max(g_end);
                 gaps.push(*gap);
             }
         }
+    }
+
+    let mut config = config;
+    if !config.scale.locked && !sweeps.is_empty() {
+        config.scale = auto_scale_from_sweeps(&sweeps, config.scale);
     }
 
     let t_start_ns = min_t_ns.unwrap_or(0);
@@ -1422,7 +1431,9 @@ pub fn render_instrument(
                 format!("{mhz:.1}")
             };
             let tw = measure_text(&lbl, 10.0);
-            let lx = ((fx as f32) - tw * 0.5).clamp(plot_x as f32, (plot_x + plot_w) as f32 - tw);
+            let lo_x = plot_x as f32;
+            let hi_x = ((plot_x + plot_w) as f32 - tw).max(lo_x);
+            let lx = ((fx as f32) - tw * 0.5).clamp(lo_x, hi_x);
             fb.draw_text_aa(
                 lx,
                 (footer_y + 11) as f32,
@@ -1598,7 +1609,7 @@ pub fn render_instrument(
         );
 
         let bindings: [(&str, &str); 12] = [
-            ("1 - 5", "Switch 2D Spectrum & 3D RF physics modes"),
+            ("1 - 6", "Switch 2D Spectrum & 3D RF physics modes"),
             ("SPACE", "Freeze / resume timeline or 3D motion"),
             ("UP / DOWN", "Scrub frozen time +/- 200 ms (or 3D pitch)"),
             ("M", "Toggle Radio-Light / Mono palette"),
@@ -2283,13 +2294,49 @@ fn encode_zlib_fixed_huffman(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+fn auto_scale_from_sweeps(sweeps: &[&SweepRow], fallback: ScaleBounds) -> ScaleBounds {
+    let mut vals = Vec::new();
+    let step_row = (sweeps.len() / 24).max(1);
+    let mut peak = f32::NEG_INFINITY;
+    for row in sweeps.iter().step_by(step_row) {
+        let bins = row.bins();
+        let step_b = (bins.len() / 128).max(1);
+        for &b in bins.iter().step_by(step_b) {
+            if let Some(v) = b.as_finite_db() {
+                vals.push(v);
+                if v > peak {
+                    peak = v;
+                }
+            }
+        }
+    }
+    if vals.len() < 8 || !peak.is_finite() {
+        return fallback;
+    }
+    vals.sort_by(f32::total_cmp);
+    let p25 = vals[vals.len() / 4];
+    let min_db = ((p25 - 10.0) / 5.0).floor() * 5.0;
+    let max_db = (((peak + 6.0) / 5.0).ceil() * 5.0).max(min_db + 35.0);
+    ScaleBounds {
+        min_db,
+        max_db,
+        locked: false,
+    }
+}
+
 fn adler32(data: &[u8]) -> u32 {
     const MOD: u32 = 65_521;
+    // Largest n such that 255*n*(n+1)/2 + (n+1)*(MOD-1) <= u32::MAX (RFC 1950)
+    const NMAX: usize = 5_552;
     let mut s1: u32 = 1;
     let mut s2: u32 = 0;
-    for &b in data {
-        s1 = (s1 + u32::from(b)) % MOD;
-        s2 = (s2 + s1) % MOD;
+    for chunk in data.chunks(NMAX) {
+        for &b in chunk {
+            s1 += u32::from(b);
+            s2 += s1;
+        }
+        s1 %= MOD;
+        s2 %= MOD;
     }
     (s2 << 16) | s1
 }
@@ -2384,5 +2431,26 @@ mod tests {
             let strip_png = render_instrument(&tl, strip_cfg).unwrap().to_png_bytes();
             assert_eq!(&strip_png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         }
+    }
+
+    #[test]
+    fn small_viewport_320x240_and_auto_scale_do_not_panic() {
+        let (_, tl) = generate_canonical_v1().unwrap();
+        let cfg = RenderConfig {
+            width: 320,
+            height: 240,
+            scale: super::ScaleBounds {
+                min_db: -115.0,
+                max_db: -38.0,
+                locked: false,
+            },
+            show_help_overlay: true,
+            ..RenderConfig::default()
+        };
+        let fb = render_instrument(&tl, cfg).unwrap();
+        assert_eq!(fb.width, 320);
+        assert_eq!(fb.height, 240);
+        let png = fb.to_png_bytes();
+        assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
     }
 }

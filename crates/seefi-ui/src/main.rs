@@ -167,11 +167,14 @@ struct InstrumentApp {
     holo_focus_m: f32,
     anim_time_sec: f32,
     rti_solver: Option<RtiSolver>,
+    live_rti_active: bool,
     live_rti_rx: Option<Receiver<RtiReconstruction>>,
     live_rti_recon: Option<RtiReconstruction>,
     live_wifi_rx: Option<Receiver<Vec<WifiScanObservation>>>,
     live_wifi_band: WifiBand,
     live_wifi_history: Vec<Vec<WifiScanObservation>>,
+    live_wifi_seq: u64,
+    last_surface_size: (u32, u32),
     fresnel_model: FresnelLinkModel,
     timeline: SpectrumTimeline,
     live_session: Option<LiveSweepSession>,
@@ -229,11 +232,14 @@ impl InstrumentApp {
             holo_focus_m: 2.00,
             anim_time_sec: 0.0,
             rti_solver: RtiSolver::build_default(RtiRoomGeometry::default()).ok(),
+            live_rti_active: false,
             live_rti_rx: None,
             live_rti_recon: None,
             live_wifi_rx: None,
             live_wifi_band: WifiBand::Band24Ghz,
             live_wifi_history: Vec::new(),
+            live_wifi_seq: 0,
+            last_surface_size: (0, 0),
             fresnel_model: FresnelLinkModel::canonical_2437mhz(),
             timeline,
             live_session: None,
@@ -279,11 +285,14 @@ impl InstrumentApp {
             holo_focus_m: 2.00,
             anim_time_sec: 0.0,
             rti_solver: RtiSolver::build_default(RtiRoomGeometry::default()).ok(),
+            live_rti_active: false,
             live_rti_rx: None,
             live_rti_recon: None,
             live_wifi_rx: None,
             live_wifi_band: WifiBand::Band24Ghz,
             live_wifi_history: Vec::new(),
+            live_wifi_seq: 0,
+            last_surface_size: (0, 0),
             fresnel_model: FresnelLinkModel::canonical_2437mhz(),
             timeline,
             live_session: Some(session),
@@ -297,12 +306,20 @@ impl InstrumentApp {
                 width: 1440,
                 height: 860,
                 cursor_freq_hz: Some(initial_cursor),
+                scale: ScaleBounds {
+                    locked: false,
+                    ..ScaleBounds::default()
+                },
                 ..RenderConfig::default()
             },
             window: None,
             surface: None,
             snapshot_counter: 0,
         })
+    }
+
+    const fn is_live_input(&self) -> bool {
+        self.live_session.is_some() || self.live_wifi_rx.is_some() || self.live_rti_active
     }
 
     fn set_mode(&mut self, next: ViewMode) {
@@ -407,6 +424,7 @@ impl InstrumentApp {
         // 1. Poll live zero-hardware OS Wi-Fi scanner snapshots
         if let Some(rx) = self.live_wifi_rx.as_ref() {
             while let Ok(obs) = rx.try_recv() {
+                self.live_wifi_seq = self.live_wifi_seq.saturating_add(1);
                 self.live_wifi_history.push(obs);
                 if self.live_wifi_history.len() > 80 {
                     let drop_n = self.live_wifi_history.len() - 80;
@@ -506,10 +524,20 @@ impl InstrumentApp {
                     .rti_solver
                     .as_ref()
                     .ok_or_else(|| "RTI solver failed to initialize".to_owned())?;
-                if let Some(live_recon) = self.live_rti_recon.as_ref() {
+                if self.live_rti_active {
+                    let recon = match self.live_rti_recon.as_ref() {
+                        Some(r) => r.clone(),
+                        None => {
+                            // Honest live calibrating state: never render fake synthetic walkers!
+                            let empty = vec![None; solver.links.len()];
+                            solver
+                                .reconstruct_masked(SourceKind::Live, &empty)
+                                .map_err(|e| e.to_string())?
+                        }
+                    };
                     return render_rti_3d(
                         solver,
-                        live_recon,
+                        &recon,
                         Rti3DConfig {
                             width: w,
                             height: h,
@@ -595,19 +623,43 @@ impl InstrumentApp {
         }
     }
 
+    fn sync_playback_config(&mut self) {
+        if self.frozen {
+            self.config.freeze_at_ms = Some(self.playhead_ms);
+            self.config.playhead_ms = None;
+        } else {
+            self.config.freeze_at_ms = None;
+            self.config.playhead_ms = if self.is_live_input() || self.playhead_ms >= self.max_t_ms {
+                None
+            } else {
+                Some(self.playhead_ms)
+            };
+        }
+    }
+
     fn save_still(&mut self) {
-        self.snapshot_counter = self.snapshot_counter.saturating_add(1);
-        if let Ok(fb) = self.render_current_frame() {
-            let png = fb.to_png_bytes();
-            let filename = format!("seefi-snapshot-{:03}.png", self.snapshot_counter);
-            if fs::write(&filename, &png).is_ok() {
-                eprintln!(
-                    "saved {filename} ({}x{}, {} bytes, sha256={})",
-                    fb.width,
-                    fb.height,
-                    png.len(),
-                    &sha256_hex(&png)[..16]
-                );
+        self.sync_playback_config();
+        loop {
+            self.snapshot_counter = self.snapshot_counter.saturating_add(1);
+            let candidate = format!("seefi-snapshot-{:03}.png", self.snapshot_counter);
+            if !PathBuf::from(&candidate).exists() || self.snapshot_counter == u32::MAX {
+                match self.render_current_frame() {
+                    Ok(fb) => {
+                        let png = fb.to_png_bytes();
+                        match fs::write(&candidate, &png) {
+                            Ok(()) => eprintln!(
+                                "saved {candidate} ({}x{}, {} bytes, sha256={})",
+                                fb.width,
+                                fb.height,
+                                png.len(),
+                                &sha256_hex(&png)[..16]
+                            ),
+                            Err(err) => eprintln!("error saving {candidate}: {err}"),
+                        }
+                    }
+                    Err(err) => eprintln!("error rendering snapshot: {err}"),
+                }
+                break;
             }
         }
     }
@@ -622,18 +674,7 @@ impl InstrumentApp {
         }
         self.config.width = size.width;
         self.config.height = size.height;
-        if self.frozen {
-            self.config.freeze_at_ms = Some(self.playhead_ms);
-            self.config.playhead_ms = None;
-        } else {
-            self.config.freeze_at_ms = None;
-            self.config.playhead_ms =
-                if self.live_session.is_some() || self.playhead_ms >= self.max_t_ms {
-                    None
-                } else {
-                    Some(self.playhead_ms)
-                };
-        }
+        self.sync_playback_config();
 
         let Ok(mut fb) = self.render_current_frame() else {
             return;
@@ -646,12 +687,15 @@ impl InstrumentApp {
         let Some(surface) = self.surface.as_mut() else {
             return;
         };
-        let (Some(nw), Some(nh)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
-        else {
-            return;
-        };
-        if surface.resize(nw, nh).is_err() {
-            return;
+        if self.last_surface_size != (size.width, size.height) {
+            let (Some(nw), Some(nh)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+            else {
+                return;
+            };
+            if surface.resize(nw, nh).is_err() {
+                return;
+            }
+            self.last_surface_size = (size.width, size.height);
         }
         if let Ok(mut buffer) = surface.buffer_mut() {
             fb.write_xrgb_u32(&mut buffer);
@@ -695,8 +739,9 @@ impl ApplicationHandler for InstrumentApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let live_changed = self.poll_live_events();
+        let is_live = self.is_live_input();
         if self.frozen {
-            if live_changed && self.live_session.is_some() {
+            if is_live {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(
                     Instant::now() + Duration::from_millis(50),
                 ));
@@ -707,11 +752,11 @@ impl ApplicationHandler for InstrumentApp {
         }
 
         let now = Instant::now();
-        if self.live_session.is_some() && !self.mode.is_3d() {
+        if is_live && !self.mode.is_3d() {
             if live_changed && let Some(win) = self.window.as_ref() {
                 win.request_redraw();
             }
-            event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(16)));
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(25)));
             return;
         }
 
@@ -719,7 +764,7 @@ impl ApplicationHandler for InstrumentApp {
         if elapsed_ms >= 33 {
             self.last_tick = now;
             self.anim_time_sec += (elapsed_ms as f32) * 0.001;
-            if self.live_session.is_none() {
+            if !is_live {
                 self.playhead_ms = self.playhead_ms.saturating_add(elapsed_ms);
                 if self.playhead_ms > self.max_t_ms {
                     self.playhead_ms = self.min_t_ms + 1_000;
@@ -735,12 +780,25 @@ impl ApplicationHandler for InstrumentApp {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Focused(false) => {
+                self.dragging_orbit = false;
+                self.last_cursor_xy = None;
+            }
             WindowEvent::Resized(_) | WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
                 ..
             } => {
+                if self.show_help {
+                    if state == ElementState::Pressed {
+                        self.show_help = false;
+                        if let Some(win) = self.window.as_ref() {
+                            win.request_redraw();
+                        }
+                    }
+                    return;
+                }
                 if state == ElementState::Pressed {
                     let cx = self.cursor_xy.0 as i32;
                     let cy = self.cursor_xy.1 as i32;
@@ -786,8 +844,9 @@ impl ApplicationHandler for InstrumentApp {
                 if x >= plot_x && x < plot_x + plot_w {
                     let frac = f64::from(x - plot_x) / f64::from((plot_w - 1).max(1));
                     let range = self.active_range();
-                    let hz =
-                        range.low().as_hz() + (frac * (range.span().as_hz() as f64)).round() as u64;
+                    let hz = (range.low().as_hz()
+                        + (frac * (range.span().as_hz() as f64)).round() as u64)
+                        .min(range.high().as_hz().saturating_sub(1));
                     self.config.cursor_freq_hz = Some(hz);
                     if let Some(win) = self.window.as_ref() {
                         win.request_redraw();
@@ -1154,7 +1213,7 @@ fn main() -> ExitCode {
                     Vec::new()
                 }
             };
-            let history = vec![initial_obs; 8];
+            let history = vec![initial_obs];
             let tl = match wifi_snapshots_to_timeline(SourceKind::Live, band, &history, 1_500) {
                 Ok(t) => t,
                 Err(err) => {
@@ -1166,10 +1225,15 @@ fn main() -> ExitCode {
             thread::spawn(move || {
                 loop {
                     thread::sleep(Duration::from_millis(1_800));
-                    if let Ok((_, obs)) = scan_live_os_wifi(salt, false)
-                        && tx.send(obs).is_err()
-                    {
-                        break;
+                    match scan_live_os_wifi(salt, false) {
+                        Ok((_, obs)) => {
+                            if tx.send(obs).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("warning: live OS Wi-Fi scan error: {err}");
+                        }
                     }
                 }
             });
@@ -1184,6 +1248,7 @@ fn main() -> ExitCode {
             app.live_wifi_rx = Some(rx);
             app.live_wifi_band = band;
             app.live_wifi_history = history;
+            app.config.scale.locked = false;
 
             let Ok(event_loop) = EventLoop::new() else {
                 eprintln!("error: unable to create native window event loop");
@@ -1229,6 +1294,19 @@ fn main() -> ExitCode {
                 }
             };
 
+            // Validate file source synchronously on main thread (never silently fall back to synthetic!)
+            let opened_file = if source_spec == "-" {
+                None
+            } else {
+                match File::open(&source_spec) {
+                    Ok(f) => Some(f),
+                    Err(e) => {
+                        eprintln!("error opening --live-rti source '{source_spec}': {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            };
+
             let tl = match generate_canonical_v1() {
                 Ok((_, t)) => t,
                 Err(e) => {
@@ -1255,13 +1333,13 @@ fn main() -> ExitCode {
                         }
                     }
                 };
-                if source_spec == "-" {
-                    let stdin = io::stdin();
-                    for line in stdin.lock().lines().map_while(Result::ok) {
+                if let Some(file) = opened_file {
+                    for line in BufReader::new(file).lines().map_while(Result::ok) {
                         process_line(&line);
                     }
-                } else if let Ok(file) = File::open(&source_spec) {
-                    for line in BufReader::new(file).lines().map_while(Result::ok) {
+                } else {
+                    let stdin = io::stdin();
+                    for line in stdin.lock().lines().map_while(Result::ok) {
                         process_line(&line);
                     }
                 }
@@ -1280,6 +1358,7 @@ fn main() -> ExitCode {
                 }
             };
             app.rti_solver = Some(solver);
+            app.live_rti_active = true;
             app.live_rti_rx = Some(rx);
 
             let Ok(event_loop) = EventLoop::new() else {

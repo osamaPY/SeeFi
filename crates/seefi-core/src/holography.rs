@@ -953,14 +953,19 @@ pub fn reconstruct_asm_2d(
     focus_range_m: f32,
     compensate_slab: bool,
 ) -> Result<HologramReconstruction, CoreError> {
-    if focus_range_m <= 0.05 {
+    if !focus_range_m.is_finite() || focus_range_m <= 0.05 {
         return Err(CoreError::Render(
-            "focus_range_m must be > 0.05 m".to_owned(),
+            "focus_range_m must be finite and > 0.05 m".to_owned(),
         ));
     }
     let cfg = hologram.config;
     let nx = cfg.nx;
     let nz = cfg.nz;
+    if nx < 4 || nz < 4 || hologram.samples.len() != nx.saturating_mul(nz) {
+        return Err(CoreError::Render(
+            "hologram sample buffer length does not match nx * nz".to_owned(),
+        ));
+    }
     let pad_x = (nx * 2).next_power_of_two();
     let pad_z = (nz * 2).next_power_of_two();
     let off_x = (pad_x - nx) / 2;
@@ -997,7 +1002,14 @@ pub fn reconstruct_asm_2d(
     let kx_lim = k0 / ((2.0 * r / lx_pad).powi(2) + 1.0).sqrt();
     let kz_lim = k0 / ((2.0 * r / lz_pad).powi(2) + 1.0).sqrt();
 
-    let active_slab = if compensate_slab { cfg.slab } else { None };
+    // Apply slab compensation ONLY when focus slice lies behind the dielectric wall
+    let target_y_m = cfg.scan_y_m + focus_range_m;
+    let active_slab = if compensate_slab {
+        cfg.slab
+            .filter(|s| s.center_y_m > cfg.scan_y_m && s.center_y_m < target_y_m)
+    } else {
+        None
+    };
 
     for iz in 0..pad_z {
         let sz = if iz <= pad_z / 2 {

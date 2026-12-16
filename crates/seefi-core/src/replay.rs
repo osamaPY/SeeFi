@@ -111,6 +111,15 @@ pub fn read_paired_replay(meta_path: &Path) -> Result<SpectrumTimeline, CoreErro
 
     let quarantined = extract_json_u64(&meta_text, "quarantined_non_monotonic").unwrap_or(0);
 
+    // Guard against path traversal: data_file must be a single relative filename in meta_path's dir.
+    let mut comps = Path::new(&data_file).components();
+    let is_single_normal =
+        matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none();
+    if !is_single_normal {
+        return Err(CoreError::Format(format!(
+            "invalid data_file '{data_file}': must be a plain filename without directory traversal"
+        )));
+    }
     let parent = meta_path.parent().unwrap_or_else(|| Path::new("."));
     let bin_path = parent.join(&data_file);
     let bin_bytes = fs::read(&bin_path).map_err(|e| CoreError::Io(e.to_string()))?;
@@ -230,6 +239,13 @@ fn decode_timeline_bin(
         ));
     }
     let entry_count = cur.read_u32()? as usize;
+    // Smallest possible record is RECORD_GAP (18 bytes)
+    if entry_count > cur.remaining() / 18 {
+        return Err(CoreError::Format(format!(
+            "corrupt .seefi-bin: entry_count {entry_count} exceeds remaining {} bytes",
+            cur.remaining()
+        )));
+    }
     let mut timeline = SpectrumTimeline::new(source, calibration.clone());
     timeline.restore_quarantined_count(quarantined_count);
 
@@ -276,6 +292,13 @@ fn decode_timeline_bin(
 
                 let flag_bits = cur.read_u8()?;
                 let bin_count = cur.read_u32()? as usize;
+                // Each encoded bin is 5 bytes (1 tag + 4 f32)
+                if bin_count > cur.remaining() / 5 {
+                    return Err(CoreError::Format(format!(
+                        "corrupt .seefi-bin: bin_count {bin_count} exceeds remaining {} bytes",
+                        cur.remaining()
+                    )));
+                }
                 let mut bins = Vec::with_capacity(bin_count);
                 for _ in 0..bin_count {
                     let btag = cur.read_u8()?;
@@ -510,6 +533,10 @@ impl<'a> ByteCursor<'a> {
         self.pos >= self.data.len()
     }
 
+    const fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], CoreError> {
         let end = self
             .pos
@@ -594,6 +621,47 @@ mod tests {
         let paths = write_paired_replay(&dir, "faults", &tl).unwrap();
         let loaded = read_paired_replay(&paths.meta_path).unwrap();
         assert_eq!(loaded, tl);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paired_replay_rejects_path_traversal_and_oversized_bin_count() {
+        let (_, tl) = generate_canonical_v1().unwrap();
+        let dir = env::temp_dir().join("seefi-test-replay-hardening");
+        let _ = fs::remove_dir_all(&dir);
+        let paths = write_paired_replay(&dir, "safe", &tl).unwrap();
+
+        // 1. Path traversal in metadata binary_file must fail cleanly.
+        let meta = fs::read_to_string(&paths.meta_path).unwrap();
+        let evil_meta = meta.replace("safe.seefi-bin", "../evil.seefi-bin");
+        let evil_meta_path = dir.join("evil.seefi-meta.json");
+        fs::write(&evil_meta_path, evil_meta).unwrap();
+        assert!(matches!(
+            read_paired_replay(&evil_meta_path),
+            Err(CoreError::Format(_))
+        ));
+
+        // 2. Crafted .seefi-bin header claiming u32::MAX entries must reject without OOM.
+        let mut fake_bin = Vec::new();
+        fake_bin.extend_from_slice(b"SEEFI01\0");
+        fake_bin.extend_from_slice(&1u32.to_le_bytes()); // version
+        fake_bin.extend_from_slice(&0u32.to_le_bytes()); // flags
+        fake_bin.extend_from_slice(&0u32.to_le_bytes()); // quarantined
+        fake_bin.extend_from_slice(&u32::MAX.to_le_bytes()); // impossible entry_count
+        let bad_bin_path = dir.join("badbin.seefi-bin");
+        fs::write(&bad_bin_path, &fake_bin).unwrap();
+        let bad_sha = crate::sha256::sha256_hex(&fake_bin);
+        let bad_meta_path = dir.join("badbin.seefi-meta.json");
+        let bad_meta = format!(
+            "{{\n  \"schema_version\": \"0.1.0\",\n  \"binary_file\": \"badbin.seefi-bin\",\n  \"binary_sha256\": \"{bad_sha}\",\n  \"binary_bytes\": {},\n  \"source\": \"replay\",\n  \"calibration\": \"uncalibrated\",\n  \"unit\": \"dbfs_uncal\",\n  \"entry_count\": 1,\n  \"quarantined_inputs\": 0\n}}\n",
+            fake_bin.len()
+        );
+        fs::write(&bad_meta_path, bad_meta).unwrap();
+        assert!(matches!(
+            read_paired_replay(&bad_meta_path),
+            Err(CoreError::Format(_))
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

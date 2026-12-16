@@ -99,11 +99,19 @@ impl RtiMeshTracker {
     /// Returns `Some(link_idx)` when matched to a configured link, or `None` if the node pair
     /// is not in the solver topology.
     pub fn push_packet(&mut self, pkt: RtiLinkPacket) -> Option<usize> {
+        if !pkt.rssi_dbm.is_finite() || pkt.rssi_dbm < -120.0 || pkt.rssi_dbm > 20.0 {
+            return None;
+        }
         let li = self.solver.find_link_by_node_ids(pkt.tx_id, pkt.rx_id);
         let Some(li) = li else {
             self.unknown_link_packets += 1;
             return None;
         };
+
+        // Ignore out-of-order delayed packets that would rewind link state
+        if self.latest_rssi_dbm[li].is_some() && pkt.ts_ms < self.last_seen_ms[li] {
+            return None;
+        }
 
         self.packets_applied += 1;
         if pkt.ts_ms > self.latest_ts_ms {
@@ -308,9 +316,20 @@ pub fn parse_room_topology_json(text: &str) -> Result<RoomTopology, CoreError> {
     let sensor_z_m =
         extract_json_f64(text, "sensor_z_m").unwrap_or(f64::from(def.sensor_z_m)) as f32;
 
-    if width_m < 1.5 || depth_m < 1.5 || height_m < 1.5 {
+    if !width_m.is_finite()
+        || !depth_m.is_finite()
+        || !height_m.is_finite()
+        || !partition_y_m.is_finite()
+        || !px_min.is_finite()
+        || !px_max.is_finite()
+        || !partition_loss_db.is_finite()
+        || !sensor_z_m.is_finite()
+        || width_m < 1.5
+        || depth_m < 1.5
+        || height_m < 1.5
+    {
         return Err(CoreError::Render(
-            "room dimensions must be at least 1.5 m per axis".to_owned(),
+            "room dimensions must be finite and at least 1.5 m per axis".to_owned(),
         ));
     }
 
@@ -542,7 +561,8 @@ fn extract_json_f64(text: &str, key: &str) -> Option<f64> {
     let end = val_str
         .find(|c: char| !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E'))
         .unwrap_or(val_str.len());
-    val_str[..end].parse::<f64>().ok()
+    let parsed = val_str[..end].parse::<f64>().ok()?;
+    parsed.is_finite().then_some(parsed)
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-# One-command installer for SeeFi on Windows (PowerShell 5.1+ / 7+).
+﻿# One-command installer for SeeFi on Windows (PowerShell 5.1+ / 7+).
 # Usage:
 #   irm https://raw.githubusercontent.com/pueo-labs/SeeFi/main/scripts/install.ps1 | iex
 # Optional environment variables:
@@ -6,6 +6,8 @@
 #   $env:SEEFI_FROM_SOURCE = "1"
 
 $ErrorActionPreference = "Stop"
+# Ensure TLS 1.2 is enabled on stock Windows PowerShell 5.1 (GitHub requires TLS 1.2+)
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $Repo = "pueo-labs/SeeFi"
 $BinName = "seefi.exe"
@@ -34,13 +36,21 @@ function Try-ReleaseInstall {
     try {
         $zipPath = Join-Path $tmp $asset
         $shaPath = Join-Path $tmp "$asset.sha256"
-        Invoke-WebRequest -Uri "$baseUrl/$asset" -OutFile $zipPath -UseBasicParsing
-        Invoke-WebRequest -Uri "$baseUrl/$asset.sha256" -OutFile $shaPath -UseBasicParsing
+        try {
+            Invoke-WebRequest -Uri "$baseUrl/$asset" -OutFile $zipPath -UseBasicParsing
+            Invoke-WebRequest -Uri "$baseUrl/$asset.sha256" -OutFile $shaPath -UseBasicParsing
+        }
+        catch {
+            return $false
+        }
 
         $expected = ((Get-Content $shaPath -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+        if (-not $expected -or $expected.Length -ne 64) {
+            throw "Invalid SHA-256 checksum file for $asset"
+        }
         $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($actual -ne $expected) {
-            throw "SHA-256 checksum mismatch for $asset (expected $expected, got $actual)"
+            throw "SHA-256 checksum mismatch for $asset (expected $expected, got $actual) — aborting!"
         }
 
         Expand-Archive -Path $zipPath -DestinationPath $tmp -Force
@@ -58,9 +68,6 @@ function Try-ReleaseInstall {
         Add-ToUserPath -Dir $InstallDir
         Write-Host "Installed $BinName to $(Join-Path $InstallDir $BinName)"
         return $true
-    }
-    catch {
-        return $false
     }
     finally {
         if (Test-Path $tmp) {

@@ -340,7 +340,7 @@ A core honesty requirement in [visual-direction.md](../visual-direction.md) is t
 Both `seefi-cli` and (later) `seefi-ui` consume the **exact same immutable `DisplaySnapshot`** produced by `seefi-core`:
 
 ```rust
-// Conceptual seefi-core contract (design stage; not yet implemented)
+// Architectural seefi-core display contract (implemented in crates/seefi-core/src/render.rs & snapshot.rs)
 pub struct DisplaySnapshot {
     pub provenance: SourceProvenance,       // Synthetic | Replay { path, sha256 } | Live { device }
     pub unit: PowerUnit,                    // RelativeDb | UncalibratedDbfs | CalibratedDbm

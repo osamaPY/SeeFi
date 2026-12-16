@@ -232,17 +232,18 @@ pub fn parse_windows_netsh_wlan(
                     pending_bssid = Some(mac.to_owned());
                 }
             }
-        } else if line.starts_with("Signal") {
-            if let Some((_, rhs)) = line.split_once(':') {
+        } else if let Some((lhs, rhs)) = line.split_once(':') {
+            let key = lhs.trim();
+            if key == "Signal" {
                 let pct_str = rhs.trim().trim_end_matches('%').trim();
-                if let Ok(pct) = pct_str.parse::<f32>() {
+                if let Ok(pct) = pct_str.parse::<f32>()
+                    && pct.is_finite()
+                {
                     // Microsoft WLAN_BSS_ENTRY quality mapping: 0% -> -100 dBm, 100% -> -50 dBm
                     pending_rssi =
                         Some((-100.0 + 0.5 * pct.clamp(0.0, 100.0)).clamp(-100.0, -30.0));
                 }
-            }
-        } else if line.starts_with("Band") {
-            if let Some((_, rhs)) = line.split_once(':') {
+            } else if key == "Band" {
                 let b = rhs.trim();
                 if b.contains("6 GHz") {
                     pending_band = Some(WifiBand::Band6Ghz);
@@ -251,12 +252,11 @@ pub fn parse_windows_netsh_wlan(
                 } else if b.contains("2.4 GHz") {
                     pending_band = Some(WifiBand::Band24Ghz);
                 }
+            } else if key == "Channel"
+                && let Ok(ch) = rhs.trim().parse::<u16>()
+            {
+                pending_chan = Some(ch);
             }
-        } else if line.starts_with("Channel")
-            && let Some((_, rhs)) = line.split_once(':')
-            && let Ok(ch) = rhs.trim().parse::<u16>()
-        {
-            pending_chan = Some(ch);
         }
     }
     flush(
@@ -351,15 +351,16 @@ pub fn parse_macos_airport_profiler(
                  rssi: &mut Option<f32>| {
         if let (Some(ch), Some(r)) = (chan.take(), rssi.take()) {
             *seq += 1;
-            let key = format!(
-                "macos:{}:{ch}:{:.0}:{}",
-                name.as_deref().unwrap_or("hidden"),
-                r,
-                *seq
+            // Stable per-session hash from network name + channel (no volatile RSSI or scan order!)
+            let stable_material = format!(
+                "seefi-ephemeral-macos:{session_salt:016x}:{}:{ch}",
+                name.as_deref().unwrap_or("hidden")
             );
+            let digest = sha256_hex(stable_material.as_bytes());
+            let short = digest.get(0..4).unwrap_or("0000").to_ascii_uppercase();
             let (center_mhz, resolved_band) = channel_to_center_mhz(ch, band.take());
             out.push(WifiScanObservation {
-                anon_id: scrub_bssid(&key, session_salt),
+                anon_id: format!("AP-{short}"),
                 ssid_opt: if include_ssids { name.clone() } else { None },
                 channel: ch,
                 center_mhz,
@@ -435,6 +436,7 @@ pub fn parse_macos_airport_profiler(
         } else if let Some(rest) = trimmed.strip_prefix("Signal / Noise:")
             && let Some(sig_tok) = rest.split_whitespace().next()
             && let Ok(rssi) = sig_tok.parse::<f32>()
+            && rssi.is_finite()
         {
             pending_rssi = Some(rssi.clamp(-110.0, -10.0));
         }
@@ -463,6 +465,18 @@ pub fn scan_live_os_wifi(
             .output()
             .map_err(|e| CoreError::Render(format!("failed to run Windows netsh wlan: {e}")))?;
         let stdout = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let msg = if stderr.trim().is_empty() {
+                stdout.trim()
+            } else {
+                stderr.trim()
+            };
+            return Err(CoreError::Render(format!(
+                "Windows netsh wlan exited with {}: {msg}",
+                output.status
+            )));
+        }
         let obs = parse_windows_netsh_wlan(&stdout, session_salt, include_ssids);
         Ok(("windows-netsh-wlan", obs))
     }
@@ -477,6 +491,14 @@ pub fn scan_live_os_wifi(
                     "failed to run macOS system_profiler SPAirPortDataType: {e}"
                 ))
             })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(CoreError::Render(format!(
+                "macOS system_profiler exited with {}: {}",
+                output.status,
+                stderr.trim()
+            )));
+        }
         let stdout = String::from_utf8_lossy(&output.stdout);
         let obs = parse_macos_airport_profiler(&stdout, session_salt, include_ssids);
         Ok(("macos-system-profiler", obs))
@@ -495,6 +517,14 @@ pub fn scan_live_os_wifi(
             ])
             .output()
             .map_err(|e| CoreError::Render(format!("failed to run Linux nmcli wifi scan: {e}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(CoreError::Render(format!(
+                "Linux nmcli exited with {}: {}",
+                output.status,
+                stderr.trim()
+            )));
+        }
         let stdout = String::from_utf8_lossy(&output.stdout);
         let obs = parse_linux_nmcli_terse(&stdout, session_salt, include_ssids);
         Ok(("linux-nmcli-wifi", obs))
@@ -512,9 +542,9 @@ pub fn wifi_snapshots_to_timeline(
     sweep_interval_ms: u64,
 ) -> Result<SpectrumTimeline, CoreError> {
     let (low_mhz, high_mhz, n_bins) = match band {
-        WifiBand::Band24Ghz => (2400_u64, 2485_u64, 340_usize),
+        WifiBand::Band24Ghz => (2400_u64, 2495_u64, 380_usize),
         WifiBand::Band5Ghz => (5150_u64, 5860_u64, 355_usize),
-        WifiBand::Band6Ghz => (5925_u64, 6525_u64, 300_usize),
+        WifiBand::Band6Ghz => (5925_u64, 7125_u64, 400_usize),
     };
     let range = FrequencyRange::try_new(Hz::from_mhz(low_mhz), Hz::from_mhz(high_mhz))?;
     let bin_width = Hz::from_hz(range.span().as_hz() / (n_bins as u64));

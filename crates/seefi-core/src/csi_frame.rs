@@ -179,6 +179,106 @@ pub struct EspCsiParseStats {
     pub macs_scrubbed: usize,
 }
 
+/// Parse a single Espressif `ESP-CSI` line while preserving cross-line `first_ts_us` origin.
+pub fn parse_esp_csi_line(
+    raw: &str,
+    source: SourceKind,
+    default_channel: u16,
+    first_ts_us: &mut Option<u64>,
+    fallback_frame_idx: usize,
+    stats: &mut EspCsiParseStats,
+) -> Option<CsiFrame> {
+    let line = raw.trim();
+    if !line.starts_with("CSI_DATA,") {
+        if !line.is_empty() {
+            stats.lines_skipped += 1;
+        }
+        return None;
+    }
+    let Some((prefix, bracket_rest)) = line.split_once('[') else {
+        stats.lines_skipped += 1;
+        return None;
+    };
+    let Some((iq_body, _)) = bracket_rest.split_once(']') else {
+        stats.lines_skipped += 1;
+        return None;
+    };
+
+    let cols: Vec<&str> = prefix.split(',').map(str::trim).collect();
+    // Scrub MAC field (column 2 in standard Espressif ESP-CSI format) without storing it.
+    if cols.get(2).is_some_and(|c| c.contains(':')) {
+        stats.macs_scrubbed += 1;
+    }
+
+    // Extract optional timestamp (microseconds) if present; fallback to 5 ms nominal spacing.
+    // Standard ESP-CSI places local_timestamp around col 19 or col 12 depending on IDF version.
+    let parsed_ts_us = cols
+        .iter()
+        .skip(3)
+        .rev()
+        .find_map(|c| c.parse::<u64>().ok().filter(|&v| v > 10_000));
+    let mono_ns = match parsed_ts_us {
+        Some(us) => {
+            let origin = *first_ts_us.get_or_insert(us);
+            us.saturating_sub(origin).saturating_mul(1_000)
+        }
+        None => (fallback_frame_idx as u64).saturating_mul(5_000_000),
+    };
+
+    // Optional ESP32-S3/C5/C6 `agc_gain` & `fft_gain` fields if present.
+    let agc_gain = cols.get(15).and_then(|c| c.parse::<i8>().ok());
+    let fft_gain = cols.get(16).and_then(|c| c.parse::<i8>().ok());
+    let channel = cols
+        .get(12)
+        .and_then(|c| c.parse::<u16>().ok())
+        .filter(|&ch| (1..=233).contains(&ch))
+        .unwrap_or(default_channel);
+
+    let nums: Vec<f32> = iq_body
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<f32>().ok().filter(|v| v.is_finite()))
+        .collect();
+    if nums.len() < 8 || nums.len() % 2 != 0 {
+        stats.lines_skipped += 1;
+        return None;
+    }
+
+    // Espressif ESP-CSI stores pairs as (imaginary, real) per subcarrier.
+    let mut subcarriers = Vec::with_capacity(nums.len() / 2);
+    for pair in nums.chunks_exact(2) {
+        subcarriers.push((pair[1], pair[0]));
+    }
+
+    let provenance = match source {
+        SourceKind::Synthetic => TimestampProvenance::SyntheticDeterministic,
+        SourceKind::Replay | SourceKind::Live => TimestampProvenance::DeviceClock,
+    };
+
+    match CsiFrame::try_new(
+        TimestampPair {
+            monotonic: MonotonicNs::new(mono_ns),
+            wall_utc: None,
+            provenance,
+        },
+        subcarriers,
+        agc_gain,
+        fft_gain,
+        channel,
+        20,
+        None,
+    ) {
+        Ok(frame) => {
+            stats.frames_parsed += 1;
+            Some(frame)
+        }
+        Err(_) => {
+            stats.lines_skipped += 1;
+            None
+        }
+    }
+}
+
 /// Parse Espressif `ESP-CSI` serial CSV lines (`CSI_DATA,seq,mac,rssi,...,[i0 q0 i1 q1 ...]`)
 /// into privacy-safe `CsiFrame`s, stripping MAC addresses at the boundary.
 ///
@@ -194,89 +294,15 @@ pub fn parse_esp_csi_csv(
     let mut first_ts_us: Option<u64> = None;
 
     for raw in csv_text.lines() {
-        let line = raw.trim();
-        if !line.starts_with("CSI_DATA,") {
-            if !line.is_empty() {
-                stats.lines_skipped += 1;
-            }
-            continue;
-        }
-        let Some((prefix, bracket_rest)) = line.split_once('[') else {
-            stats.lines_skipped += 1;
-            continue;
-        };
-        let Some((iq_body, _)) = bracket_rest.split_once(']') else {
-            stats.lines_skipped += 1;
-            continue;
-        };
-
-        let cols: Vec<&str> = prefix.split(',').map(str::trim).collect();
-        // Scrub MAC field (column 2 in standard Espressif ESP-CSI format) without storing it.
-        if cols.get(2).is_some_and(|c| c.contains(':')) {
-            stats.macs_scrubbed += 1;
-        }
-
-        // Extract optional timestamp (microseconds) if present; fallback to 5 ms nominal spacing.
-        // Standard ESP-CSI places local_timestamp around col 19 or col 12 depending on IDF version.
-        let parsed_ts_us = cols
-            .iter()
-            .skip(3)
-            .rev()
-            .find_map(|c| c.parse::<u64>().ok().filter(|&v| v > 10_000));
-        let mono_ns = match parsed_ts_us {
-            Some(us) => {
-                let origin = *first_ts_us.get_or_insert(us);
-                us.saturating_sub(origin).saturating_mul(1_000)
-            }
-            None => (frames.len() as u64).saturating_mul(5_000_000),
-        };
-
-        // Optional ESP32-S3/C5/C6 `agc_gain` & `fft_gain` fields if present via `agc=..` or fixed columns.
-        let agc_gain = cols.get(15).and_then(|c| c.parse::<i8>().ok());
-        let fft_gain = cols.get(16).and_then(|c| c.parse::<i8>().ok());
-        let channel = cols
-            .get(12)
-            .and_then(|c| c.parse::<u16>().ok())
-            .filter(|&ch| (1..=233).contains(&ch))
-            .unwrap_or(default_channel);
-
-        let nums: Vec<f32> = iq_body
-            .split(|c: char| c == ',' || c.is_ascii_whitespace())
-            .filter(|s| !s.is_empty())
-            .filter_map(|s| s.parse::<f32>().ok())
-            .collect();
-        if nums.len() < 8 || nums.len() % 2 != 0 {
-            stats.lines_skipped += 1;
-            continue;
-        }
-
-        // Espressif ESP-CSI stores pairs as (imaginary, real) per subcarrier.
-        let mut subcarriers = Vec::with_capacity(nums.len() / 2);
-        for pair in nums.chunks_exact(2) {
-            subcarriers.push((pair[1], pair[0]));
-        }
-
-        let provenance = match source {
-            SourceKind::Synthetic => TimestampProvenance::SyntheticDeterministic,
-            SourceKind::Replay | SourceKind::Live => TimestampProvenance::DeviceClock,
-        };
-        if let Ok(frame) = CsiFrame::try_new(
-            TimestampPair {
-                monotonic: MonotonicNs::new(mono_ns),
-                wall_utc: None,
-                provenance,
-            },
-            subcarriers,
-            agc_gain,
-            fft_gain,
-            channel,
-            20,
-            None,
+        if let Some(frame) = parse_esp_csi_line(
+            raw,
+            source,
+            default_channel,
+            &mut first_ts_us,
+            frames.len(),
+            &mut stats,
         ) {
             frames.push(frame);
-            stats.frames_parsed += 1;
-        } else {
-            stats.lines_skipped += 1;
         }
     }
 

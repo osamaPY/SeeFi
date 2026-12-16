@@ -301,10 +301,14 @@ pub fn render_rti_3d(
             0.88,
             Some((Rgb8::new(0x2F, 0x3C, 0x4E), 0.88)),
         );
+        let map_title = format!(
+            "TOP-DOWN RTI SLICE ({:.1}x{:.1} m)",
+            room.width_m, room.depth_m
+        );
         canvas.fb.draw_text_aa(
             map_x as f32,
             (map_y - 16) as f32,
-            "TOP-DOWN RTI SLICE (6x5 m)",
+            &map_title,
             8.6,
             1.1,
             tokens::TEXT_PRIMARY,
@@ -371,7 +375,9 @@ pub fn render_rti_3d(
     // -------------------------------------------------------------------------
     let active_links = recon.link_deltas_db.iter().filter(|&&d| d > 0.75).count();
     let telemetry = format!(
-        "12 NODES ({} LINKS · {} PERTURBED)  ·  TIKHONOV-MAP CHOLESKY  ·  HOTSPOTS {}",
+        "{} NODES ({}/{} LINKS · {} PERTURBED)  ·  TIKHONOV-MAP  ·  HOTSPOTS {}",
+        solver.nodes.len(),
+        recon.online_links,
         solver.links.len(),
         active_links,
         recon.hotspots.len(),

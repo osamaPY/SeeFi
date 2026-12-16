@@ -442,8 +442,11 @@ pub fn render_holography_3d(
     canvas.draw_3d_callout(
         tx,
         (-176.0, -78.0),
-        "5.80 GHz TX ROUTER",
-        Some("ILLUMINATOR (LAMBDA=5.17 cm)"),
+        &format!("{:.2} GHz TX ROUTER", cfg.freq_hz / 1e9),
+        Some(&format!(
+            "ILLUMINATOR (LAMBDA={:.2} cm)",
+            recon.diagnostics.wavelength_m * 100.0
+        )),
         accent,
     );
 
@@ -474,7 +477,10 @@ pub fn render_holography_3d(
         canvas.fb.draw_text_aa(
             map_x as f32,
             (map_y - 16) as f32,
-            "ASM FOCUS SLICE (X-Z · 1.5x1.5 m)",
+            &format!(
+                "ASM FOCUS SLICE (X-Z · {:.1}x{:.1} m)",
+                cfg.aperture_width_m, cfg.aperture_height_m
+            ),
             8.3,
             1.08,
             tokens::TEXT_PRIMARY,

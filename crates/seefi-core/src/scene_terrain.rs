@@ -65,6 +65,14 @@ pub fn render_terrain_3d(
             "3D viewport must be at least 320x240 pixels".to_owned(),
         ));
     }
+    if !config.scale.min_db.is_finite()
+        || !config.scale.max_db.is_finite()
+        || config.scale.max_db <= config.scale.min_db
+    {
+        return Err(CoreError::Render(
+            "invalid 3D terrain scale bounds".to_owned(),
+        ));
+    }
 
     let mut sweeps: Vec<&SweepRow> = Vec::new();
     let mut gaps = Vec::new();
@@ -85,15 +93,48 @@ pub fn render_terrain_3d(
                 sweeps.push(row);
             }
             TimelineEntry::Gap(g) => {
-                if let Some(f_ms) = config.freeze_at_ms
-                    && g.start().as_ns() >= f_ms.saturating_mul(1_000_000)
-                {
-                    continue;
+                let mut g_end = g.end().as_ns();
+                if let Some(f_ms) = config.freeze_at_ms {
+                    let f_ns = f_ms.saturating_mul(1_000_000);
+                    if g.start().as_ns() >= f_ns {
+                        continue;
+                    }
+                    g_end = g_end.min(f_ns);
                 }
                 min_t_ns = Some(min_t_ns.map_or(g.start().as_ns(), |m| m.min(g.start().as_ns())));
-                max_t_ns = max_t_ns.max(g.end().as_ns());
+                max_t_ns = max_t_ns.max(g_end);
                 gaps.push(*g);
             }
+        }
+    }
+
+    let mut config = config;
+    if !config.scale.locked && !sweeps.is_empty() {
+        let mut vals = Vec::new();
+        let mut peak = f32::NEG_INFINITY;
+        let row_step = (sweeps.len() / 24).max(1);
+        for row in sweeps.iter().step_by(row_step) {
+            let bins = row.bins();
+            let b_step = (bins.len() / 128).max(1);
+            for &b in bins.iter().step_by(b_step) {
+                if let Some(v) = b.as_finite_db() {
+                    vals.push(v);
+                    if v > peak {
+                        peak = v;
+                    }
+                }
+            }
+        }
+        if vals.len() >= 8 && peak.is_finite() {
+            vals.sort_by(f32::total_cmp);
+            let p25 = vals[vals.len() / 4];
+            let min_db = ((p25 - 10.0) / 5.0).floor() * 5.0;
+            let max_db = (((peak + 6.0) / 5.0).ceil() * 5.0).max(min_db + 35.0);
+            config.scale = ScaleBounds {
+                min_db,
+                max_db,
+                locked: false,
+            };
         }
     }
 
@@ -515,12 +556,17 @@ pub fn render_terrain_3d(
     // Time axis labels along the unobstructed camera-facing side edge
     let time_on_left = canvas.cam.eye.x < 0.0;
     let time_edge_x = if time_on_left { -hx - 0.36 } else { hx + 0.36 };
+    let short_window = t_span_ns < 8_000_000_000;
     for step in 0..=4 {
         let frac = (step as f64) / 4.0;
         let y = -hy + (frac as f32) * 2.0 * hy;
         let t_s = (t_end_ns.saturating_sub((frac * (t_span_ns as f64)).round() as u64) as f64)
             / 1_000_000_000.0;
-        let lbl = format!("{:.0}s", t_s.round());
+        let lbl = if short_window {
+            format!("{t_s:.1}s")
+        } else {
+            format!("{:.0}s", t_s.round())
+        };
         if let Some((sx, sy, _)) = canvas.project(Vec3::new(time_edge_x, y, -0.06)) {
             let draw_x = if time_on_left {
                 sx - measure_text(&lbl, 9.5)

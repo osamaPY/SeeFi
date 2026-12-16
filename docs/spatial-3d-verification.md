@@ -42,7 +42,7 @@ seefi-ui --live-wifi        # Zero-hardware live OS Wi-Fi spectrum (MAC-scrubbed
 
 ![SeeFi 3D through-wall Radio Tomographic Imaging room heatmap](assets/rti-through-wall-3d.png)
 
-- **Physical Requirement:** A perimeter mesh of **`N = 8–12` low-cost Wi-Fi / ESP32 transceivers** (`M = 66` criss-crossing bidirectional links for $N = 12$, `29` punching through an interior `-3.2 dB` drywall partition). See [hardware-mesh-guide.md](hardware-mesh-guide.md) for wiring and copy-pasteable pure-C ESP-NOW firmware.
+- **Physical Requirement:** A perimeter mesh of **`N = 8–12` low-cost Wi-Fi / ESP32 transceivers** (`M = 66` criss-crossing bidirectional links for $N = 12$, `29` punching through an interior `-3.2 dB` drywall partition). See [hardware-mesh-guide.md](hardware-mesh-guide.md) and [Foundations #11](foundations/11-radio-tomography-and-inverse-scattering.md) for wiring, theory, and pure-C ESP-NOW firmware.
 - **Exact Inverse Solver ([rti.rs](../crates/seefi-core/src/rti.rs), [rti_ingest.rs](../crates/seefi-core/src/rti_ingest.rs)):** Implements Wilson–Patwari (IEEE TMC 2010) Tikhonov-regularized Gaussian-process tomography via the exact Representer Theorem dual formulation and pure-Rust `66 × 66` Cholesky factorization — plus **masked submatrix factorization $A_{\mathcal{O}\mathcal{O}}$** when real links drop out (preventing MNAR target erasure and honestly inflating posterior uncertainty):
 
 $$\hat{\mathbf{x}} = \mathbf{C}\mathbf{W}^T\bigl(\mathbf{W}\mathbf{C}\mathbf{W}^T + \alpha\mathbf{I}_M\bigr)^{-1}\Delta\mathbf{y}, \qquad \operatorname{Var}(x_j \mid \Delta\mathbf{y}) = C_{j,j} - \mathbf{c}_j^T \mathbf{W}^T \mathbf{A}^{-1} \mathbf{W} \mathbf{c}_j$$
@@ -58,7 +58,7 @@ $$\hat{\mathbf{x}} = \mathbf{C}\mathbf{W}^T\bigl(\mathbf{W}\mathbf{C}\mathbf{W}^
 
 ![SeeFi 3D emitter localization with FTM multilateration and MUSIC AoA](assets/emitters-3d.png)
 
-- **Physical Requirement:** Localizes **actively transmitting RF devices** (walking cell phones, APs, laptops, BLE beacons) through interior drywall using **`4` known FTM/RTT ranging anchors** plus a **phase-coherent Uniform Circular Array (UCA)** (e.g., 5-channel KrakenSDR / coherent MIMO receiver). For single-laptop walk-around router surveys (`$0` extra hardware), `wifi_scan::solve_walkaround_rss_2d` solves nonlinear log-distance multilateration with exact 2D 95% Fisher CRLB ellipses (`seefi verify-wifi-scan`: **`0.095 m`** error on synthetic behind-wall router).
+- **Physical Requirement:** Localizes **actively transmitting RF devices** (walking cell phones, APs, laptops, BLE beacons) through interior drywall using **`4` known FTM/RTT ranging anchors** plus a **phase-coherent Uniform Circular Array (UCA)** (e.g., 5-channel KrakenSDR / coherent MIMO receiver; see [Foundations #12](foundations/12-array-signal-processing-music-esprit-and-ftm.md)). For single-laptop walk-around router surveys (`$0` extra hardware), `wifi_scan::solve_walkaround_rss_2d` solves nonlinear log-distance multilateration with exact 2D 95% Fisher CRLB ellipses (`seefi verify-wifi-scan`: `0.095 m` error on a homogeneous `n = 3.0` synthetic fixture; expect `1.5–4.0 m` in real indoor rooms with correlated shadowing and body blockage).
 - **Exact Solvers ([localize.rs](../crates/seefi-core/src/localize.rs)):**
   1. **3D Weighted Gauss–Newton Multilateration** with Levenberg–Marquardt damping and closed-form Fisher covariance $\mathbf{\Sigma} = (\mathbf{J}^T \mathbf{W} \mathbf{J})^{-1}$, yielding exact rotated **3D 95% confidence ellipsoids** ($\chi^2_3(0.95) = 7.8147$).
   2. **Complex Hermitian MUSIC AoA** solved by lifting the `4 × 4` Hermitian sample covariance $\mathbf{R}$ into an exact `8 × 8` real-symmetric block matrix diagonalized via pure-Rust Jacobi eigensolver:
@@ -111,3 +111,5 @@ Measured via `seefi-ui --bench` (`--release`, Windows x64, 100% pure single-thre
 | 3D Emitter Localization | [assets/emitters-3d.png](assets/emitters-3d.png) | `17.3 ms` / `18.1 ms` (`58 FPS`) | 4 FTM/RTT anchors + coherent UCA (e.g., KrakenSDR) |
 | 3D Fresnel EM Wavefield | [assets/fresnel-wavefield-3d.png](assets/fresnel-wavefield-3d.png) | `17.8 ms` / `18.2 ms` (`56 FPS`) | Any TX–RX Wi-Fi link geometry |
 | 3D Wi-Fi Holography | [assets/holography-3d.png](assets/holography-3d.png) | **`16.2 ms` / `20.8 ms` (`62 FPS`)** | Shared-LO dual-RX SDR + mm-tracked 2D scan gantry |
+
+See also: [Foundations #14 (Pure-CPU 3D & Reverse-Z)](foundations/14-zero-dep-software-3d-and-scientific-rendering.md) · [Visual Verification (2D)](visual-verification.md) · [Legal & Responsible Use](legal-and-responsible-use.md) · [Engineering Roadmap](roadmap.md).
