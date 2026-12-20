@@ -246,15 +246,6 @@ fn extract_markdown_link_targets(text: &str) -> Vec<String> {
     targets
 }
 
-/// The Linux release floor compiles inside Ubuntu 22.04 on the organization
-/// runner so the published binary is not linked against a floating host glibc.
-/// Fork pull requests must not reach that runner.
-fn release_floor_workflow_is_safe(text: &str) -> bool {
-    text.contains("runs-on: [self-hosted, Linux, X64, pueo-linux]")
-        && text.contains("container: ubuntu:22.04")
-        && !text.contains("pull_request")
-}
-
 fn check_workflows_public_safe(root: &Path, errors: &mut Vec<String>) {
     let wf_dir = root.join(".github").join("workflows");
     let entries = match fs::read_dir(&wf_dir) {
@@ -280,9 +271,9 @@ fn check_workflows_public_safe(root: &Path, errors: &mut Vec<String>) {
             .to_string();
         match fs::read_to_string(&path) {
             Ok(text) => {
-                if text.contains("self-hosted") && !release_floor_workflow_is_safe(&text) {
+                if text.contains("self-hosted") {
                     errors.push(format!(
-                        "{rel}: self-hosted is only allowed for the glibc 2.35 release floor on [self-hosted, Linux, X64, pueo-linux] inside ubuntu:22.04, and that workflow cannot run for pull requests"
+                        "{rel}: references a self-hosted runner; this public repo must use GitHub-hosted runners"
                     ));
                 }
             }
@@ -432,16 +423,16 @@ mod tests {
     }
 
     #[test]
-    fn release_floor_on_the_linux_fleet_is_allowed() {
-        let root = scratch("ok");
+    fn self_hosted_workflow_is_rejected() {
+        let root = scratch("fleet");
         fs::write(
             root.join(".github/workflows/linux-floor.yml"),
-            "runs-on: [self-hosted, Linux, X64, pueo-linux]\ncontainer: ubuntu:22.04\n",
+            "runs-on: [self-hosted, Linux, X64]\ncontainer: ubuntu:22.04\n",
         )
         .unwrap();
         let mut errors = Vec::new();
         check_workflows_public_safe(&root, &mut errors);
-        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(errors.len(), 1, "{errors:?}");
         fs::remove_dir_all(root).unwrap();
     }
 
