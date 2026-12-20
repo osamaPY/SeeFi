@@ -246,6 +246,15 @@ fn extract_markdown_link_targets(text: &str) -> Vec<String> {
     targets
 }
 
+/// The Linux release floor compiles inside Ubuntu 22.04 on the organization
+/// runner so the published binary is not linked against a floating host glibc.
+/// Fork pull requests must not reach that runner.
+fn release_floor_workflow_is_safe(text: &str) -> bool {
+    text.contains("runs-on: [self-hosted, Linux, X64, pueo-linux]")
+        && text.contains("container: ubuntu:22.04")
+        && !text.contains("pull_request")
+}
+
 fn check_workflows_public_safe(root: &Path, errors: &mut Vec<String>) {
     let wf_dir = root.join(".github").join("workflows");
     let entries = match fs::read_dir(&wf_dir) {
@@ -271,9 +280,9 @@ fn check_workflows_public_safe(root: &Path, errors: &mut Vec<String>) {
             .to_string();
         match fs::read_to_string(&path) {
             Ok(text) => {
-                if text.contains("self-hosted") {
+                if text.contains("self-hosted") && !release_floor_workflow_is_safe(&text) {
                     errors.push(format!(
-                        "{rel}: references self-hosted runner; public repo must use free GitHub-hosted runners for safety"
+                        "{rel}: self-hosted is only allowed for the glibc 2.35 release floor on [self-hosted, Linux, X64, pueo-linux] inside ubuntu:22.04, and that workflow cannot run for pull requests"
                     ));
                 }
             }
@@ -401,5 +410,66 @@ fn check_zero_external_crates(root: &Path, errors: &mut Vec<String>) {
                 unique_pkgs.len()
             ));
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::check_workflows_public_safe;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn scratch(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("seefi-wf-{name}-{nanos}"));
+        fs::create_dir_all(dir.join(".github/workflows")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn release_floor_on_the_linux_fleet_is_allowed() {
+        let root = scratch("ok");
+        fs::write(
+            root.join(".github/workflows/linux-floor.yml"),
+            "runs-on: [self-hosted, Linux, X64, pueo-linux]\ncontainer: ubuntu:22.04\n",
+        )
+        .unwrap();
+        let mut errors = Vec::new();
+        check_workflows_public_safe(&root, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pull_request_workflow_cannot_use_the_runner_fleet() {
+        let root = scratch("pr");
+        fs::write(
+            root.join(".github/workflows/ci.yml"),
+            "on:\n  pull_request:\njobs:\n  t:\n    runs-on: [self-hosted, Linux, X64, pueo-linux]\n    container: ubuntu:22.04\n",
+        )
+        .unwrap();
+        let mut errors = Vec::new();
+        check_workflows_public_safe(&root, &mut errors);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hosted_workflows_stay_free_of_the_runner_fleet() {
+        let root = scratch("hosted");
+        fs::write(
+            root.join(".github/workflows/ci.yml"),
+            "on:\n  pull_request:\njobs:\n  t:\n    runs-on: ubuntu-latest\n",
+        )
+        .unwrap();
+        let mut errors = Vec::new();
+        check_workflows_public_safe(&root, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        fs::remove_dir_all(root).unwrap();
     }
 }

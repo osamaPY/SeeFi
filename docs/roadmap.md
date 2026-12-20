@@ -1,6 +1,6 @@
 # Engineering Roadmap & Wave Schedule
 
-> **Current Status (`v0.4.0` shipped — Waves 0–20 complete):** Waves **0–20** are implemented, tested, and **100% green across Linux, macOS, and Windows CI** (`0` external crates in `seefi-core` + `seefi-cli`, `winit 0.30` + `softbuffer 0.4` in `seefi-ui`, `#![forbid(unsafe_code)]`, **zero Python** anywhere). A receive-only Windows x64 smoke capture on a real physical **HackRF Pro r1.2** (`fw 2026.01.3`) succeeded with `0` dropped bins and `0` gaps across 2.4 GHz & 5 GHz; formal calibrated-CW Gate G3 and physical ESP32 CSI/RTI/UCA lab qualifications remain explicitly open on the Hardware Qualification Track below.
+> **Current Status (`v0.4.1` shipped — Waves 0–21 complete):** Waves **0–21** are implemented, tested, and **100% green across Linux, macOS, and Windows CI** (`0` external crates in `seefi-core` + `seefi-cli`, `winit 0.30` + `softbuffer 0.4` in `seefi-ui`, `#![forbid(unsafe_code)]`, **zero Python** anywhere). Linux x86_64 release binaries are built in Ubuntu 22.04 (glibc 2.35). A receive-only Windows x64 smoke capture on a real physical **HackRF Pro r1.2** (`fw 2026.01.3`) succeeded with `0` dropped bins and `0` gaps across 2.4 GHz & 5 GHz; formal calibrated-CW Gate G3 and physical ESP32 CSI/RTI/UCA lab qualifications remain explicitly open on the Hardware Qualification Track below.
 
 See [Legal, Regulatory, Safety & Responsible Use Notice](legal-and-responsible-use.md) before operating any live RF hardware.
 
@@ -28,7 +28,8 @@ flowchart LR
     W17 --> W18["Wave 18: Mode 7\nPassive Wi-Fi Radar & Micro-Doppler"]
     W18 --> W19["Wave 19: Passive TDOA,\nDF Triangulation, 5-el UCA & Kalman"]
     W19 --> W20["Wave 20: UI QoL Polish,\nHUD Toasts & v0.4.0 Release"]
-    W20 -. "Owned Lab Hardware" .-> HQ["Physical Qualification\nHQ-1 HackRF CW | HQ-2 CSI | HQ-3 RTI | HQ-4 UCA"]
+    W20 --> W21["Wave 21: glibc 2.35 Linux release\nand honest installer"]
+    W21 -. "Owned Lab Hardware" .-> HQ["Physical Qualification\nHQ-1 HackRF CW | HQ-2 CSI | HQ-3 RTI | HQ-4 UCA"]
 ```
 
 ---
@@ -83,6 +84,12 @@ Every wave below stays **100% pure Rust, `0` external crates in `seefi-core`/`se
 - Wired **Mode 7 (`Key 7`, `--mode radar`, `C` CAF stage, `F` fixture)** into `seefi-ui`'s clickable 7-mode dock, universal `?` help overlay, and `seefi-ui --bench` (`20.8 ms` / `48 FPS` pure CPU at `1280×760`).
 - Added tactile **2.2-second floating HUD toast pill**, **3D turntable auto-orbit (`T` key)**, **`B` key** live Wi-Fi band cycler (`2.4 → 5 → 6 GHz`), and **physics-frame caching** across Modes 3, 4, 6, and 7.
 - Bumped workspace & `CORE_SCHEMA_VERSION` to **`0.4.0`**, expanded 3-OS CI and release workflows to run `radar-verify` & `track-verify`, and published tagged **`v0.4.0`** multi-OS binaries + SHA-256 checksums.
+
+### Wave 21 — Portable Linux release and honest installer (`v0.4.1`, `Done`)
+- **Release floor:** `linux-x86_64` binaries compile inside Ubuntu 22.04 (glibc 2.35) on `[self-hosted, Linux, X64, pueo-linux]`. The container glibc is checked before compilation, and `objdump` rejects any `GLIBC_` symbol newer than 2.35. Package version is **`0.4.1`**. `CORE_SCHEMA_VERSION` stays **`0.4.0`** because the on-disk schema did not change.
+- **Installer:** `scripts/install.sh` probes `seefi` and `seefi-ui` before replacing either file. A checksum-valid archive whose UI cannot start exits non-zero, prints the loader diagnostic, and leaves both installed binaries and shell startup files unchanged. If the second file cannot be replaced, the first replacement is restored. A failed release does not silently build from source.
+- **Receipt:** the floor job installs the exact archive into a fresh home, runs `seefi verify` on the synthetic fixture, and records `seefi-ui --version`. That receipt is not a physical radio or room qualification.
+- **Still open, and not this release:** README image trim ([issue `#4`](https://github.com/pueo-labs/SeeFi/issues/4)); physical qualification for issues `#1`–`#3` and gates HQ-1–HQ-4, which need owned lab hardware and a human bench session.
 
 ---
 

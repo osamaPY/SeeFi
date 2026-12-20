@@ -77,7 +77,11 @@ jobs:
       - name: Verify POSIX installer syntax (Unix)
         if: runner.os != 'Windows'
         shell: bash
-        run: sh -n scripts/install.sh
+        run: |
+          sh -n scripts/install.sh
+          sh -n scripts/check-glibc-ceiling.sh
+          sh -n scripts/linux-floor-release.sh
+          sh scripts/install.sh --self-test
 
       - name: Verify PowerShell installer syntax (Windows)
         if: runner.os == 'Windows'

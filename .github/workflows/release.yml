@@ -10,16 +10,16 @@ permissions:
   contents: write
 
 jobs:
+  build-linux:
+    name: Build Release (linux-x86_64)
+    uses: ./.github/workflows/linux-floor.yml
+
   build-release:
     name: Build Release (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: linux-x86_64
-            os: ubuntu-latest
-            archive_ext: tar.gz
-            bin_ext: ""
           - target: macos-aarch64
             os: macos-latest
             archive_ext: tar.gz
@@ -95,7 +95,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build-release
+    needs: [build-linux, build-release]
     runs-on: ubuntu-latest
     steps:
       - name: Download all release artifacts

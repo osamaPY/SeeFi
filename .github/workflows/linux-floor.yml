@@ -1,0 +1,73 @@
+name: Linux release floor
+
+# Compile the published linux-x86_64 binaries inside Ubuntu 22.04 (glibc 2.35).
+# The organization Linux host can be newer than that floor. The container, not
+# the host image, decides the glibc symbol versions. This workflow does not run
+# for pull requests, so fork code never reaches the runner fleet.
+on:
+  workflow_call:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-floor:
+    name: Linux release floor (glibc 2.35)
+    runs-on: [self-hosted, Linux, X64, pueo-linux]
+    container: ubuntu:22.04
+    timeout-minutes: 45
+    steps:
+      - name: Require glibc 2.35
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(getconf GNU_LIBC_VERSION)"
+          printf '%s\n' "$version"
+          test "$version" = "glibc 2.35"
+
+      - name: Install container build packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            curl \
+            git \
+            pkg-config \
+            binutils \
+            libwayland-dev \
+            libxkbcommon-dev
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Prefer HTTP/1.1 for the crate index
+        run: echo 'CARGO_HTTP_MULTIPLEXING=false' >> "$GITHUB_ENV"
+
+      - name: Install rustup in the container
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build, package, and install the exact archive
+        shell: bash
+        run: sh scripts/linux-floor-release.sh
+
+      - name: Upload linux-x86_64 archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: seefi-linux-x86_64
+          path: |
+            dist/seefi-linux-x86_64.tar.gz
+            dist/seefi-linux-x86_64.tar.gz.sha256
+          if-no-files-found: error
