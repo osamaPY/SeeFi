@@ -383,12 +383,26 @@ impl InstrumentApp {
         self.toast = Some((msg.into(), Instant::now()));
     }
 
+    fn refresh_window_title(&self) {
+        let Some(win) = self.window.as_ref() else {
+            return;
+        };
+        win.set_title(&format!(
+            "SeeFi {} — {} · {} [{}]",
+            env!("CARGO_PKG_VERSION"),
+            self.mode.label(),
+            self.timeline.source().badge(),
+            self.timeline.calibration().power_unit().display_label()
+        ));
+    }
+
     fn set_mode(&mut self, next: ViewMode) {
         if self.mode != next {
             self.mode = next;
             self.camera = next.default_camera();
             self.dragging_orbit = false;
             self.show_toast(next.label());
+            self.refresh_window_title();
         }
     }
 
@@ -886,6 +900,7 @@ impl ApplicationHandler for InstrumentApp {
         self.window = Some(arc_win);
         self.surface = Some(surface);
         self.last_tick = Instant::now();
+        self.refresh_window_title();
         self.redraw();
     }
 
@@ -893,6 +908,9 @@ impl ApplicationHandler for InstrumentApp {
         let live_changed = self.poll_live_events();
         let is_live = self.is_live_input();
         if self.frozen {
+            if live_changed && let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
             if is_live {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(
                     Instant::now() + Duration::from_millis(50),
@@ -1009,6 +1027,7 @@ impl ApplicationHandler for InstrumentApp {
                     }
                 }
             }
+            WindowEvent::MouseWheel { .. } if self.show_help => {}
             WindowEvent::MouseWheel { delta, .. } => {
                 let dy = match delta {
                     MouseScrollDelta::LineDelta(_, y) => f64::from(y),
@@ -1025,18 +1044,35 @@ impl ApplicationHandler for InstrumentApp {
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let mut needs_redraw = true;
+                if self.show_help {
+                    match event.logical_key {
+                        Key::Named(NamedKey::Escape) => {
+                            self.show_help = false;
+                        }
+                        Key::Character(ref ch)
+                            if ch.as_str() == "?" || ch.eq_ignore_ascii_case("h") =>
+                        {
+                            self.show_help = false;
+                        }
+                        Key::Character(ref ch) if ch.eq_ignore_ascii_case("q") => {
+                            event_loop.exit();
+                            return;
+                        }
+                        _ => needs_redraw = false,
+                    }
+                    if needs_redraw && let Some(win) = self.window.as_ref() {
+                        win.request_redraw();
+                    }
+                    return;
+                }
                 match event.logical_key {
                     Key::Named(NamedKey::Space) => {
                         self.frozen = !self.frozen;
                         self.last_tick = Instant::now();
                     }
                     Key::Named(NamedKey::Escape) => {
-                        if self.show_help {
-                            self.show_help = false;
-                        } else {
-                            event_loop.exit();
-                            return;
-                        }
+                        event_loop.exit();
+                        return;
                     }
                     Key::Named(NamedKey::ArrowLeft) => self.pan(-1),
                     Key::Named(NamedKey::ArrowRight) => self.pan(1),
@@ -1158,6 +1194,10 @@ impl ApplicationHandler for InstrumentApp {
                             } else {
                                 self.config.scale.min_db -= 5.0;
                                 self.config.scale.max_db -= 5.0;
+                                self.show_toast(format!(
+                                    "SCALE: {:.0} .. {:.0} dB",
+                                    self.config.scale.min_db, self.config.scale.max_db
+                                ));
                             }
                         }
                         "]" => {
@@ -1167,6 +1207,10 @@ impl ApplicationHandler for InstrumentApp {
                             } else {
                                 self.config.scale.min_db += 5.0;
                                 self.config.scale.max_db += 5.0;
+                                self.show_toast(format!(
+                                    "SCALE: {:.0} .. {:.0} dB",
+                                    self.config.scale.min_db, self.config.scale.max_db
+                                ));
                             }
                         }
                         "r" | "R" => {

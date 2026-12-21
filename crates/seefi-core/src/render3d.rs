@@ -1503,7 +1503,7 @@ pub fn draw_universal_help_overlay(fb: &mut FrameBuffer, mode_index: usize, pale
         ),
         (
             "? / H / ESC",
-            "Toggle this help overlay  /  Quit workstation (Q)",
+            "Toggle help. ESC quits only after help closes. Q always quits",
         ),
     ];
 

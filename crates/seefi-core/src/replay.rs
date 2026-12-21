@@ -35,12 +35,28 @@ pub struct PairedReplayPaths {
     pub data_sha256: String,
 }
 
+fn validate_replay_stem(stem: &str) -> Result<(), CoreError> {
+    let ok = !stem.is_empty()
+        && stem.len() <= 80
+        && !stem.starts_with('.')
+        && stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.');
+    if !ok {
+        return Err(CoreError::Format(format!(
+            "invalid replay stem '{stem}': use one filename of letters, digits, '.', '_' or '-'"
+        )));
+    }
+    Ok(())
+}
+
 /// Write a `SpectrumTimeline` as a SigMF-inspired `.seefi-meta.json` + `.seefi-bin` pair.
 pub fn write_paired_replay(
     out_dir: &Path,
     stem: &str,
     timeline: &SpectrumTimeline,
 ) -> Result<PairedReplayPaths, CoreError> {
+    validate_replay_stem(stem)?;
     fs::create_dir_all(out_dir).map_err(|e| CoreError::Io(e.to_string()))?;
 
     let bin_filename = format!("{stem}.seefi-bin");
@@ -642,20 +658,16 @@ mod tests {
             Err(CoreError::Format(_))
         ));
 
-        // 2. Crafted .seefi-bin header claiming u32::MAX entries must reject without OOM.
+        // 2. A checksum-valid header claiming u32::MAX entries must reject before allocation.
         let mut fake_bin = Vec::new();
-        fake_bin.extend_from_slice(b"SEEFI01\0");
-        fake_bin.extend_from_slice(&1u32.to_le_bytes()); // version
-        fake_bin.extend_from_slice(&0u32.to_le_bytes()); // flags
-        fake_bin.extend_from_slice(&0u32.to_le_bytes()); // quarantined
-        fake_bin.extend_from_slice(&u32::MAX.to_le_bytes()); // impossible entry_count
+        fake_bin.extend_from_slice(b"SEEFI\x00\x01\x00");
+        fake_bin.extend_from_slice(&u32::MAX.to_le_bytes());
         let bad_bin_path = dir.join("badbin.seefi-bin");
         fs::write(&bad_bin_path, &fake_bin).unwrap();
         let bad_sha = crate::sha256::sha256_hex(&fake_bin);
         let bad_meta_path = dir.join("badbin.seefi-meta.json");
         let bad_meta = format!(
-            "{{\n  \"schema_version\": \"0.1.0\",\n  \"binary_file\": \"badbin.seefi-bin\",\n  \"binary_sha256\": \"{bad_sha}\",\n  \"binary_bytes\": {},\n  \"source\": \"replay\",\n  \"calibration\": \"uncalibrated\",\n  \"unit\": \"dbfs_uncal\",\n  \"entry_count\": 1,\n  \"quarantined_inputs\": 0\n}}\n",
-            fake_bin.len()
+            "{{\n  \"source\": \"REPLAY\",\n  \"data_file\": \"badbin.seefi-bin\",\n  \"data_sha256\": \"{bad_sha}\",\n  \"calibration_state\": \"Uncalibrated\"\n}}\n"
         );
         fs::write(&bad_meta_path, bad_meta).unwrap();
         assert!(matches!(
@@ -664,5 +676,27 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_stem_cannot_escape_the_output_directory() {
+        let (_, tl) = generate_canonical_v1().unwrap();
+        let dir = env::temp_dir().join("seefi-test-replay-stem");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let outside = env::temp_dir().join("seefi-stem-escape.seefi-bin");
+        let _ = fs::remove_file(&outside);
+
+        assert!(write_paired_replay(&dir, "../seefi-stem-escape", &tl).is_err());
+        assert!(write_paired_replay(&dir, "foo/bar", &tl).is_err());
+        assert!(write_paired_replay(&dir, "..", &tl).is_err());
+        assert!(!outside.exists());
+
+        let paths = write_paired_replay(&dir, "safe-stem_1", &tl).unwrap();
+        assert_eq!(paths.bin_path.parent(), Some(dir.as_path()));
+        assert!(paths.bin_path.ends_with("safe-stem_1.seefi-bin"));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(&outside);
     }
 }

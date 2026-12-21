@@ -72,9 +72,16 @@ impl HackRfSweepArgs {
             self.gain.vga_db.to_string(),
         ];
         if let Some(ref ser) = self.serial {
-            if !ser.trim().is_empty() {
+            let serial = ser.trim();
+            if !serial.is_empty() {
+                let safe = serial.len() <= 64 && serial.chars().all(|c| c.is_ascii_alphanumeric());
+                if !safe {
+                    return Err(CoreError::Format(format!(
+                        "invalid HackRF serial '{serial}': use letters and digits only"
+                    )));
+                }
                 argv.push("-d".to_owned());
-                argv.push(ser.trim().to_owned());
+                argv.push(serial.to_owned());
             }
         }
         if let Some(limit) = self.sweep_limit {
@@ -571,8 +578,23 @@ mod tests {
 
         let bad_bin = HackRfSweepArgs {
             bin_width_hz: 500,
-            ..ok
+            ..ok.clone()
         };
         assert!(bad_bin.to_argv().is_err());
+
+        let dashed = HackRfSweepArgs {
+            serial: Some("-f 1:2".to_owned()),
+            ..ok.clone()
+        };
+        assert!(dashed.to_argv().is_err());
+
+        let named = HackRfSweepArgs {
+            serial: Some(" abc123 ".to_owned()),
+            ..ok
+        };
+        let argv = named.to_argv().unwrap();
+        let serial_flag = argv.iter().position(|arg| arg == "-d").unwrap();
+        assert_eq!(argv[serial_flag + 1], "abc123");
+        assert!(!argv.iter().any(|arg| arg == "-t" || arg == "-x"));
     }
 }

@@ -113,6 +113,10 @@ fn check_markdown_docs(root: &Path, errors: &mut Vec<String>) -> usize {
             ));
         }
 
+        if md == &root.join("README.md") {
+            errors.extend(audit_readme_surface(&stripped));
+        }
+
         let prose = strip_math_and_inline_code(&stripped);
         let parent = md.parent().unwrap_or(root);
         for target in extract_markdown_link_targets(&prose) {
@@ -134,6 +138,24 @@ fn check_markdown_docs(root: &Path, errors: &mut Vec<String>) -> usize {
         }
     }
     md_files.len()
+}
+
+/// The root README keeps the hero and at most one more still. The six 3D mode
+/// images live on the spatial verification page.
+fn audit_readme_surface(stripped: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    // `#![forbid(...)]` contains the characters `![` and is not an image.
+    let images = stripped.matches("![").count() - stripped.matches("#![").count();
+    if images > 2 {
+        errors.push(format!(
+            "README.md: {images} images; keep at most 2 and move the rest into docs/spatial-3d-verification.md"
+        ));
+    }
+    if !stripped.contains("docs/spatial-3d-verification.md") {
+        errors
+            .push("README.md: missing relative link to docs/spatial-3d-verification.md".to_owned());
+    }
+    errors
 }
 
 /// Remove `$$...$$` display math, `` `...` `` inline code, and `$...$` inline math
@@ -407,7 +429,7 @@ fn check_zero_external_crates(root: &Path, errors: &mut Vec<String>) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::check_workflows_public_safe;
+    use super::{audit_readme_surface, check_workflows_public_safe};
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -420,6 +442,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("seefi-wf-{name}-{nanos}"));
         fs::create_dir_all(dir.join(".github/workflows")).unwrap();
         dir
+    }
+
+    #[test]
+    fn readme_keeps_at_most_two_images() {
+        let ok = "![hero](docs/assets/hero.png)\n![terrain](docs/assets/terrain-3d.png)\n`#![forbid(unsafe_code)]`\nSee [3D](docs/spatial-3d-verification.md).\n";
+        assert!(audit_readme_surface(ok).is_empty(), "{ok}");
+        let crowded = format!("{ok}\n![rti](docs/assets/rti-through-wall-3d.png)\n");
+        let errors = audit_readme_surface(&crowded);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("3 images"));
     }
 
     #[test]

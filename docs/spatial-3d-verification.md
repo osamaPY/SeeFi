@@ -35,6 +35,8 @@ seefi-ui --live-wifi        # Zero-hardware live OS Wi-Fi spectrum ([B] cycles 2
 
 ![SeeFi 3D topographic spectral landscape](assets/terrain-3d.png)
 
+*README caption:* Peak-preserving `(Freq × Time × Power)` topography with carved unbridged gap canyons.
+
 - **Physical Requirement:** Works immediately with **zero extra hardware** (`seefi-ui --live-wifi --mode terrain`), **any single SDR receiver** (`hackrf_sweep`), imported paired replay (`.seefi-meta.json`), or offline synthetic fixture.
 - **Honest Geometry:** Every vertex height is an exact positive-peak reduced bin power measurement on `(Frequency, Time, Power)` — zero spatial room coordinates are invented from a single antenna.
 - **Explicit Gap Canyon:** Acquisition gaps (`[10.00, 11.20 s)`) carve an unbridged sunken matte hatched canyon with glowing amber boundary rails rather than interpolating across missing sweeps.
@@ -45,6 +47,8 @@ seefi-ui --live-wifi        # Zero-hardware live OS Wi-Fi spectrum ([B] cycles 2
 ## 2. Mode 3 — 3D Through-Wall Radio Tomographic Imaging (RTI)
 
 ![SeeFi 3D through-wall Radio Tomographic Imaging room heatmap](assets/rti-through-wall-3d.png)
+
+*README caption:* Wilson–Patwari Tikhonov-MAP across 12 ESP32 nodes / 66 links (`0.110 m` synthetic through-wall error with 26% dropped links, 90% uncertainty rings).
 
 - **Physical Requirement:** A perimeter mesh of **`N = 8–12` low-cost Wi-Fi / ESP32 transceivers** (`M = 66` criss-crossing bidirectional links for $N = 12$, `29` punching through an interior `-3.2 dB` drywall partition). See [hardware-mesh-guide.md](hardware-mesh-guide.md) and [Foundations #11](foundations/11-radio-tomography-and-inverse-scattering.md) for wiring, theory, and pure-C ESP-NOW firmware.
 - **Exact Inverse Solver ([rti.rs](../crates/seefi-core/src/rti.rs), [rti_ingest.rs](../crates/seefi-core/src/rti_ingest.rs)):** Implements Wilson–Patwari (IEEE TMC 2010) Tikhonov-regularized Gaussian-process tomography via the exact Representer Theorem dual formulation and pure-Rust `66 × 66` Cholesky factorization — plus **masked submatrix factorization $A_{\mathcal{O}\mathcal{O}}$** when real links drop out (preventing MNAR target erasure and honestly inflating posterior uncertainty):
@@ -61,6 +65,8 @@ $$\hat{\mathbf{x}} = \mathbf{C}\mathbf{W}^T\bigl(\mathbf{W}\mathbf{C}\mathbf{W}^
 ## 3. Mode 4 — 3D RF Emitter Localization (802.11mc FTM, 5-El KrakenSDR UCA MUSIC, DF LOB & Hyperbolic TDOA)
 
 ![SeeFi 3D emitter localization with FTM multilateration and 5-antenna KrakenSDR MUSIC AoA](assets/emitters-3d.png)
+
+*README caption:* 802.11mc FTM (`0.156 m` error), ambiguity-free 5-element KrakenSDR UCA MUSIC (`0.74°`), DF triangulation, and hyperbolic TDOA (`7.7 cm`).
 
 - **Physical Requirement:** Localizes **actively transmitting RF devices** (walking cell phones, APs, laptops, BLE beacons) through interior drywall using **`4` known FTM/RTT ranging anchors**, an **ambiguity-free odd 5-element phase-coherent KrakenSDR UCA** ($M = 5, R = 0.42\lambda$ — eliminating the $M = 4$ antipodal rank-1 ambiguity proved in [Foundations #12](foundations/12-array-signal-processing-music-esprit-and-ftm.md) Theorem 1.1), multi-station passive DF stations, or `4` synchronized passive TDOA receivers. For single-laptop walk-around surveys (`$0` extra hardware), `seefi walkaround-localize <CSV> --out map.png` solves log-distance multilateration with **Gudmundson correlated-shadowing Fisher covariance** ($d_{\text{corr}} = 1.5\text{ m}$) so clustered waypoints cannot falsely collapse the 95% confidence ellipse.
 - **Exact Solvers ([localize.rs](../crates/seefi-core/src/localize.rs)):**
@@ -83,6 +89,8 @@ $$P_{\text{MUSIC}}(\theta) = \frac{1}{\|\mathbf{E}_N^H \mathbf{a}(\theta)\|_2^2}
 
 ![SeeFi 3D Fresnel-zone and multipath EM wavefield visualizer](assets/fresnel-wavefield-3d.png)
 
+*README caption:* Nested `2.437 GHz` Fresnel ellipsoids, Method-of-Images wall/ceiling/floor bounces, and bistatic phase-sensitivity fringes.
+
 - **Physical Exactness ([fresnel.rs](../crates/seefi-core/src/fresnel.rs)):**
   - Exact prolate spheroid Fresnel-zone ellipsoids ($n = 1, 2, 3$) for `2.437 GHz` ($\lambda = 12.30\text{ cm}$, midpoint first-Fresnel radius $b_1 = 0.39\text{ m}$).
   - Exact **Method-of-Images** 3D specular reflection paths off the back wall (`+1.85 m`, `+6.2 ns`), ceiling (`+3.3 ns`), and floor (`+1.7 ns`).
@@ -93,6 +101,8 @@ $$P_{\text{MUSIC}}(\theta) = \frac{1}{\|\mathbf{E}_N^H \mathbf{a}(\theta)\|_2^2}
 ## 5. Mode 6 — 3D Wi-Fi Holography & Synthetic Aperture Backprojection
 
 ![SeeFi 3D Wi-Fi holography and synthetic aperture backprojection](assets/holography-3d.png)
+
+*README caption:* Two-antenna `5.800 GHz` holography, zero-dep `ASM-2D` + `TDBP-3D`, Snell slab compensation, and `[` / `]` depth focusing.
 
 - **Physical Basis ([holography.rs](../crates/seefi-core/src/holography.rs), [13-rf-holography-sar-and-passive-bistatic-radar.md](foundations/13-rf-holography-sar-and-passive-bistatic-radar.md)):** Implements Holl & Reinhard (*Physical Review Letters*, 2017) two-antenna cross-correlation Wi-Fi holography at `5.800 GHz` ($\lambda = 5.17\text{ cm}$, `64 × 64` Nyquist-safe `1.50 × 1.50 m` aperture, $\Delta p = 2.38\text{ cm} < \lambda/2$) reconstructing a behind-wall metallic calibration cross through an ITU-R P.2040-3 interior drywall partition.
 - **Dual Pure-Rust Solvers (Zero External FFT Crates):**
@@ -111,6 +121,8 @@ $$P_{\text{MUSIC}}(\theta) = \frac{1}{\|\mathbf{E}_N^H \mathbf{a}(\theta)\|_2^2}
 ## 6. Mode 7 — 3D Passive Bistatic Wi-Fi Radar & Mechanical Micro-Doppler
 
 ![SeeFi 3D passive bistatic Wi-Fi radar and micro-Doppler STFT](assets/passive-radar-3d.png)
+
+*README caption:* ECA, CAF, CLEAN, a mechanical-rotor STFT, and sub-thermal CP-CAF. The fixture is not a person.
 
 - **Physical Basis ([radar.rs](../crates/seefi-core/src/radar.rs), [16-cyclostationary-spectrum-sensing-and-rf-fingerprinting.md](foundations/16-cyclostationary-spectrum-sensing-and-rf-fingerprinting.md) §5):** Pure-Rust dual-channel shared-LO passive bistatic Wi-Fi radar at `5.800 GHz` (`80 MHz` BW, `PRF = 256 Hz`) paired with strictly **non-human mechanical calibration fixtures** (`TwinBladeRotor`, `CarriagePendulum`, `DualTargetContrast`, `NullSceneH0`), honoring SeeFi's privacy-by-design exclusion against human biometric sensing or device re-identification.
 - **All 6 Quantitative Verification Gates (`seefi radar-verify`):**

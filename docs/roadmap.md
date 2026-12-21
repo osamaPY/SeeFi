@@ -1,6 +1,6 @@
 # Engineering Roadmap & Wave Schedule
 
-> **Current Status (`v0.4.1` shipped — Waves 0–21 complete):** Waves **0–21** are implemented, tested, and **100% green across Linux, macOS, and Windows CI** (`0` external crates in `seefi-core` + `seefi-cli`, `winit 0.30` + `softbuffer 0.4` in `seefi-ui`, `#![forbid(unsafe_code)]`, **zero Python** anywhere). Linux x86_64 release binaries are built in Ubuntu 22.04 (glibc 2.35). A receive-only Windows x64 smoke capture on a real physical **HackRF Pro r1.2** (`fw 2026.01.3`) succeeded with `0` dropped bins and `0` gaps across 2.4 GHz & 5 GHz; formal calibrated-CW Gate G3 and physical ESP32 CSI/RTI/UCA lab qualifications remain explicitly open on the Hardware Qualification Track below.
+> **Current Status (`v0.4.2` shipped — Waves 0–22 complete):** Waves **0–22** are implemented, tested, and **100% green across Linux, macOS, and Windows CI** (`0` external crates in `seefi-core` + `seefi-cli`, `winit 0.30` + `softbuffer 0.4` in `seefi-ui`, `#![forbid(unsafe_code)]`, **zero Python** anywhere). Linux x86_64 release binaries are built in Ubuntu 22.04 (glibc 2.35). A receive-only Windows x64 smoke capture on a real physical **HackRF Pro r1.2** (`fw 2026.01.3`) succeeded with `0` dropped bins and `0` gaps across 2.4 GHz & 5 GHz; formal calibrated-CW Gate G3 and physical ESP32 CSI/RTI/UCA lab qualifications remain explicitly open on the Hardware Qualification Track below.
 
 See [Legal, Regulatory, Safety & Responsible Use Notice](legal-and-responsible-use.md) before operating any live RF hardware.
 
@@ -29,7 +29,8 @@ flowchart LR
     W18 --> W19["Wave 19: Passive TDOA,\nDF Triangulation, 5-el UCA & Kalman"]
     W19 --> W20["Wave 20: UI QoL Polish,\nHUD Toasts & v0.4.0 Release"]
     W20 --> W21["Wave 21: glibc 2.35 Linux release\nand honest installer"]
-    W21 -. "Owned Lab Hardware" .-> HQ["Physical Qualification\nHQ-1 HackRF CW | HQ-2 CSI | HQ-3 RTI | HQ-4 UCA"]
+    W21 --> W22["Wave 22: README stills, Windows installer,\nmodal help, argument guards"]
+    W22 -. "Owned Lab Hardware" .-> HQ["Physical Qualification\nHQ-1 HackRF CW | HQ-2 CSI | HQ-3 RTI | HQ-4 UCA"]
 ```
 
 ---
@@ -56,7 +57,7 @@ flowchart LR
 
 ---
 
-## 4. Shipped `v0.4.0` Waves (Waves 17–20 — Completed)
+## 4. Shipped `v0.4.x` Waves (Waves 17–22 — Completed)
 
 Every wave below stays **100% pure Rust, `0` external crates in `seefi-core`/`seefi-cli`, zero Python**, and landed cleanly on `main` with **100% green 3-OS CI**:
 
@@ -89,7 +90,13 @@ Every wave below stays **100% pure Rust, `0` external crates in `seefi-core`/`se
 - **Release floor:** `linux-x86_64` binaries compile inside an Ubuntu 22.04 container (glibc 2.35) on a pinned `ubuntu-24.04` hosted runner. The organization runner group does not accept this public repository, so the fleet cannot build it. The container glibc is checked before compilation, and `objdump` rejects any `GLIBC_` symbol newer than 2.35. Package version is **`0.4.1`**. `CORE_SCHEMA_VERSION` stays **`0.4.0`** because the on-disk schema did not change.
 - **Installer:** `scripts/install.sh` probes `seefi` and `seefi-ui` before replacing either file. A checksum-valid archive whose UI cannot start exits non-zero, prints the loader diagnostic, and leaves both installed binaries and shell startup files unchanged. If the second file cannot be replaced, the first replacement is restored. A failed release does not silently build from source.
 - **Receipt:** the floor job installs the exact archive into a fresh home, runs `seefi verify` on the synthetic fixture, and records `seefi-ui --version`. That receipt is not a physical radio or room qualification.
-- **Still open, and not this release:** README image trim ([issue `#4`](https://github.com/pueo-labs/SeeFi/issues/4)); physical qualification for issues `#1`–`#3` and gates HQ-1–HQ-4, which need owned lab hardware and a human bench session.
+- **Still open after this release:** physical qualification for issues `#1`–`#3` and gates HQ-1–HQ-4, which need owned lab hardware and a human bench session. README image trim ([issue `#4`](https://github.com/pueo-labs/SeeFi/issues/4)) landed in Wave 22.
+
+### Wave 22 — README stills, honest Windows installer, modal help, and argument guards (`v0.4.2`, `Done`)
+- **README ([issue `#4`](https://github.com/pueo-labs/SeeFi/issues/4)):** the root README keeps the hero waterfall and one 3D terrain still. The other five 3D mode images stay in the repo and are shown, with their captions, on [spatial-3d-verification.md](spatial-3d-verification.md). `seefi repo-check` rejects a root README with more than two images.
+- **Windows installer:** `scripts/install.ps1` probes `seefi.exe` and `seefi-ui.exe` before replacing either file. A checksum-valid archive whose UI cannot start, or a second-file replace that fails, exits non-zero and leaves both previous binaries and the user `PATH` unchanged. A missing or unusable release does not build from source unless `SEEFI_FROM_SOURCE=1`. The Windows CI job runs `install.ps1 -SelfTest`.
+- **Desktop:** the `?` help card consumes keys and the scroll wheel until it closes. `Q` still quits. A frozen live session redraws when new sweeps arrive, so the picture matches the buffer. The window title follows the active mode. `[` and `]` outside holography show the new scale span.
+- **Argument guards:** a replay `--stem` must be one filename of letters, digits, `.`, `_`, or `-`, so it cannot write outside `--out-dir`. A HackRF `--serial` must be letters and digits, so it cannot be passed through as extra `hackrf_sweep` flags. The oversized `.seefi-bin` entry-count rejection is tested against the real header. Package version is **`0.4.2`**. `CORE_SCHEMA_VERSION` stays **`0.4.0`**.
 
 ---
 

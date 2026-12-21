@@ -94,6 +94,7 @@ jobs:
             exit 1
           }
           Write-Host "scripts/install.ps1 syntax OK"
+          pwsh -NoProfile -File scripts/install.ps1 -SelfTest
 
       - name: Run pure-Rust repository integrity and ADR-2 zero-dep gate
         run: cargo run --locked --bin seefi -- repo-check
