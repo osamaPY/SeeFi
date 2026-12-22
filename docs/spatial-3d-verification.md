@@ -148,7 +148,7 @@ Implements [Foundations #15](foundations/15-multi-sensor-rf-fusion-kalman-tracki
 
 ## 8. Pure-CPU Interactive Latency (`seefi-ui --bench`)
 
-Measured with `v0.10.0` on Windows x64 and a Ryzen 9 5950X with 16 cores, about 20% busy with other work. SeeFi draws on the CPU with up to 8 threads. The figures are the highest median and the highest 95th percentile of four runs, 60 frames each. 60 frames per second needs `16.7 ms`. Laptops have not been measured.
+Measured with `v0.10.0` on Windows x64 and a Ryzen 9 5950X with 16 cores, about 20% busy with other work. SeeFi draws on the CPU with up to 8 threads. The figures are the highest median and the highest 95th percentile of four runs, 60 frames each. 60 frames per second needs `16.7 ms`. With the same machine about 60% busy, single runs were slower: up to `45 ms` for the terrain and `26 ms` for the other modes. Laptops have not been measured.
 
 | Mode | Still Artifact | `1280 × 760` (`p50` / `p95`) | Hardware Needed for Live Mode |
 |---|---|---:|---|

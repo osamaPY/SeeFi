@@ -18,6 +18,7 @@
 //! a room is empty when `delta_y ~ 0`.
 
 use crate::error::CoreError;
+use crate::people::{Person, PersonFinder};
 use crate::provenance::SourceKind;
 
 /// Smallest reconstructed attenuation reported as a hotspot.
@@ -106,7 +107,8 @@ pub struct RtiHotspot {
     pub x_m: f32,
     /// Estimated Y coordinate in meters.
     pub y_m: f32,
-    /// Peak reconstructed attenuation perturbation in `dB` equivalent units.
+    /// Peak reconstructed attenuation perturbation in `dB` equivalent units. In a live mesh, the
+    /// loss on a link straight through the person, in dB.
     pub peak_attenuation: f32,
     /// Uncertainty radius in meters: a nominal radius from posterior variance, widened by
     /// measured link noise when that is known. Its coverage is not calibrated. On published
@@ -468,6 +470,34 @@ impl RtiSolver {
         })
     }
 
+    /// A person finder for the same room and links.
+    pub(crate) fn person_finder(&self) -> Result<PersonFinder, CoreError> {
+        let nodes: Vec<(f64, f64)> = self
+            .nodes
+            .iter()
+            .map(|n| (f64::from(n.x_m), f64::from(n.y_m)))
+            .collect();
+        let links: Vec<(usize, usize)> = self.links.iter().map(|l| (l.a, l.b)).collect();
+        let half = (
+            f64::from(self.room.width_m) / 2.0,
+            f64::from(self.room.depth_m) / 2.0,
+        );
+        // Large rooms get a coarser grid, so that live drawing keeps up.
+        let step = (4.0 * half.0 * half.1 / 6_000.0).sqrt().max(0.1);
+        PersonFinder::new(&nodes, &links, (-half.0, -half.1), half, step)
+    }
+
+    /// The marker for one person that the finder reports.
+    pub(crate) fn marker(&self, p: &Person) -> RtiHotspot {
+        RtiHotspot {
+            x_m: p.x_m as f32,
+            y_m: p.y_m as f32,
+            peak_attenuation: p.loss_db as f32,
+            uncertainty_radius_m: p.ring_m as f32,
+            behind_wall: p.y_m as f32 > self.room.partition_y_m,
+        }
+    }
+
     /// Look up the undirected link index joining two node IDs (`tx_id != rx_id`).
     #[must_use]
     pub fn find_link_by_node_ids(&self, tx_id: usize, rx_id: usize) -> Option<usize> {
@@ -545,6 +575,12 @@ impl RtiSolver {
         op: &NoiseOperator,
         deltas: &[f32],
     ) -> Option<(f32, f32)> {
+        let spots = self.hotspots_with(op, deltas);
+        spots.first().map(|h| (h.x_m, h.y_m))
+    }
+
+    /// Hotspots in one complete reading, strongest first.
+    pub(crate) fn hotspots_with(&self, op: &NoiseOperator, deltas: &[f32]) -> Vec<RtiHotspot> {
         let rows = op.rows.chunks_exact(self.links.len());
         let field: Vec<f32> = rows
             .map(|row| {
@@ -556,8 +592,6 @@ impl RtiSolver {
             })
             .collect();
         self.extract_hotspots(&field, &self.posterior_std, op.alert_threshold)
-            .first()
-            .map(|h| (h.x_m, h.y_m))
     }
 
     fn solve(

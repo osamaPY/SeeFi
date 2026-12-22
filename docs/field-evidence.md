@@ -7,6 +7,7 @@ Every other result in this repository comes from signals SeeFi generated for its
 | Question | Answer |
 |---|---|
 | Can the RTI solver find a real person from radio loss alone? | Yes. With 20 readings averaged, single people were placed within 0.10–0.35 m. With two or three people the error rose to about 0.5–0.7 m. |
+| Can it tell several people apart? | Better than before. In an office with 32 radios, one and two people are now usually counted right, three and four are not. The rings held 2 and 3 people more than 90% of the time, but one person in another office only 72%. That test failed, so rings stay uncalibrated. |
 | Can SeeFi predict what a layout will see? | Roughly. The planner's average error and detection rate came close to the measured ones, but single scenes differed a lot. |
 | Does the uncertainty ring hold the true position? | With 20 readings averaged: for one person, yes; for several people, not dependably. Overall it held 58–81%. The ring is no longer called a 90% ring. |
 | Can SeeFi measure distance from Bluetooth tones? | Yes, between two devices that stand still. The typical error was 0.2 m in sight, up to 72 m outdoors, and 0.6 m with something in the way. A reflection can still add several meters. |
@@ -251,6 +252,87 @@ The plan was [published](https://github.com/pueo-labs/SeeFi/commit/bcd4e83) befo
 
 **Limits.** One pair of boards, one hall, one field, nothing moving. The fixed 0.70 m belongs to these boards and must be measured again for others. This is a replay and qualifies no hardware. The dataset has now been seen, so it cannot test a future method.
 
+## 7. Several people at once
+
+The image solver of section 1 places one person well. With two or three it draws ghosts, and its rings held the true position less often than stated. SeeFi now has a second method that places people instead of pixels ([source](../crates/seefi-core/src/people.rs)). This section is written in two steps: the plan first, the result after.
+
+**Data**
+
+| Dataset | People | Use |
+|---|---|---|
+| UWB dataset of section 1 | 1 to 3, standing | Design |
+| [University of Utah](https://github.com/mauriziobocca/MTT_dataSet), apartment, 33 radios (Bocca et al., IEEE Transactions on Mobile Computing, 2014) | 2, walking | Design |
+| University of Utah, office, 32 radios, 6 × 11 m | 2, 3 and 4, walking | Test |
+| [University of Antwerp](https://doi.org/10.5281/zenodo.3941249), office, 15 radios at 433 and 868 MHz (CC BY 4.0) | 1, standing at 15 places | Test |
+
+Only the surveyed positions, file names and format descriptions of the test data have been read.
+
+**Method, frozen before the test**
+
+1. The reading of a link is how much weaker it is than in the empty room, averaged over channels and both directions. Gains count as zero.
+2. A person costs a link `loss × exp(−extra path / width)`. The width is one of five values between 0.06 and 0.33 m, whichever fits the reading best.
+3. People are added one at a time on a 0.1 m grid, at least 0.5 m apart. After each one, all losses are fitted together and everyone is placed again.
+4. The number of people, up to five, is the one with the lowest Bayesian information criterion. Real links are taken to stray 2 dB from the model. Everyone must cost at least 1 dB and exceed the noise fivefold.
+5. The ring combines 0.4 m with 1.5 times the spread of the positions that explain the reading almost as well. It is meant to hold the true position 90% of the time.
+
+**Results on the design data (not a test).** These are single readings, and SeeFi was not told the number of people. In the apartment it counted right in 78% of readings, with a median error of 0.25 m and 95% of people in their ring. The image solver drew too many people in every reading there. On the UWB data the count was right in 77 to 99% of readings. The rings of three people held only 78 to 88% on those 16 links.
+
+**Scoring rule**
+
+1. Every reading is a single cycle, and SeeFi decides the number of people. Up to 200 readings per recording are used, evenly spread.
+2. People found are paired with true ones so that the total distance is smallest. The ring share counts the pairs. Missed and extra people are reported.
+3. The 95% interval of the ring share resamples whole groups: 20 parts of each walking recording, and the 15 places at Antwerp.
+4. **Goal for the ring, separately for 1, 2 and 3 people: at least 85% of true positions inside, and 90% not above the interval.** The result for 4 people is reported.
+5. **Goal for the empty office: at most 1 in 100 readings shows a person.** The first half of each empty recording teaches SeeFi the room, and the second half is tested.
+6. **Goal for usefulness, separately for 1, 2 and 3 people: a median ring of at most 1.0 m.**
+7. After opening the data, only errors in reading the file format may be fixed.
+
+If any goal is missed, SeeFi keeps calling its rings uncalibrated.
+
+**Known weaknesses of this test**
+
+- Antwerp has no recording of the empty room. The normal level of each link is its median over the other 14 places of the same session. One person is therefore tested in a different way than two and three.
+- The office was measured by the same group, with the same kind of radio, as the apartment used for design.
+- Signal values that are not below 0 dBm are taken as "not received", and a person without a valid position as "not in the room". Neither occurs in the design data.
+
+### Result: better than before, but the ring failed with one person
+
+The plan was [published](https://github.com/pueo-labs/SeeFi/commit/5edd2a2) before the data was opened. One thing changed afterwards: Antwerp stores signal values without their minus sign, so the first run found no usable values. Only that reading error was fixed.
+
+People enter the Utah office one after another, so its recordings also hold moments with nobody and with one person.
+
+| Test | People | Readings | Ring holds the person (95% interval), goal 90% | Median ring, goal 1.0 m | Count right | Median error |
+|---|---:|---:|---:|---:|---:|---:|
+| Antwerp | 1 | 27,642 | **71.9% (66.9 to 77.2), missed** | 0.81 m | 69% | 0.55 m |
+| Utah office | 1 | 90 | 94.5% (87.8 to 100) | 0.50 m | 61% | 0.21 m |
+| Utah office | 2 | 178 | **94.7% (92.0 to 97.1)** | **0.77 m** | 12% | 0.27 m |
+| Utah office | 3 | 137 | **92.9% (89.6 to 96.0)** | **0.83 m** | 0% | 0.35 m |
+| Utah office | 4 | 93 | 92.5% (87.4 to 97.0) | 0.96 m | 0% | 0.40 m |
+
+- **The test as a whole failed.** The ring goal was missed for one person, so SeeFi keeps calling its rings uncalibrated.
+- **The empty office passed:** 0 of 150 readings showed a person, and neither did 102 readings before the first person entered.
+- **It misses people.** With two or more people in the office it almost always reported too few. The ring shares above count only the people it found, and those are the easier ones. When told the number, 91% of two people and 84% of three were within 1 m, and the rings held 91% and 86%.
+- **It is better than the image solver.** Given the same readings, that solver's rings held 48% at Antwerp and 39 to 61% in the office, and in the office it was off by 1.2 to 2.3 m (root mean square), against 0.45 to 1.7 m.
+- **Lower frequencies are harder.** At Antwerp the ring held 68% at 433 MHz and 75% at 868 MHz. A wave of 0.7 m bends around a person.
+
+This is a replay and qualifies no hardware. The data has now been seen, so it cannot test a future method.
+
+### Afterwards: a better count, not yet tested
+
+The office showed why people were missed. Its links stray only about 0.7 dB from the model, not 2 dB, so SeeFi asked too much proof for each person. It now judges the count by the error that is left over. This was tuned on all the data above, so these figures are **not a test**:
+
+| Count right, single readings | Sealed test | After the change |
+|---|---:|---:|
+| Utah office, 1 / 2 / 3 people | 61% / 12% / 0% | 89% / 70% / 28% |
+| Utah apartment, 2 people | 78% | 83% |
+| Antwerp, 1 person | 69% | 67% |
+
+Empty rooms stayed as empty as before: 0 of 225 Utah readings and 1 of 100 UWB readings showed a person. Four people are still almost never counted right.
+
+The ring for one person at Antwerp now holds 73%, still far from 90%. The next test needs a dataset with an empty-room recording and one to three people that has not been seen.
+
+**In the app.** Live radio tomography (`seefi live-rti`, `seefi-ui --live-rti`) now places its markers with this method. People who cost a link less than about 3 dB can go unseen in a small mesh. In the recordings with few links, people typically cost 5 dB or more.
+
 ## Reproduce
 
 The datasets are not copied into this repository. Fetch the exact versions used here, then run:
@@ -282,6 +364,22 @@ for f in data.zip mapping.csv outdoor_mapping.csv; do
 done
 unzip data.zip && cd ..
 seefi field-ranging bluetooth --files
+
+seefi field-people UWB-RTI-Experimental-Dataset --readings 200
+seefi field-people UWB-RTI-Experimental-Dataset --readings 200 --metric first-path
+
+git clone https://github.com/mauriziobocca/MTT_dataSet
+git -C MTT_dataSet checkout a12ccf6fcc4b64deaefe6a241292b6076a5ab682
+seefi field-people MTT_dataSet/apartment --readings 435
+seefi field-people MTT_dataSet/office_space --readings 200
+
+# 11 MB, MD5 of db_exports.zip 9c62d6f2f6b17ab639ed1f9e9c31fc0f
+mkdir antwerp && cd antwerp
+for f in db_exports.zip coordinates.zip; do
+  curl -L -o $f https://zenodo.org/api/records/3941249/files/$f/content
+  unzip $f
+done
+cd .. && seefi field-people antwerp --readings 200
 ```
 
 Sections 3 and 4 used earlier versions of the detector. To repeat them exactly, build commits `6d623c3` and `cdff492`. The current version prints the figures of section 5.

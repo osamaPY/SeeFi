@@ -11,6 +11,7 @@ use std::io::BufRead;
 use std::collections::VecDeque;
 
 use crate::error::CoreError;
+use crate::people::PersonFinder;
 use crate::provenance::SourceKind;
 use crate::rti::{
     RtiNode, RtiReconstruction, RtiRoomGeometry, RtiSolver, canonical_rti_scatterers,
@@ -47,6 +48,8 @@ pub struct RoomTopology {
 pub struct RtiMeshTracker {
     /// Underlying exact Tikhonov-MAP RTI solver.
     pub solver: RtiSolver,
+    /// Places the markers. Without it they come from the peaks of the image.
+    finder: Option<PersonFinder>,
     /// Minimum calibration samples per link before live tracking activates.
     pub cal_samples_target: usize,
     /// Link staleness timeout in milliseconds (stale links become `None`, never `0.0`).
@@ -94,6 +97,7 @@ impl RtiMeshTracker {
     pub fn new(solver: RtiSolver, cal_samples_target: usize, stale_timeout_ms: u64) -> Self {
         let m = solver.links.len();
         Self {
+            finder: solver.person_finder().ok(),
             solver,
             cal_samples_target: cal_samples_target.max(1),
             stale_timeout_ms: stale_timeout_ms.max(250),
@@ -183,7 +187,8 @@ impl RtiMeshTracker {
     /// Any link lacking a baseline or older than `stale_timeout_ms` relative to `latest_ts_ms`
     /// is passed as `None` (never zero-filled!), inflating posterior uncertainty instead of
     /// erasing targets. Each link is averaged over `average_ms`, and the noise measured during
-    /// calibration sets the link weights, the detection threshold and the uncertainty rings.
+    /// calibration sets the link weights and the detection threshold. The markers come from
+    /// [`crate::people`], which tells several people apart better than peaks of the image do.
     pub fn reconstruct_now(
         &self,
         source: SourceKind,
@@ -216,9 +221,13 @@ impl RtiMeshTracker {
             noise[li] =
                 (self.noise_std_db[li].max(typical) / n.sqrt()).max(self.noise_floor_db[li]);
         }
-        let recon = self
+        let mut recon = self
             .solver
             .reconstruct_with_noise(source, &observed, &noise)?;
+        if let Some(finder) = &self.finder {
+            let people = finder.find(&observed, &noise)?;
+            recon.hotspots = people.iter().map(|p| self.solver.marker(p)).collect();
+        }
         Ok(Some(recon))
     }
 }
@@ -558,7 +567,12 @@ pub fn generate_mock_rti_mesh_lines(drop_fraction: f32) -> Result<Vec<String>, C
     // 2. Live occupied through-wall phase (canonical dual targets at t = 0.0 s)
     //    Jump to ts = 5600 ms on the final epoch and drop deterministic subset of links so
     //    earlier packets age out past stale_timeout_ms = 2500 ms -> triggers exact A_OO masking!
-    let targets = canonical_rti_scatterers(0.0);
+    //    The drawn fixture costs a link only about 2 dB. People in published recordings cost
+    //    around 5 dB or more on meshes of this size (docs/field-evidence.md, section 7).
+    let mut targets = canonical_rti_scatterers(0.0);
+    for t in &mut targets {
+        t.attenuation_db_per_m *= 2.5;
+    }
     let deltas = solver.simulate_link_deltas(&targets, 0.14, 0x5EEF_1010);
     let drop_stride = if drop_fraction > 0.01 {
         ((1.0 / drop_fraction.clamp(0.05, 0.5)).round() as usize).max(2)
