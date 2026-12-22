@@ -63,9 +63,10 @@ seefi holo-verify && seefi radar-verify && seefi track-verify && seefi verify-rt
 
 ## Does it work on real radio?
 
-Partly. Most checks in this repository use synthetic signals, so SeeFi is also run on measurements of real people that other researchers published:
+Partly. Most checks in this repository use synthetic signals, so SeeFi is also run on measurements that other researchers published:
 
 - **Finding people by radio tomography works.** Single people were placed within 0.10–0.35 m using default settings and averaged readings. With two or three people the error was about 0.5–0.7 m.
+- **Measuring distance with Bluetooth works in the open.** From the tones of two still devices, the typical error was 0.2 m in sight, up to 72 m outdoors, and 0.6 m with an obstacle between them. A strong reflection can still add several meters.
 - **Motion detection is promising but unproven.** Two new detectors failed tests on recordings they had never seen. Their successor, `seefi watch-motion`, needs no calibration and raised an alarm in all 63 recordings of people moving. It was designed on those same recordings, so its own test is still to come. It also alarms 2–8% of the time in empty rooms.
 
 These are other people's recordings and qualify no hardware. Methods, limits and commands are in [field evidence](docs/field-evidence.md).
@@ -82,10 +83,10 @@ These are other people's recordings and qualify no hardware. Methods, limits and
 - [Plan a sensor layout before you buy](docs/planning-a-layout.md) — see which parts of a room a set of nodes would cover, compare layouts, and find the best place for one more.
 - [Opening recordings from other tools](docs/opening-recordings.md) — RTL-SDR `rtl_power` scans, SigMF recordings and `hackrf_sweep` files.
 - [SeeFi in a browser](docs/browser-viewer.md) — one offline page that opens recordings, with nothing to install.
-- [Field evidence](docs/field-evidence.md) — SeeFi's solver and motion detectors tested on published recordings of real people.
+- [Field evidence](docs/field-evidence.md) — SeeFi's solver, motion detectors and Bluetooth ranging, tested on published recordings.
 - [3D spatial & EM physics verification](docs/spatial-3d-verification.md) — mathematical derivations, 6-gate holography, 6-gate passive radar, 5-gate Kalman/Student-$t$/Hungarian/RF-SLAM tracker, 5-element KrakenSDR UCA MUSIC + DF triangulation + hyperbolic TDOA, and pure-CPU 3D redraw benchmarks.
 - [2D visual verification, Gate G1 stills & desktop benchmarks](docs/visual-verification.md) — `1440×860` studio-metrology hero, paused hop/burst/gap, zoomed help overlay, `800×600`, high-contrast monochrome, matched textual summary, and `seefi-ui` `p99` redraw latency.
-- [Engineering roadmap & wave schedule](docs/roadmap.md) — locked ADRs, completed Waves 0–35 (`v0.9.0`), and physical hardware qualification track.
+- [Engineering roadmap & wave schedule](docs/roadmap.md) — locked ADRs, completed Waves 0–36 (`v0.10.0`), and physical hardware qualification track.
 - [HackRF Pro receive-only bench qualification runbook](docs/bench-hackrf-qualification.md) — receive-only `hackrf_sweep` adapter, recorded Windows x64 `HackRF Pro r1.2` (`fw 2026.01.3`) smoke test (`120 sweeps/s` @ 2.4 GHz, `12 GHz/s` @ 5 GHz, `0` drops/gaps), and open calibrated-CW Gate G3 checklist.
 - [Track 2 offline CSI verification & Gate G4 baselines](docs/csi-offline-verification.md) — 4 frozen zero-dep non-ML baselines (`b1-espectre-mvs`, `b2-rmt-eigen`, `b3-widetect-acf`, `b4-cusum-glrt`), cross-day Garwood/Clopper–Pearson evaluation, spillover gate, and abstention verification on synthetic physics fixtures.
 - [Consented lab ESP32-S3 / ESP32-C5 CSI bench runbook](docs/bench-csi-qualification.md) — MAC-scrubbing USB-UART streaming ingestor, calibrated vertical-cylinder fixture, multi-day holdout & spillover gate protocol (physical hardware bench run pending owned equipment).
@@ -98,4 +99,4 @@ These are other people's recordings and qualify no hardware. Methods, limits and
 
 Pure-Rust, minimal-dependency architecture: **`0` external crates** in `seefi-core`, `seefi-cli` and `seefi-web`, and only **`winit` + `softbuffer`** in `seefi-ui` (`#![forbid(unsafe_code)]` everywhere except the function exports `seefi-web` needs, zero GPU crates, zero Python anywhere in the repo or CI — enforced automatically by `seefi repo-check`). No account, telemetry, background capture, sharing, or Electron.
 
-**Status:** `v0.9.0`, Waves 0–35. CI checks Linux, macOS and Windows. A HackRF Pro r1.2 smoke test has been run on Windows. No calibrated bench has: HackRF frequency accuracy, ESP32 motion detection, the ESP32 mesh and coherent arrays all remain unqualified. The tools to record and judge those bench runs are included (`csi-freeze`, `csi-qualify`, `hackrf-cw`, `rti-soak`, `rti-accuracy`, `array-phase`).
+**Status:** `v0.10.0`, Waves 0–36. CI checks Linux, macOS and Windows. A HackRF Pro r1.2 smoke test has been run on Windows. No calibrated bench has: HackRF frequency accuracy, ESP32 motion detection, the ESP32 mesh and coherent arrays all remain unqualified. The tools to record and judge those bench runs are included (`csi-freeze`, `csi-qualify`, `hackrf-cw`, `rti-soak`, `rti-accuracy`, `array-phase`).

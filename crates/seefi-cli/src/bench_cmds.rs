@@ -30,9 +30,12 @@ use seefi_core::kraken_doa::{
 };
 use seefi_core::layout::{FOUND_M, LayoutPlan, plan_layout, suggest_node};
 use seefi_core::live_csi::{CsiStreamLimits, LiveCsiStreamSummary, stream_esp_csi};
+use seefi_core::localize::{LocalizationAnchor, solve_ftm_3d};
 use seefi_core::motion::{DETECTOR_ID, MotionMonitor};
 use seefi_core::provenance::SourceKind;
+use seefi_core::ranging::{RangeEstimate, estimate_range, parse_measurement};
 use seefi_core::render::{RenderConfig, encode_apng, render_instrument};
+use seefi_core::render3d::Vec3;
 use seefi_core::replay::read_paired_replay;
 use seefi_core::rti::{RtiRoomGeometry, RtiSolver};
 use seefi_core::rti_accuracy::{
@@ -779,6 +782,243 @@ pub fn cmd_field_rti(args: &[String]) -> CmdResult {
             println!("\npredicted for the same scenes by the layout planner (SYNTHETIC)");
             print!("{}", field.report(predicted).map_err(text)?.format_text());
         }
+    }
+    Ok(())
+}
+
+/// Extra distance the two nRF54L15 boards add, read off the 1 m and 2 m recordings in sight.
+const CS_OFFSET_M: f64 = 0.7;
+
+/// One recording of the Bluetooth Channel Sounding dataset, reduced to its distances.
+struct Ranged {
+    name: String,
+    folder: String,
+    /// Surveyed positions of the initiator and the reflector. Outdoors only the distance is known.
+    ends: Option<[[f64; 3]; 2]>,
+    truth_m: f64,
+    estimates: Vec<RangeEstimate>,
+    unavailable: usize,
+}
+
+impl Ranged {
+    fn median(&self, pick: impl Fn(&RangeEstimate) -> f64) -> Option<f64> {
+        let mut v: Vec<f64> = self.estimates.iter().map(pick).collect();
+        v.sort_by(f64::total_cmp);
+        v.get(v.len() / 2).copied()
+    }
+}
+
+/// `field-ranging <DATASET_DIR> [--folder <NAME>] [--offset-m <M>]`: distances from the phase of
+/// Bluetooth tones, against surveyed positions.
+pub fn cmd_field_ranging(args: &[String]) -> CmdResult {
+    let root = positionals(args)
+        .first()
+        .map(PathBuf::from)
+        .ok_or_else(|| "missing dataset directory".to_owned())?;
+    let offset = flag(args, "--offset-m")?.unwrap_or(CS_OFFSET_M);
+    let only = parse_flag_value(args, "--folder");
+    let mut jobs = Vec::new();
+    for list in ["mapping.csv", "outdoor_mapping.csv"] {
+        for line in read_text(&root.join(list))?.lines().skip(1) {
+            let cells: Vec<&str> = line.trim().split(',').collect();
+            let name = cells[0].replace('\\', "/");
+            let folder = name.rsplit_once('/').map_or("", |(f, _)| f).to_owned();
+            if name.is_empty() || only.is_some_and(|o| folder.split('/').next() != Some(o)) {
+                continue;
+            }
+            let mm = cells[1..]
+                .iter()
+                .map(|c| c.parse::<f64>().map(|v| v / 1000.0))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("{list}: {name}: {e}"))?;
+            let (ends, truth_m) = match *mm.as_slice() {
+                [d] => (None, d),
+                [ax, ay, az, bx, by, bz, _count] => {
+                    let d = (ax - bx).hypot(ay - by).hypot(az - bz);
+                    (Some([[ax, ay, az], [bx, by, bz]]), d)
+                }
+                _ => return Err(format!("{list}: {name}: unexpected number of columns")),
+            };
+            jobs.push((name, folder, ends, truth_m));
+        }
+    }
+    let run = |(name, folder, ends, truth_m): &(String, String, _, f64)| {
+        let mut out = Ranged {
+            name: name.clone(),
+            folder: folder.clone(),
+            ends: *ends,
+            truth_m: *truth_m,
+            estimates: Vec::new(),
+            unavailable: 0,
+        };
+        for line in read_text(&root.join(name))?.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let tones = parse_measurement(line).map_err(|e| format!("{name}: {e}"))?;
+            match estimate_range(&tones, offset) {
+                Some(r) => out.estimates.push(r),
+                None => out.unavailable += 1,
+            }
+        }
+        Ok::<_, String>(out)
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let share = jobs.len().div_ceil(threads).max(1);
+    let results = std::thread::scope(|s| {
+        let parts: Vec<_> = jobs
+            .chunks(share)
+            .map(|part| s.spawn(move || part.iter().map(run).collect::<Result<Vec<_>, _>>()))
+            .collect();
+        let mut all = Vec::new();
+        for part in parts {
+            all.extend(part.join().map_err(|_| "a worker stopped".to_owned())??);
+        }
+        Ok::<_, String>(all)
+    })?;
+
+    println!("SEEFI RANGING ON PUBLISHED BLUETOOTH TONES (source=REPLAY, recorded by others)");
+    println!(
+        "  offset {offset:.2} m; error is the median of one recording; 2s = twice the stated deviation"
+    );
+    println!(
+        "\n{:<24}{:>6}{:>9}{:>8}{:>11}{:>9}{:>9}{:>9}",
+        "folder", "files", "median", "worst", "strongest", "in 1s", "in 2s", "no answer"
+    );
+    let mut folders: Vec<&str> = results.iter().map(|r| r.folder.as_str()).collect();
+    folders.dedup();
+    let is = |r: &Ranged, tag: &str| r.folder.split('/').any(|p| p == tag);
+    type Pick<'a> = Box<dyn Fn(&Ranged) -> bool + 'a>;
+    let mut groups: Vec<(&str, Pick)> = Vec::new();
+    for f in folders {
+        groups.push((f, Box::new(move |r| r.folder == f)));
+    }
+    // `distance` was used to design the method, and `channel_map` leaves out channels on purpose.
+    let test = move |r: &Ranged| !is(r, "distance") && !is(r, "channel_map");
+    groups.push(("TEST in sight", Box::new(move |r| test(r) && is(r, "LOS"))));
+    groups.push((
+        "TEST obstructed",
+        Box::new(move |r| test(r) && is(r, "NLOS")),
+    ));
+    groups.push(("TEST outdoors", Box::new(move |r| is(r, "outdoor"))));
+    for (name, pick) in &groups {
+        let rows: Vec<&Ranged> = results.iter().filter(|r| pick(r)).collect();
+        let errors = |f: fn(&RangeEstimate) -> f64| {
+            let mut e: Vec<f64> = rows
+                .iter()
+                .filter_map(|r| Some((r.median(f)? - r.truth_m).abs()))
+                .collect();
+            e.sort_by(f64::total_cmp);
+            e
+        };
+        let (first, strongest) = (errors(|r| r.distance_m), errors(|r| r.strongest_m));
+        let all: Vec<f64> = rows
+            .iter()
+            .flat_map(|r| {
+                r.estimates
+                    .iter()
+                    .map(|e| (e.distance_m - r.truth_m).abs() / e.sigma_m)
+            })
+            .collect();
+        let missing: usize = rows.iter().map(|r| r.unavailable).sum();
+        let Some(worst) = first.last() else {
+            if !rows.is_empty() {
+                println!(
+                    "{name:<24}{:>6}  no answer for any of {missing} measurements",
+                    rows.len()
+                );
+            }
+            continue;
+        };
+        let within = |k: f64| {
+            100.0 * all.iter().filter(|v| **v <= k).count() as f64 / all.len().max(1) as f64
+        };
+        println!(
+            "{name:<24}{:>6}{:>7.2} m{worst:>6.1} m{:>9.2} m{:>8.1}%{:>8.1}%{:>8.1}%",
+            rows.len(),
+            first[first.len() / 2],
+            strongest[strongest.len() / 2],
+            within(1.0),
+            within(2.0),
+            100.0 * missing as f64 / (all.len() + missing).max(1) as f64
+        );
+    }
+    if args.iter().any(|a| a == "--files") {
+        println!();
+        for r in &results {
+            let (d, s) = (r.median(|e| e.distance_m), r.median(|e| e.sigma_m));
+            match (d, s) {
+                (Some(d), Some(s)) => println!(
+                    "{:<44} true {:6.2}  found {d:6.2} +/- {s:.2} m",
+                    r.name, r.truth_m
+                ),
+                _ => println!("{:<44} true {:6.2}  no answer", r.name, r.truth_m),
+            }
+        }
+    }
+    position_from_ranges(&results).map_err(text)?;
+    println!("\nThis is a replay of other people's boards. It qualifies no hardware.");
+    Ok(())
+}
+
+/// Find the initiator from its distances to the reflectors of one folder. The reflectors stand in
+/// one line, so only the position along that line (X) can be known.
+fn position_from_ranges(results: &[Ranged]) -> Result<(), CoreError> {
+    for folder in [
+        "distance/LOS",
+        "distance/NLOS",
+        "distance_2/LOS",
+        "distance_2/NLOS",
+    ] {
+        let mut anchors = Vec::new();
+        let (mut ranges, mut sigmas) = (Vec::new(), Vec::new());
+        let mut truth = 0.0;
+        // The solver starts in the middle of the room, so center it on the reflectors.
+        let near: Vec<_> = results.iter().filter(|r| r.folder == folder).collect();
+        let xs = || near.iter().filter_map(|r| r.ends).map(|e| e[1][0]);
+        let (lo, hi) = (xs().fold(f64::MAX, f64::min), xs().fold(f64::MIN, f64::max));
+        let middle = f64::midpoint(lo, hi);
+        for r in &near {
+            let (Some([a, b]), Some(d), Some(s)) =
+                (r.ends, r.median(|e| e.distance_m), r.median(|e| e.sigma_m))
+            else {
+                continue;
+            };
+            truth = a[0] - middle;
+            anchors.push(LocalizationAnchor {
+                label: "reflector",
+                pos: Vec3::new((b[0] - middle) as f32, b[1] as f32, b[2] as f32),
+                is_uca_array: false,
+            });
+            ranges.push(d as f32);
+            sigmas.push(s as f32);
+        }
+        if anchors.len() < 4 {
+            continue;
+        }
+        let room = RtiRoomGeometry {
+            width_m: 60.0,
+            depth_m: 10.0,
+            height_m: 4.0,
+            ..RtiRoomGeometry::default()
+        };
+        let solve = |s: &[f32]| solve_ftm_3d(&anchors, &ranges, s, room);
+        let (p, axes, radii) = solve(&sigmas)?;
+        let (even, ..) = solve(&vec![1.0; sigmas.len()])?;
+        // Half-width of the 95% region along X, for one coordinate instead of three.
+        let half: f64 = axes
+            .iter()
+            .zip(radii)
+            .map(|(a, r)| f64::from(a.x * r).powi(2))
+            .sum::<f64>()
+            .sqrt()
+            * (3.841_f64 / 7.815).sqrt();
+        println!(
+            "\nposition along the hall from {} distances ({folder}): off by {:.2} m, stated 95% +/- {half:.2} m; {:.2} m if all distances count the same",
+            anchors.len(),
+            (f64::from(p.x) - truth).abs(),
+            (f64::from(even.x) - truth).abs(),
+        );
     }
     Ok(())
 }

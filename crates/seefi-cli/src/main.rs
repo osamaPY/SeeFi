@@ -227,6 +227,8 @@ fn print_help() {
     println!(
         "                                          Test on published recordings of real people"
     );
+    println!("  field-ranging <DATASET_DIR> [--folder <NAME>] [--offset-m <M>] [--files]");
+    println!("                                          Test Bluetooth ranging on published tones");
     println!("  verify-bench-tools                      Rehearse these tools on synthetic input");
     println!();
     println!("  --help | --version                      Show help or version");
@@ -2227,6 +2229,7 @@ fn main() -> ExitCode {
         Some("plan-layout") => exit_with("error", bench_cmds::cmd_plan_layout(&args[1..])),
         Some("watch-motion") => exit_with("error", bench_cmds::cmd_watch_motion(&args[1..])),
         Some("field-csi") => exit_with("error", bench_cmds::cmd_field_csi(&args[1..])),
+        Some("field-ranging") => exit_with("error", bench_cmds::cmd_field_ranging(&args[1..])),
         Some("field-rti") => exit_with("error", bench_cmds::cmd_field_rti(&args[1..])),
         Some("kraken-fix") => exit_with("error", bench_cmds::cmd_kraken_fix(&args[1..])),
         Some("render-capture") => exit_with("error", bench_cmds::cmd_render_capture(&args[1..])),
