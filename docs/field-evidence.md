@@ -205,6 +205,27 @@ Every one of the 9, 14 and 40 moving recordings raised an alarm.
 
 **Next sealed test.** The [Wi-Fi 6 dataset](https://doi.org/10.5281/zenodo.21335109) of the University of Brescia and Monash University (2026) comes from a different group, building and radio. It is one 52 GB archive and has not been downloaded. The rule, fixed now: run `b7-motion-share` unchanged on every recording in the 5 ms and 10 ms folders; count recordings whose `config.json` says `present: false` as empty and `moving: true` as motion. The goal is at least 80% of motion time and at most 10% of empty time in alarm.
 
+## 6. Measuring distance with Bluetooth Channel Sounding
+
+New Bluetooth chips can measure the distance between two devices from the phase of radio tones. SeeFi now turns such tones into a distance and an uncertainty ([source](../crates/seefi-core/src/ranging.rs)). This section was written in two steps: the plan first, the result after.
+
+**Data.** [Bluetooth Channel Sounding IQ Dataset](https://doi.org/10.5281/zenodo.17347695) from Ghent, Belgium (CC BY 4.0): 279 recordings between two Nordic nRF54L15 boards that stand still, in a warehouse-like hall with motion-capture positions and in an open field with a measuring wheel.
+
+**Method, frozen before the test.** Multiply the two sides' tones on each channel, average per channel, and keep tones that both sides rate good or fair. A MUSIC spectrum (35-channel windows, 12 paths) shows the paths, and the first one above 30% of the highest peak is the distance. A fixed 0.70 m is subtracted for the boards. The standard deviation is 0.2 m combined with 0.4 times the spread of the reflections. With fewer than 40 usable channels there is no answer.
+
+**Design data.** All of this was chosen on the 13 recordings of the `distance` folder, so its figures are not a test: median error 0.16 m in sight and 1.06 m obstructed. No other tone file had been opened when this plan was published. The surveyed positions had been read.
+
+**Scoring rule**
+
+1. The error of a recording is the difference between its median distance and the surveyed distance.
+2. The test uses every folder except `distance` (design data) and `channel_map` (channels left out on purpose, reported separately).
+3. **Goal for the median error over recordings: at most 0.5 m in sight, 0.5 m outdoors and 1.5 m obstructed.**
+4. **Goal for the uncertainty: in each of the three groups, at least 90% of single measurements lie within twice their stated deviation of the truth.**
+5. Measurements without an answer are listed and count for neither goal.
+6. After opening the data, only errors in reading the file format may be fixed.
+
+**Known weaknesses of this test.** Both indoor sets come from the same hall and boards, and most test recordings are only about 2 m long. Outdoors is the only new place.
+
 ## Reproduce
 
 The datasets are not copied into this repository. Fetch the exact versions used here, then run:

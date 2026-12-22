@@ -36,6 +36,7 @@ pub mod motion;
 pub mod palette;
 pub mod provenance;
 pub mod radar;
+pub mod ranging;
 pub mod render;
 pub mod render3d;
 pub mod replay;

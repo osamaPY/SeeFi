@@ -353,9 +353,9 @@ pub fn solve_ftm_3d(
     // 95% confidence region in 3D Gaussian: chi^2_3(0.95) = 7.8147
     const CHI2_3_95: f64 = 7.814_727_9;
     let radii = [
-        (CHI2_3_95 * evals[0].max(0.002)).sqrt().clamp(0.14, 1.45) as f32,
-        (CHI2_3_95 * evals[1].max(0.002)).sqrt().clamp(0.14, 1.45) as f32,
-        (CHI2_3_95 * evals[2].max(0.002)).sqrt().clamp(0.14, 1.45) as f32,
+        (CHI2_3_95 * evals[0].max(0.002)).sqrt().max(0.14) as f32,
+        (CHI2_3_95 * evals[1].max(0.002)).sqrt().max(0.14) as f32,
+        (CHI2_3_95 * evals[2].max(0.002)).sqrt().max(0.14) as f32,
     ];
     let axes = [
         Vec3::new(evecs[0][0] as f32, evecs[1][0] as f32, evecs[2][0] as f32).normalize(),

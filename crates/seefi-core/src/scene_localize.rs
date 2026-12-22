@@ -189,7 +189,8 @@ pub fn render_emitters_3d(
 
         // Exact 3D 95% Fisher confidence ellipsoid wireframe (3 orthogonal great-circle rings + floor shadow)
         let [u, v, w_ax] = em.ellipsoid_axes;
-        let [ru, rv, rw] = em.ellipsoid_radii_m;
+        // The room is small: a wider ellipsoid is drawn cut off, and its label has the true size.
+        let [ru, rv, rw] = em.ellipsoid_radii_m.map(|r| r.min(1.45));
         let steps = 36usize;
         let ring_pairs = [(u, ru, v, rv), (u, ru, w_ax, rw), (v, rv, w_ax, rw)];
         for (a1, r1, a2, r2) in ring_pairs {
