@@ -734,7 +734,11 @@ fn field_csi_3do(root: &Path) -> CmdResult {
     ];
     let load = |day: &str, name: &str| -> Result<Block, String> {
         let csv = read_text(&root.join(day).join(name).join("csiposreg.csv"))?;
-        parse_3do(name, &csv).map_err(|e| format!("{day}: {e}"))
+        let (block, damaged) = parse_3do(name, &csv).map_err(|e| format!("{day}: {e}"))?;
+        if damaged > 0 {
+            println!("  {day}/{name}  skipped {damaged} damaged frames");
+        }
+        Ok(block)
     };
     let calibrate = |day: &str| -> Result<[DetectorSet; 2], String> {
         let own = DetectorSet::calibrate(&[load(day, "b1")?]).map_err(text)?;

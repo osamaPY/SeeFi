@@ -165,8 +165,11 @@ fn truth_of_3do(name: &str) -> Option<Truth> {
 ///
 /// Uses the `data` column, `[I,R,I,R,...]` per subcarrier, and keeps the 52 subcarriers of the
 /// legacy training field that the dataset's authors use. Time comes from `local_timestamp` in
-/// microseconds, a 32-bit counter that wraps. Without that column, frames are 10 ms apart.
-pub fn parse_3do(name: &str, text: &str) -> Result<Block, CoreError> {
+/// microseconds, a 32-bit counter that wraps and is written as a signed number. Without that column, frames are 10 ms apart.
+///
+/// A few frames were garbled on the way to the log. They are skipped, and their number is
+/// returned. More than 1% is an error.
+pub fn parse_3do(name: &str, text: &str) -> Result<(Block, usize), CoreError> {
     let bad = |what: &str| CoreError::Format(format!("{name}: {what}"));
     let truth = truth_of_3do(name).ok_or_else(|| bad("unknown kind of recording"))?;
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
@@ -175,44 +178,70 @@ pub fn parse_3do(name: &str, text: &str) -> Result<Block, CoreError> {
     let data = column("data").ok_or_else(|| bad("no data column"))?;
     let clock = column("local_timestamp");
 
+    let rows: Vec<Vec<&str>> = lines.map(split_csv).collect();
+    let row = |i: usize, what: &str| bad(&format!("row {}: {what}", i + 1));
+    let clocks = rows
+        .iter()
+        .enumerate()
+        .map(|(i, cols)| match clock {
+            Some(c) => cols
+                .get(c)
+                .and_then(|v| clock_us(v))
+                .ok_or_else(|| row(i, "bad local_timestamp")),
+            None => Ok((i as u32).wrapping_mul(10_000)),
+        })
+        .collect::<Result<Vec<u32>, _>>()?;
+
     let mut frames = Vec::new();
-    let (mut elapsed_us, mut previous) = (0u64, None::<u32>);
-    for (i, line) in lines.enumerate() {
-        let cols = split_csv(line);
-        let row = |what: &str| bad(&format!("row {}: {what}", i + 1));
-        match clock {
-            Some(c) => {
-                let now: u32 = cols
-                    .get(c)
-                    .and_then(|v| v.trim().parse().ok())
-                    .ok_or_else(|| row("bad local_timestamp"))?;
-                elapsed_us += u64::from(now.wrapping_sub(previous.unwrap_or(now)));
-                previous = Some(now);
-            }
-            None => elapsed_us = i as u64 * 10_000,
+    let (mut elapsed_us, mut previous) = (0u64, clocks.first().copied().unwrap_or(0));
+    let mut damaged = 0usize;
+    for (i, (cols, &now)) in rows.iter().zip(&clocks).enumerate() {
+        // A clock that jumps for one row and then carries on as before was garbled.
+        let far = |t: u32| t.wrapping_sub(previous) > MAX_CLOCK_STEP_US;
+        if far(now) && clocks.get(i + 1).is_some_and(|&next| !far(next)) {
+            damaged += 1;
+            continue;
         }
-        let samples: Vec<f32> = cols
-            .get(data)
-            .ok_or_else(|| row("no data"))?
+        elapsed_us += u64::from(now.wrapping_sub(previous));
+        previous = now;
+        let list = cols.get(data).ok_or_else(|| row(i, "no data"))?;
+        let samples: Result<Vec<f32>, _> = list
             .trim_matches(['[', ']'])
             .split(',')
             .map(|v| v.trim().parse::<i8>().map(f32::from))
-            .collect::<Result<_, _>>()
-            .map_err(|_| row("data is not a list of small integers"))?;
+            .collect();
+        let Ok(samples) = samples else {
+            damaged += 1;
+            continue;
+        };
         let carriers = (6..32)
             .chain(33..59)
             .map(|k| Some((*samples.get(2 * k)?, *samples.get(2 * k - 1)?)))
             .collect::<Option<_>>()
-            .ok_or_else(|| row("too few subcarriers"))?;
+            .ok_or_else(|| row(i, "too few subcarriers"))?;
         frames.push(frame_at(MonotonicNs::new(elapsed_us * 1_000), carriers)?);
     }
-    if frames.is_empty() {
-        return Err(bad("no frames"));
+    if frames.is_empty() || damaged * 100 > frames.len() {
+        return Err(bad(&format!(
+            "{} usable and {damaged} damaged frames",
+            frames.len()
+        )));
     }
-    Ok(Block {
+    let block = Block {
         truth,
         session: session(name.to_owned(), truth, frames),
-    })
+    };
+    Ok((block, damaged))
+}
+
+/// Longest plausible step between two frames.
+const MAX_CLOCK_STEP_US: u32 = 1_000_000;
+
+/// The 32-bit counter is written as a signed number, so half of its range is negative.
+fn clock_us(text: &str) -> Option<u32> {
+    let v: i64 = text.trim().parse().ok()?;
+    let signed = || i32::try_from(v).ok().map(i32::cast_unsigned);
+    u32::try_from(v).ok().or_else(signed)
 }
 
 /// Split one CSV line. Commas inside double quotes do not separate columns.
@@ -443,20 +472,44 @@ mod tests {
             data(0),
             data(1)
         );
-        let block = parse_3do("w1", &text).unwrap();
+        let (block, damaged) = parse_3do("w1", &text).unwrap();
+        assert_eq!(damaged, 0);
         assert_eq!(block.truth, Truth::Moving);
         let frames = &block.session.frames;
         assert_eq!(frames[0].subcarriers().len(), 52);
         // Subcarrier 6: real part at index 12, imaginary part at index 11.
         assert_eq!(frames[0].subcarriers()[0], (5.0, 4.0));
         assert_eq!(frames[1].timestamp.monotonic.as_ns(), 10_000_000);
+        let signed = text.replace(&near_wrap.to_string(), "-5000");
+        assert_eq!(parse_3do("w1", &signed).unwrap().0.session, block.session);
         let no_clock = text.replace("local_timestamp", "other");
-        let block = parse_3do("b1", &no_clock).unwrap();
+        let (block, _) = parse_3do("b1", &no_clock).unwrap();
         assert_eq!(block.truth, Truth::Empty);
         assert_eq!(
             block.session.frames[1].timestamp.monotonic.as_ns(),
             10_000_000
         );
+        // One garbled clock value in the middle.
+        let long: String = (0..200)
+            .map(|i| {
+                format!(
+                    "{},{}\n",
+                    if i == 90 { 7 } else { 5_000_000 + i * 10_000 },
+                    data(0)
+                )
+            })
+            .collect();
+        let (block, damaged) = parse_3do("s1", &format!("local_timestamp,data\n{long}")).unwrap();
+        assert_eq!((damaged, block.session.frames.len()), (1, 199));
+        let last = block.session.frames.last().unwrap();
+        assert_eq!(last.timestamp.monotonic.as_ns(), 1_990_000_000);
+        let many = |extra: &str| {
+            let good = format!("\"[{}]\"\n", vec!["1"; 128].join(","));
+            format!("data\n{}{extra}", good.repeat(200))
+        };
+        let garbled = "\"[1,1629]\"\n";
+        assert_eq!(parse_3do("s1", &many(garbled)).unwrap().1, 1);
+        assert!(parse_3do("s1", &many(&garbled.repeat(3))).is_err());
         assert!(parse_3do("x1", &text).is_err());
         assert!(parse_3do("w1", "data\n\"[1,2]\"\n").is_err());
         assert!(parse_3do("w1", "class\n1\n").is_err());
