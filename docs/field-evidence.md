@@ -123,7 +123,7 @@ The false alarms in section 3 were weak, mostly 8 to 18 robust standard deviatio
 
 **Design data.** Both thresholds were chosen after seeing the data of sections 2 and 3, so these figures are not a test: 91.3% of walking time and 0.0% of empty time on 3DO, and 9 of 9 moving blocks and 1 of 9 empty blocks on the ESP32-S3 recordings.
 
-**Test data.** [Wallhack1.8k](https://doi.org/10.5281/zenodo.15147388) by Strohmayer and Kampel: one person walking, or walking and waving, in sight of the radios and behind a wall, with two antenna types. That makes four setups, each with one empty recording. Only its description had been read when this plan was written.
+**Test data.** [Wallhack1.8k](https://doi.org/10.5281/zenodo.15147388) by Strohmayer and Kampel: one person walking, or walking and waving, in sight of the radios and behind a wall, with two antenna types. That makes four setups, each with one empty recording. Only its description had been read when the plan was written. The plan was [published](https://github.com/pueo-labs/SeeFi/commit/98529b9) before the data was opened.
 
 **Scoring rule**
 
@@ -135,6 +135,38 @@ The false alarms in section 3 were weak, mostly 8 to 18 robust standard deviatio
 6. After opening the data, only errors in reading the file format may be fixed.
 
 **Known weakness of this test.** It comes from the same authors as 3DO, and there are only four empty half-recordings.
+
+### Result: no false alarms, but most walking missed
+
+| `b6-lag-two-level` | Goal | Result |
+|---|---:|---:|
+| Walking time in alarm | at least 80% | **33.9%** |
+| Empty time in alarm | at most 5% | **0.0%** |
+
+**The test failed.** Averages hide how uneven the detector is:
+
+| Setup | Walking time in alarm, per recording |
+|---|---:|
+| In sight, biquad antennas | 92–100% |
+| In sight, printed antennas | 0–91%, six of ten recordings at 0% |
+| Through walls, biquad antennas | 0–97%, seven of ten at 0% |
+| Through walls, printed antennas | 0–22%, nine of ten at 0% |
+
+No other detector reached 80% either:
+
+| Detector | Guard | Walking | Empty |
+|---|---|---:|---:|
+| `b5-lag-covariance` | own | 44.5% | 3.3% |
+| `b1-espectre-mvs` | 10 Hz | 32.4% | 0.0% |
+| `b2-rmt-eigen` | 10 Hz | 12.4% | 0.0% |
+| `b3-widetect-acf` | 10 Hz | 43.7% | 0.0% |
+| `b4-cusum-glrt` | 10 Hz | 55.3% | 0.0% |
+
+With their own 100 Hz guard, the older detectors reached at most 11.6%, because 76.6% of walking time was unavailable.
+
+**Why it failed.** The movement is in the data. In most missed recordings, readings 50 ms apart vary together dozens of times more strongly than in the empty room. But where the walking changes the channel slowly, readings 100 ms apart are almost as similar, and the score subtracts one from the other. The detector filters out slow changes too aggressively. Section 3 did not show this, because walking there changed the channel quickly.
+
+No file-reading code changed after the data was opened. Two garbled frames were skipped by the existing rule.
 
 ## Reproduce
 
@@ -154,6 +186,11 @@ seefi field-csi esp32-wifi-csi-presence
 curl -L -o 3DO.zip https://zenodo.org/api/records/10925351/files/3DO.zip/content
 unzip 3DO.zip
 seefi field-csi 3DO
+
+# 135 MB, MD5 57a0b9baa3532e1172b25d756536071a
+curl -L -o wallhack1.8k.zip https://zenodo.org/api/records/15147388/files/wallhack1.8k.zip/content
+unzip wallhack1.8k.zip
+seefi field-csi wallhack1.8k
 ```
 
 `field-rti` also prints the results of the old fixed threshold for comparison.
