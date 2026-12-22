@@ -348,7 +348,8 @@ fn antwerp_series(text: &str, nodes: usize) -> Result<Vec<Series>, CoreError> {
             .filter(|v| v.len() == nodes)
             .ok_or_else(|| bad("a line needs one value per node"))?;
         for (other, v) in values.iter().enumerate() {
-            now[node * nodes + other] = v.num().map_or(f32::NAN, |v| v as f32);
+            // Written without the minus sign. 0 stands for the node itself.
+            now[node * nodes + other] = v.num().map_or(f32::NAN, |v| -v as f32);
         }
         if node == nodes - 1 {
             cycles.push(std::mem::replace(&mut now, vec![f32::NAN; nodes * nodes]));
@@ -827,12 +828,12 @@ mod tests {
                     .iter()
                     .map(|(b, q)| {
                         if a == b {
-                            return "null".to_owned();
+                            return "0".to_owned();
                         }
                         let leg = |u: &Point, v: &Point| (u.0 - v.0).hypot(u.1 - v.1);
                         let excess = leg(p, &place) + leg(&place, q) - leg(p, q);
                         let loss = 8.0 * (-excess / 0.1).exp() as f32;
-                        format!("{:.0}", -60.0 - loss + 0.5 * normal.next())
+                        format!("{:.0}", 60.0 + loss + 0.5 * normal.next())
                     })
                     .collect();
                 let _ = writeln!(
