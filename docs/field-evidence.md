@@ -251,6 +251,49 @@ The plan was [published](https://github.com/pueo-labs/SeeFi/commit/bcd4e83) befo
 
 **Limits.** One pair of boards, one hall, one field, nothing moving. The fixed 0.70 m belongs to these boards and must be measured again for others. This is a replay and qualifies no hardware. The dataset has now been seen, so it cannot test a future method.
 
+## 7. Several people at once
+
+The image solver of section 1 places one person well. With two or three it draws ghosts, and its rings held the true position less often than stated. SeeFi now has a second method that places people instead of pixels ([source](../crates/seefi-core/src/people.rs)). This section is written in two steps: the plan first, the result after.
+
+**Data**
+
+| Dataset | People | Use |
+|---|---|---|
+| UWB dataset of section 1 | 1 to 3, standing | Design |
+| [University of Utah](https://github.com/mauriziobocca/MTT_dataSet), apartment, 33 radios (Bocca et al., IEEE Transactions on Mobile Computing, 2014) | 2, walking | Design |
+| University of Utah, office, 32 radios, 6 × 11 m | 2, 3 and 4, walking | **Test, not opened** |
+| [University of Antwerp](https://doi.org/10.5281/zenodo.3941249), office, 15 radios at 433 and 868 MHz (CC BY 4.0) | 1, standing at 15 places | **Test, not opened** |
+
+Only the surveyed positions, file names and format descriptions of the test data have been read.
+
+**Method, frozen before the test**
+
+1. The reading of a link is how much weaker it is than in the empty room, averaged over channels and both directions. Gains count as zero.
+2. A person costs a link `loss × exp(−extra path / width)`. The width is one of five values between 0.06 and 0.33 m, whichever fits the reading best.
+3. People are added one at a time on a 0.1 m grid, at least 0.5 m apart. After each one, all losses are fitted together and everyone is placed again.
+4. The number of people, up to five, is the one with the lowest Bayesian information criterion. Real links are taken to stray 2 dB from the model. Everyone must cost at least 1 dB and exceed the noise fivefold.
+5. The ring combines 0.4 m with 1.5 times the spread of the positions that explain the reading almost as well. It is meant to hold the true position 90% of the time.
+
+**Results on the design data (not a test).** These are single readings, and SeeFi was not told the number of people. In the apartment it counted right in 78% of readings, with a median error of 0.25 m and 95% of people in their ring. The image solver drew too many people in every reading there. On the UWB data the count was right in 77 to 99% of readings. The rings of three people held only 78 to 88% on those 16 links.
+
+**Scoring rule**
+
+1. Every reading is a single cycle, and SeeFi decides the number of people. Up to 200 readings per recording are used, evenly spread.
+2. People found are paired with true ones so that the total distance is smallest. The ring share counts the pairs. Missed and extra people are reported.
+3. The 95% interval of the ring share resamples whole groups: 20 parts of each walking recording, and the 15 places at Antwerp.
+4. **Goal for the ring, separately for 1, 2 and 3 people: at least 85% of true positions inside, and 90% not above the interval.** The result for 4 people is reported.
+5. **Goal for the empty office: at most 1 in 100 readings shows a person.** The first half of each empty recording teaches SeeFi the room, and the second half is tested.
+6. **Goal for usefulness, separately for 1, 2 and 3 people: a median ring of at most 1.0 m.**
+7. After opening the data, only errors in reading the file format may be fixed.
+
+If any goal is missed, SeeFi keeps calling its rings uncalibrated.
+
+**Known weaknesses of this test**
+
+- Antwerp has no recording of the empty room. The normal level of each link is its median over the other 14 places of the same session. One person is therefore tested in a different way than two and three.
+- The office was measured by the same group, with the same kind of radio, as the apartment used for design.
+- Signal values that are not below 0 dBm are taken as "not received", and a person without a valid position as "not in the room". Neither occurs in the design data.
+
 ## Reproduce
 
 The datasets are not copied into this repository. Fetch the exact versions used here, then run:
@@ -282,6 +325,22 @@ for f in data.zip mapping.csv outdoor_mapping.csv; do
 done
 unzip data.zip && cd ..
 seefi field-ranging bluetooth --files
+
+seefi field-people UWB-RTI-Experimental-Dataset --readings 200
+seefi field-people UWB-RTI-Experimental-Dataset --readings 200 --metric first-path
+
+git clone https://github.com/mauriziobocca/MTT_dataSet
+git -C MTT_dataSet checkout a12ccf6fcc4b64deaefe6a241292b6076a5ab682
+seefi field-people MTT_dataSet/apartment --readings 435
+seefi field-people MTT_dataSet/office_space --readings 200
+
+# 11 MB, MD5 of db_exports.zip 9c62d6f2f6b17ab639ed1f9e9c31fc0f
+mkdir antwerp && cd antwerp
+for f in db_exports.zip coordinates.zip; do
+  curl -L -o $f https://zenodo.org/api/records/3941249/files/$f/content
+  unzip $f
+done
+cd .. && seefi field-people antwerp --readings 200
 ```
 
 Sections 3 and 4 used earlier versions of the detector. To repeat them exactly, build commits `6d623c3` and `cdff492`. The current version prints the figures of section 5.

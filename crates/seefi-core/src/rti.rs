@@ -545,6 +545,12 @@ impl RtiSolver {
         op: &NoiseOperator,
         deltas: &[f32],
     ) -> Option<(f32, f32)> {
+        let spots = self.hotspots_with(op, deltas);
+        spots.first().map(|h| (h.x_m, h.y_m))
+    }
+
+    /// Hotspots in one complete reading, strongest first.
+    pub(crate) fn hotspots_with(&self, op: &NoiseOperator, deltas: &[f32]) -> Vec<RtiHotspot> {
         let rows = op.rows.chunks_exact(self.links.len());
         let field: Vec<f32> = rows
             .map(|row| {
@@ -556,8 +562,6 @@ impl RtiSolver {
             })
             .collect();
         self.extract_hotspots(&field, &self.posterior_std, op.alert_threshold)
-            .first()
-            .map(|h| (h.x_m, h.y_m))
     }
 
     fn solve(

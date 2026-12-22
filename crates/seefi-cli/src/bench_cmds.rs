@@ -22,6 +22,7 @@ use seefi_core::error::CoreError;
 use seefi_core::field_csi::{
     Block, DETECTORS, DetectorSet, Tallies, Tally, parse_3do, parse_blocks, split_in_half,
 };
+use seefi_core::field_people::{Dataset, PeopleTest, parse_positions_cm};
 use seefi_core::field_rti::{FieldConfig, FieldRti, parse_link_frames, parse_scenes};
 use seefi_core::fixture::generate_canonical_v1;
 use seefi_core::hackrf_bench::{measure_cw, measure_disconnect, measure_linearity};
@@ -1209,5 +1210,128 @@ fn field_csi_3do(root: &Path) -> CmdResult {
             print!("{}", tally.format());
         }
     }
+    Ok(())
+}
+
+/// Folders inside `dir`, sorted by name.
+fn folders(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let list = fs::read_dir(dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+    let mut out: Vec<PathBuf> = list
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    out.sort();
+    Ok(out)
+}
+
+fn read_uwb_people(root: &Path, suffix: &str) -> Result<Dataset, String> {
+    let places = root.join("data/localization");
+    let read = |p: PathBuf| parse_link_frames(&read_text(&p)?).map_err(text);
+    let empty = read(places.join(format!(
+        "common_calibration/calibration_{suffix}_packets.csv"
+    )))?;
+    let scenes = parse_scenes(&read_text(&root.join("metadata/target_positions.csv"))?);
+    let scenes = scenes
+        .map_err(text)?
+        .into_iter()
+        .map(|scene| {
+            let group = match scene.targets.len() {
+                1 => "one_target",
+                2 => "two_targets",
+                _ => "three_targets",
+            };
+            let folder = places.join(group).join(&scene.id);
+            let frames = read(folder.join(format!("measurement_{suffix}_packets.csv")))?;
+            Ok((scene, frames))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(Dataset::from_uwb(&empty, &scenes))
+}
+
+fn read_utah_people(root: &Path) -> Result<Dataset, String> {
+    let read = |p: PathBuf| {
+        let bytes = fs::read(&p);
+        bytes.map_err(|e| format!("failed to read {}: {e}", p.display()))
+    };
+    let nodes = read(root.join("RFsensorLocsMt.mat"))?;
+    let mut data = Dataset::default();
+    for folder in folders(root)? {
+        let name = folder.file_name().unwrap_or_default().to_string_lossy();
+        if name.starts_with("test_") {
+            data.add_utah(
+                &name,
+                &nodes,
+                &read(folder.join("rss_calibration.mat"))?,
+                &read(folder.join("rss_test.mat"))?,
+                &read(folder.join("targets_coordinates.mat"))?,
+            )
+            .map_err(|e| format!("{name}: {e}"))?;
+        }
+    }
+    Ok(data)
+}
+
+fn read_antwerp_people(root: &Path) -> Result<Dataset, String> {
+    let places = |name: &str| parse_positions_cm(&read_text(&root.join(name))?).map_err(text);
+    let nodes = places("node_locations.csv")?;
+    let positions = places("cone_locations.csv")?;
+    let folder = root.join("db_exports");
+    let list = fs::read_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    // Files are called 433_p1_10s_pos4-0.json. Everything before the position is one session.
+    let mut sessions: std::collections::BTreeMap<String, Vec<(usize, String)>> =
+        std::collections::BTreeMap::new();
+    for path in list.filter_map(|e| e.ok().map(|e| e.path())) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let parts = name
+            .strip_suffix("-0.json")
+            .and_then(|n| n.rsplit_once("_pos"))
+            .and_then(|(session, n)| Some((session.to_owned(), n.parse().ok()?)));
+        if let Some((session, position)) = parts {
+            let entry = sessions.entry(session).or_default();
+            entry.push((position, read_text(&path)?));
+        }
+    }
+    let mut data = Dataset::default();
+    for (session, mut files) in sessions {
+        files.sort_by_key(|f| f.0);
+        data.add_antwerp(&session, &nodes, &positions, &files)
+            .map_err(|e| format!("{session}: {e}"))?;
+    }
+    Ok(data)
+}
+
+/// Test the people finder on a published dataset with several people.
+pub fn cmd_field_people(args: &[String]) -> CmdResult {
+    let root = positionals(args)
+        .first()
+        .map(PathBuf::from)
+        .ok_or_else(|| "missing dataset directory".to_owned())?;
+    let suffix = match parse_flag_value(args, "--metric").unwrap_or("rss") {
+        "rss" => "rsl",
+        "first-path" => "fsl",
+        other => return Err(format!("invalid --metric '{other}' (rss or first-path)")),
+    };
+    let test = PeopleTest {
+        average: flag(args, "--average")?.unwrap_or(1),
+        readings: flag(args, "--readings")?.unwrap_or(100),
+    };
+    let mut data = if root.join("RFsensorLocsMt.mat").is_file() {
+        read_utah_people(&root)?
+    } else if root.join("node_locations.csv").is_file() {
+        read_antwerp_people(&root)?
+    } else {
+        read_uwb_people(&root, suffix)?
+    };
+    if let Some(start) = parse_flag_value(args, "--only") {
+        data.recordings.retain(|r| r.name.starts_with(start));
+    }
+    println!("SEEFI PEOPLE FINDER ON PUBLISHED MEASUREMENTS (source=REPLAY, recorded by others)");
+    println!(
+        "  {} recordings, up to {} readings each, {} cycle(s) per reading",
+        data.recordings.len(),
+        test.readings,
+        test.average
+    );
+    print!("{}", data.run(test).map_err(text)?.format_text());
     Ok(())
 }

@@ -223,6 +223,8 @@ fn print_help() {
     println!("                 [--hold-ms N] [--cursor-mhz F] [--width W] [--height H]");
     println!("                                          Render a short animated PNG of a replay");
     println!("  field-rti <DATASET_DIR> [--metric rss|first-path] [--average <N>]");
+    println!("  field-people <DATASET_DIR> [--metric rss|first-path] [--average <N>]");
+    println!("                 [--readings <N>] [--only <NAME_START>]");
     println!("  field-csi <DATASET_DIR>");
     println!(
         "                                          Test on published recordings of real people"
@@ -2229,6 +2231,7 @@ fn main() -> ExitCode {
         Some("plan-layout") => exit_with("error", bench_cmds::cmd_plan_layout(&args[1..])),
         Some("watch-motion") => exit_with("error", bench_cmds::cmd_watch_motion(&args[1..])),
         Some("field-csi") => exit_with("error", bench_cmds::cmd_field_csi(&args[1..])),
+        Some("field-people") => exit_with("error", bench_cmds::cmd_field_people(&args[1..])),
         Some("field-ranging") => exit_with("error", bench_cmds::cmd_field_ranging(&args[1..])),
         Some("field-rti") => exit_with("error", bench_cmds::cmd_field_rti(&args[1..])),
         Some("kraken-fix") => exit_with("error", bench_cmds::cmd_kraken_fix(&args[1..])),
