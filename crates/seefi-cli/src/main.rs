@@ -184,6 +184,8 @@ fn print_help() {
     println!("BENCH QUALIFICATION (owned hardware; see docs/bench-*.md):");
     println!("  live-csi ... --record-out <FILE.seefi-csi> --label <LABEL> [--max-seconds <N>]");
     println!("                                          Also record an amplitude-only CSI session");
+    println!("  plan-layout [--room <JSON>] [--compare <JSON>] [--noise-db <DB>] [--suggest]");
+    println!("                                          Predict what a sensor layout can see");
     println!("  watch-motion --source-file <PATH|-> [--max-seconds <N>]");
     println!(
         "                                          Report motion on a CSI link, no calibration (experimental)"
@@ -2222,6 +2224,7 @@ fn main() -> ExitCode {
         Some("rti-soak") => exit_with("error", bench_cmds::cmd_rti_soak(&args[1..])),
         Some("rti-accuracy") => exit_with("error", bench_cmds::cmd_rti_accuracy(&args[1..])),
         Some("array-phase") => exit_with("error", bench_cmds::cmd_array_phase(&args[1..])),
+        Some("plan-layout") => exit_with("error", bench_cmds::cmd_plan_layout(&args[1..])),
         Some("watch-motion") => exit_with("error", bench_cmds::cmd_watch_motion(&args[1..])),
         Some("field-csi") => exit_with("error", bench_cmds::cmd_field_csi(&args[1..])),
         Some("field-rti") => exit_with("error", bench_cmds::cmd_field_rti(&args[1..])),

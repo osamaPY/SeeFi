@@ -28,6 +28,7 @@ use seefi_core::hackrf_bench::{measure_cw, measure_disconnect, measure_linearity
 use seefi_core::kraken_doa::{
     KrakenBearing, format_kraken_row, parse_kraken_row, triangulate_kraken,
 };
+use seefi_core::layout::{FOUND_M, LayoutPlan, plan_layout, suggest_node};
 use seefi_core::live_csi::{CsiStreamLimits, LiveCsiStreamSummary, stream_esp_csi};
 use seefi_core::motion::{DETECTOR_ID, MotionMonitor};
 use seefi_core::provenance::SourceKind;
@@ -394,6 +395,52 @@ pub fn solver_for(args: &[String]) -> Result<RtiSolver, String> {
     .map_err(text)
 }
 
+/// `plan-layout [--room <JSON>] [--compare <JSON>] [--noise-db <DB>] [--suggest]`
+pub fn cmd_plan_layout(args: &[String]) -> CmdResult {
+    // One second of whole-dB ESP32 reports, averaged as live operation does.
+    let noise_db = flag(args, "--noise-db")?.unwrap_or(0.5);
+    let solver = solver_for(args)?;
+    let plan = plan_layout(solver.room, &solver.nodes, noise_db).map_err(text)?;
+    println!("SEEFI LAYOUT PLAN (source=SYNTHETIC: a prediction, not a measurement)");
+    println!("  one standing person, {noise_db} dB of noise per link");
+    println!(
+        "  # found within {FOUND_M} m in 9 of 10 readings   + in at least half   . blind   N node"
+    );
+    print_plan("this layout", &plan);
+    if let Some(path) = parse_flag_value(args, "--compare") {
+        let other = parse_room_topology_json(&read_text(Path::new(path))?).map_err(text)?;
+        let other = plan_layout(other.room, &other.nodes, noise_db).map_err(text)?;
+        print_plan(path, &other);
+        print_change(&plan, &other);
+    }
+    if args.iter().any(|a| a == "--suggest") {
+        let (node, better) = suggest_node(&plan, noise_db).map_err(text)?;
+        let at = format!(
+            "with one more node at x={:.2} m, y={:.2} m",
+            node.x_m, node.y_m
+        );
+        print_plan(&at, &better);
+        print_change(&plan, &better);
+    }
+    println!("\nReal rooms are usually worse than this. A blind spot never means nobody is there.");
+    Ok(())
+}
+
+fn print_plan(name: &str, plan: &LayoutPlan) {
+    let [clear, partial, blind] = plan.shares().map(|s| 100.0 * s);
+    println!("\n{name}: {} nodes", plan.nodes.len());
+    print!("{}", plan.map());
+    println!("  clear {clear:.0}% of the room, partly covered {partial:.0}%, blind {blind:.0}%");
+}
+
+fn print_change(from: &LayoutPlan, to: &LayoutPlan) {
+    println!(
+        "  a person anywhere in the room is found in {:.0}% of readings, against {:.0}% before",
+        100.0 * to.mean_found(),
+        100.0 * from.mean_found()
+    );
+}
+
 /// Feed every packet of a mesh log to `push` and return the number of malformed lines.
 fn for_each_packet(
     mut reader: impl BufRead,
@@ -723,6 +770,15 @@ pub fn cmd_field_rti(args: &[String]) -> CmdResult {
         }
         println!("\n{name}");
         print!("{}", field.report(results).map_err(text)?.format_text());
+        if noise_aware {
+            let predicted = scenes
+                .iter()
+                .map(|s| field.run(s, &field.predict(s, 200)))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(text)?;
+            println!("\npredicted for the same scenes by the layout planner (SYNTHETIC)");
+            print!("{}", field.report(predicted).map_err(text)?.format_text());
+        }
     }
     Ok(())
 }

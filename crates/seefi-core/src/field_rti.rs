@@ -9,6 +9,7 @@
 use std::fmt::Write as _;
 
 use crate::error::CoreError;
+use crate::layout::{Normal, person_loss};
 use crate::provenance::SourceKind;
 use crate::rti::{RtiHotspot, RtiNode, RtiRoomGeometry, RtiSolver};
 
@@ -197,6 +198,38 @@ impl FieldRti {
                 .reconstruct_masked(SourceKind::Replay, &observed)?
         };
         Ok(recon.hotspots)
+    }
+
+    /// Readings that the layout planner's model of a person predicts for one scene.
+    ///
+    /// How a real link strays from the model depends on where people stand, so it stays the same
+    /// within one averaged reading.
+    #[must_use]
+    pub fn predict(&self, scene: &Scene, images: usize) -> LinkFrames {
+        let mut normal = Normal(0xF1E1_D000);
+        let half = SIDE_M / 2.0;
+        let mut frames = Vec::with_capacity(images * self.cfg.average);
+        for _ in 0..images {
+            let level: Vec<f32> = self
+                .columns
+                .iter()
+                .zip(&self.baseline)
+                .map(|(&li, base)| {
+                    let link = self.solver.links[li];
+                    let (a, b) = (&self.solver.nodes[link.a], &self.solver.nodes[link.b]);
+                    scene.targets.iter().fold(*base, |level, &(x, y)| {
+                        let person = (x as f32 - half, y as f32 - half);
+                        let (loss, spread) = person_loss(a, b, person);
+                        level - loss - spread * normal.next()
+                    })
+                })
+                .collect();
+            for _ in 0..self.cfg.average {
+                let noise = level.iter().zip(&self.std_db);
+                frames.push(noise.map(|(l, s)| l + s * normal.next()).collect());
+            }
+        }
+        frames
     }
 
     /// Locate the people in one scene and compare with the survey.
