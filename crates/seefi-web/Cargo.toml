@@ -1,0 +1,26 @@
+[package]
+name = "seefi-web"
+description = "SeeFi in a browser: opens recordings in one offline HTML file"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+seefi-core = { path = "../seefi-core" }
+
+# The workspace forbids unsafe code. Exporting a function to JavaScript needs one `unsafe`
+# attribute, `no_mangle`, so this crate denies unsafe code and allows it for its exports only.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

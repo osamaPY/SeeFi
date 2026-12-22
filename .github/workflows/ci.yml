@@ -18,6 +18,10 @@ jobs:
     name: Linux release floor
     uses: ./.github/workflows/linux-floor.yml
 
+  browser:
+    name: Browser viewer
+    uses: ./.github/workflows/browser.yml
+
   rust-zero-dep:
     name: Pure Rust Zero-Dep Gate (${{ matrix.label }})
     strategy:
