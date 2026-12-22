@@ -146,19 +146,17 @@ Implements [Foundations #15](foundations/15-multi-sensor-rf-fusion-kalman-tracki
 
 ---
 
-## 8. Pure-CPU Interactive Latency (`seefi-ui --bench`, v0.4.0 Reverse-Z `1/z`)
+## 8. Pure-CPU Interactive Latency (`seefi-ui --bench`)
 
-Measured via `seefi-ui --bench` (`--release`, Windows x64, 100% pure single-threaded CPU `softbuffer`, zero GPU shaders):
+Measured with `v0.10.0` on Windows x64 and a Ryzen 9 5950X with 16 cores, about 20% busy with other work. SeeFi draws on the CPU with up to 8 threads. The figures are the highest median and the highest 95th percentile of four runs, 60 frames each. 60 frames per second needs `16.7 ms`. Laptops have not been measured.
 
-> These numbers predate `v0.6.0`, which draws with up to 8 threads. In six alternating runs on a busy Ryzen 9 5950X, median frame time fell to 34% of the old value for terrain, 42% for RTI and 63–65% for the other modes. The table will be measured again on an idle machine ([issue `#13`](https://github.com/pueo-labs/SeeFi/issues/13)).
-
-| Mode | Still Artifact | Interactive `1280 × 760` (`p50` / `p99`) | Hardware Needed for Live Mode |
+| Mode | Still Artifact | `1280 × 760` (`p50` / `p95`) | Hardware Needed for Live Mode |
 |---|---|---:|---|
-| 3D Terrain | [assets/terrain-3d.png](assets/terrain-3d.png) | `45.7 ms` / `50.1 ms` (`22 FPS`) | `$0` laptop Wi-Fi (`--live-wifi`), 1 SDR (`hackrf_sweep`), or replay |
-| 3D RTI Through-Wall | [assets/rti-through-wall-3d.png](assets/rti-through-wall-3d.png) | `37.9 ms` / `39.9 ms` (`26 FPS`) | 8–12 ESP32 perimeter mesh nodes (`--live-rti`) |
-| 3D Emitter Localization | [assets/emitters-3d.png](assets/emitters-3d.png) | **`20.7 ms` / `23.8 ms` (`48 FPS`)** | 4 FTM/RTT anchors + 5-el KrakenSDR UCA / TDOA receivers |
-| 3D Fresnel EM Wavefield | [assets/fresnel-wavefield-3d.png](assets/fresnel-wavefield-3d.png) | **`21.4 ms` / `23.5 ms` (`47 FPS`)** | Any TX–RX Wi-Fi link geometry |
-| 3D Wi-Fi Holography | [assets/holography-3d.png](assets/holography-3d.png) | **`22.3 ms` / `24.4 ms` (`45 FPS`)** | Shared-LO dual-RX SDR + mm-tracked 2D scan gantry |
-| 3D Passive Bistatic Radar | [assets/passive-radar-3d.png](assets/passive-radar-3d.png) | **`20.8 ms` / `22.4 ms` (`48 FPS`)** | Shared-LO dual-RX SDR (USRP B210 / BladeRF 2.0 / KrakenSDR) |
+| 3D Terrain | [assets/terrain-3d.png](assets/terrain-3d.png) | `13.1 ms` / `13.6 ms` | `$0` laptop Wi-Fi (`--live-wifi`), 1 SDR (`hackrf_sweep`), or replay |
+| 3D RTI Through-Wall | [assets/rti-through-wall-3d.png](assets/rti-through-wall-3d.png) | `9.7 ms` / `10.3 ms` | 8–12 ESP32 perimeter mesh nodes (`--live-rti`) |
+| 3D Emitter Localization | [assets/emitters-3d.png](assets/emitters-3d.png) | `7.3 ms` / `8.2 ms` | 4 FTM/RTT anchors + 5-el KrakenSDR UCA / TDOA receivers |
+| 3D Fresnel EM Wavefield | [assets/fresnel-wavefield-3d.png](assets/fresnel-wavefield-3d.png) | `8.1 ms` / `8.9 ms` | Any TX–RX Wi-Fi link geometry |
+| 3D Wi-Fi Holography | [assets/holography-3d.png](assets/holography-3d.png) | `9.5 ms` / `10.3 ms` | Shared-LO dual-RX SDR + mm-tracked 2D scan gantry |
+| 3D Passive Bistatic Radar | [assets/passive-radar-3d.png](assets/passive-radar-3d.png) | `9.3 ms` / `10.3 ms` | Shared-LO dual-RX SDR (USRP B210 / BladeRF 2.0 / KrakenSDR) |
 
 See also: [Foundations #14 (Pure-CPU 3D & Reverse-Z)](foundations/14-zero-dep-software-3d-and-scientific-rendering.md) · [Foundations #15 (Kalman & RF-SLAM)](foundations/15-multi-sensor-rf-fusion-kalman-tracking-and-slam.md) · [Foundations #16 (Passive Radar & Cyclostationary)](foundations/16-cyclostationary-spectrum-sensing-and-rf-fingerprinting.md) · [Visual Verification (2D)](visual-verification.md) · [Legal & Responsible Use](legal-and-responsible-use.md) · [Engineering Roadmap](roadmap.md).

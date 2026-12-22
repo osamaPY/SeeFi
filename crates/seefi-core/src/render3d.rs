@@ -13,7 +13,7 @@ use core::ops::{Add, Sub};
 use std::sync::OnceLock;
 
 use crate::font::measure_text;
-use crate::palette::{PaletteKind, PaletteLut, Rgb8, tokens};
+use crate::palette::{PaletteKind, PaletteLut, Rgb8, nearest_u8, tokens};
 use crate::provenance::SourceKind;
 use crate::render::FrameBuffer;
 
@@ -352,7 +352,7 @@ impl Band<'_> {
         let inv = 1.0 - a;
         if let Some(px) = self.rgb.get_mut(pix * 3..pix * 3 + 3) {
             for (d, s) in px.iter_mut().zip([c.r, c.g, c.b]) {
-                *d = (f32::from(*d) * inv + f32::from(s) * a).round() as u8;
+                *d = nearest_u8(f32::from(*d) * inv + f32::from(s) * a);
             }
         }
     }
@@ -1861,9 +1861,9 @@ fn clip_line_2d(
 #[inline]
 pub(crate) fn scale_rgb(c: Rgb8, factor: f32) -> Rgb8 {
     Rgb8::new(
-        (f32::from(c.r) * factor).clamp(0.0, 255.0).round() as u8,
-        (f32::from(c.g) * factor).clamp(0.0, 255.0).round() as u8,
-        (f32::from(c.b) * factor).clamp(0.0, 255.0).round() as u8,
+        nearest_u8((f32::from(c.r) * factor).clamp(0.0, 255.0)),
+        nearest_u8((f32::from(c.g) * factor).clamp(0.0, 255.0)),
+        nearest_u8((f32::from(c.b) * factor).clamp(0.0, 255.0)),
     )
 }
 

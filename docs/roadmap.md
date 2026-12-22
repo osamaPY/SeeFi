@@ -137,6 +137,9 @@ Every wave below stays **100% pure Rust, `0` external crates in `seefi-core`/`se
 - `field-ranging` turns published Bluetooth Channel Sounding tones into distances with an uncertainty. In a test planned in public, the median error was 0.2 m in sight and 0.6 m obstructed. The uncertainty goal was missed by 0.2 points when obstructed ([evidence](field-evidence.md)).
 - The position solver no longer caps its stated uncertainty at 1.45 m.
 
+### Wave 37 — 3D at 60 frames per second (`v0.10.0`, `Done`; [issue `#13`](https://github.com/pueo-labs/SeeFi/issues/13))
+- Drawing text and blending pixels takes less time, and the images are identical to before. At 1280 × 760, the 95th percentile frame time is 8–14 ms in every 3D mode on a Ryzen 9 5950X (16 cores, about 20% busy with other work). 60 frames per second needs 16.7 ms. Slower laptops have not been measured.
+
 ---
 
 ## 5. What would make SeeFi ten times better
@@ -151,7 +154,7 @@ SeeFi shows radio that people cannot see, and says plainly how far the picture c
 | **4** | **Run in a browser with nothing to install** | Done in Wave 35 for recordings. |
 | **5** | **Open the recordings people already have** | Done in Wave 32 for `rtl_power` and SigMF. |
 | **6** | **Bluetooth Channel Sounding ranging** | Done in Wave 36 on published recordings. Real boards are still untested. |
-| **7** | **Smooth 3D on ordinary laptops** | Much faster since Wave 31. Not yet confirmed at 60 frames per second on an idle machine. |
+| **7** | **Smooth 3D on ordinary laptops** | Done on a 16-core desktop in Wave 37. Laptops have not been measured. |
 
 Each theme has an issue with acceptance criteria in the [issue tracker](https://github.com/pueo-labs/SeeFi/issues).
 

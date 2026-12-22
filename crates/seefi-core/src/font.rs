@@ -5,7 +5,7 @@
 //! capsule coverage with smooth subpixel anti-aliasing—zero external font crates,
 //! `#![forbid(unsafe_code)]`, and bit-exact determinism across Linux, macOS, and Windows.
 
-use crate::palette::Rgb8;
+use crate::palette::{Rgb8, nearest_u8};
 
 /// Normalized line segment `((x0, y0), (x1, y1))` inside `[0.0, 1.0] x [0.0, 1.0]`.
 type Seg = (f32, f32, f32, f32);
@@ -49,6 +49,8 @@ pub fn draw_text_aa(
     let max_d_sq = max_d * max_d;
     let inv_2aa = 1.0 / (2.0 * aa_edge);
     let mut cx = x;
+    // Squared distance from each pixel of a glyph's box to its nearest stroke.
+    let mut nearest: Vec<f32> = Vec::new();
 
     for ch in text.chars() {
         let segs = glyph_segments(ch);
@@ -59,30 +61,44 @@ pub fn draw_text_aa(
             let x1 = ((cx + glyph_w).ceil() as i32 + pad).min(fb_w as i32 - 1);
             let y1 = ((y + height_px).ceil() as i32 + pad).min(fb_h as i32 - 1);
 
-            for py in y0..=y1 {
-                let pfy = (py as f32) + 0.5;
-                for px in x0..=x1 {
-                    let pfx = (px as f32) + 0.5;
-                    let mut min_d_sq = max_d_sq;
-                    for &(ax, ay, bx, by) in segs {
+            let across = (x1 - x0 + 1).max(0) as usize;
+            let down = (y1 - y0 + 1).max(0) as usize;
+            nearest.clear();
+            nearest.resize(across * down, max_d_sq);
+            // A stroke only matters near itself, so visit just the pixels it can reach.
+            for &(ax, ay, bx, by) in segs {
+                let (ax, ay) = (cx + ax * glyph_w, y + ay * height_px);
+                let (bx, by) = (cx + bx * glyph_w, y + by * height_px);
+                let reach = max_d + 1.0;
+                let from_x = ((ax.min(bx) - reach) as i32).max(x0);
+                let to_x = ((ax.max(bx) + reach) as i32).min(x1);
+                let from_y = ((ay.min(by) - reach) as i32).max(y0);
+                let to_y = ((ay.max(by) + reach) as i32).min(y1);
+                for py in from_y..=to_y {
+                    let row = (py - y0) as usize * across;
+                    for px in from_x..=to_x {
                         let d_sq = dist_sq_point_to_segment(
-                            pfx,
-                            pfy,
-                            cx + ax * glyph_w,
-                            y + ay * height_px,
-                            cx + bx * glyph_w,
-                            y + by * height_px,
+                            (px as f32) + 0.5,
+                            (py as f32) + 0.5,
+                            ax,
+                            ay,
+                            bx,
+                            by,
                         );
-                        if d_sq < min_d_sq {
-                            min_d_sq = d_sq;
+                        let slot = &mut nearest[row + (px - x0) as usize];
+                        if d_sq < *slot {
+                            *slot = d_sq;
                         }
                     }
-                    if min_d_sq < max_d_sq {
-                        let cov = ((max_d - min_d_sq.sqrt()) * inv_2aa).clamp(0.0, 1.0);
-                        let a = cov * alpha;
-                        if a > 0.004 {
-                            blend_px(rgb, fb_w, px, py, color, a);
-                        }
+                }
+            }
+            for (i, &d_sq) in nearest.iter().enumerate() {
+                if d_sq < max_d_sq {
+                    let cov = ((max_d - d_sq.sqrt()) * inv_2aa).clamp(0.0, 1.0);
+                    let a = cov * alpha;
+                    if a > 0.004 {
+                        let (px, py) = (x0 + (i % across) as i32, y0 + (i / across) as i32);
+                        blend_px(rgb, fb_w, px, py, color, a);
                     }
                 }
             }
@@ -120,9 +136,9 @@ fn blend_px(rgb: &mut [u8], fb_w: u32, x: i32, y: i32, c: Rgb8, alpha: f32) {
     let idx = ((y as usize) * (fb_w as usize) + (x as usize)) * 3;
     if idx + 2 < rgb.len() {
         let inv = 1.0 - alpha;
-        rgb[idx] = (f32::from(rgb[idx]) * inv + f32::from(c.r) * alpha).round() as u8;
-        rgb[idx + 1] = (f32::from(rgb[idx + 1]) * inv + f32::from(c.g) * alpha).round() as u8;
-        rgb[idx + 2] = (f32::from(rgb[idx + 2]) * inv + f32::from(c.b) * alpha).round() as u8;
+        rgb[idx] = nearest_u8(f32::from(rgb[idx]) * inv + f32::from(c.r) * alpha);
+        rgb[idx + 1] = nearest_u8(f32::from(rgb[idx + 1]) * inv + f32::from(c.g) * alpha);
+        rgb[idx + 2] = nearest_u8(f32::from(rgb[idx + 2]) * inv + f32::from(c.b) * alpha);
     }
 }
 

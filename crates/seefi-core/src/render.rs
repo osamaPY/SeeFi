@@ -19,7 +19,7 @@ use std::time::Instant;
 use crate::csi::MotionVerdict;
 use crate::error::CoreError;
 use crate::font::{dist_sq_point_to_segment, draw_text_aa, measure_text};
-use crate::palette::{PaletteKind, PaletteLut, Rgb8, tokens};
+use crate::palette::{PaletteKind, PaletteLut, Rgb8, nearest_u8, tokens};
 use crate::provenance::{DetectorMode, SourceKind};
 use crate::spectrum::{BinSample, SpectrumTimeline, SweepRow, TimelineEntry};
 use crate::summary::WindowSummary;
@@ -205,11 +205,9 @@ impl FrameBuffer {
         let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 3;
         if idx + 2 < self.rgb.len() {
             let inv = 1.0 - a;
-            self.rgb[idx] = (f32::from(self.rgb[idx]) * inv + f32::from(c.r) * a).round() as u8;
-            self.rgb[idx + 1] =
-                (f32::from(self.rgb[idx + 1]) * inv + f32::from(c.g) * a).round() as u8;
-            self.rgb[idx + 2] =
-                (f32::from(self.rgb[idx + 2]) * inv + f32::from(c.b) * a).round() as u8;
+            self.rgb[idx] = nearest_u8(f32::from(self.rgb[idx]) * inv + f32::from(c.r) * a);
+            self.rgb[idx + 1] = nearest_u8(f32::from(self.rgb[idx + 1]) * inv + f32::from(c.g) * a);
+            self.rgb[idx + 2] = nearest_u8(f32::from(self.rgb[idx + 2]) * inv + f32::from(c.b) * a);
         }
     }
 
