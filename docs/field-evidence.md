@@ -62,6 +62,26 @@ A quiet result never means that a room is empty: in 8 of 9 blocks each detector 
 
 **Limits.** Nine blocks per class, one person, and a frame rate below what the detectors were designed for. The recordings hold amplitudes rounded down to whole numbers.
 
+## 3. A new motion detector: plan for a sealed test
+
+The results above led to a fifth detector, `b5-lag-covariance` ([source](../crates/seefi-core/src/motion.rs)). **This section was written and published before the test data was opened.** Results will be added below it, whatever they are.
+
+**Detector, now frozen.** Divide each frame by its own strength, average into 50 ms steps, and look at 4 s windows every 0.5 s. The score is the covariance between readings 50 ms apart minus the covariance between readings 100 ms apart, summed over all subcarriers. The threshold is the median quiet score plus 8 robust standard deviations (1.4826 × the median absolute deviation). A window with readings in fewer than 60% of its steps is unavailable.
+
+**Design data.** It was designed on the recordings of section 2, so its score there is not a test. With the same split it alarmed in 9 of 9 moving blocks and 2 of 9 empty ones. It was in alarm for 67.8% of all moving time, and unavailable for another 30.7% because some recordings lose too many frames.
+
+**Test data.** [3DO](https://doi.org/10.5281/zenodo.10925351) by Strohmayer and Kampel (2024): one person walking, sitting or lying behind a wall, and an empty room, on three days at about 100 frames per second. Only its description and its authors' loading code were read when this plan was written.
+
+**Scoring rule**
+
+1. Truth comes from the recording's name: `b` empty, `w` walking, `s` sitting, `l` lying.
+2. Primary analysis: calibrate every detector on `b1` of a day, then score all other recordings of that day.
+3. Secondary analysis: calibrate on `b1` of day one only, then score the same recordings on all three days.
+4. The measure is the share of windows in alarm. Unavailable windows count as not in alarm and are also listed.
+5. The four older detectors are scored with their own 100 Hz guard and with it lowered to 10 Hz.
+6. **Goal: in the primary analysis, `b5-lag-covariance` is in alarm for at least 80% of walking time and at most 5% of empty time.**
+7. After opening the data, only errors in reading the file format may be fixed. The detector and this rule stay as they are.
+
 ## Reproduce
 
 The datasets are not copied into this repository. Fetch the exact versions used here, then run:

@@ -18,7 +18,9 @@ use seefi_core::csi_detectors::BaselineKind;
 use seefi_core::csi_fixture::generate_synthetic_csi_bank;
 use seefi_core::csi_frame::CsiSession;
 use seefi_core::error::CoreError;
-use seefi_core::field_csi::{Block, Tallies, format_tallies, parse_blocks, score_room};
+use seefi_core::field_csi::{
+    Block, DETECTORS, DetectorSet, Tallies, Tally, parse_3do, parse_blocks,
+};
 use seefi_core::field_rti::{FieldConfig, FieldRti, parse_link_frames, parse_scenes};
 use seefi_core::fixture::generate_canonical_v1;
 use seefi_core::hackrf_bench::{measure_cw, measure_disconnect, measure_linearity};
@@ -681,12 +683,23 @@ const CSI_ROOMS: [(&[&str], &[&str]); 3] = [
     (&["test/s14_room2", "test/s15_room2", "test/s16_room2"], &[]),
 ];
 
-/// `field-csi <DATASET_DIR>`
+/// `field-csi <DATASET_DIR>`: the ESP32-S3 presence recordings, or 3DO if the folder has `d1`.
 pub fn cmd_field_csi(args: &[String]) -> CmdResult {
     let root = positionals(args)
         .first()
-        .map(|p| Path::new(p).join("data/presence"))
+        .map(PathBuf::from)
         .ok_or_else(|| "missing dataset directory".to_owned())?;
+    println!("SEEFI CSI DETECTORS ON PUBLISHED RECORDINGS (source=REPLAY, recorded by others)");
+    if root.join("d1").is_dir() {
+        field_csi_3do(&root)?;
+    } else {
+        field_csi_presence(&root.join("data/presence"))?;
+    }
+    println!("\nNo change detected never means the room is empty.");
+    Ok(())
+}
+
+fn field_csi_presence(root: &Path) -> CmdResult {
     let load = |names: &[&str], corridor: bool| -> Result<Vec<Block>, String> {
         let mut blocks = Vec::new();
         for name in names {
@@ -695,25 +708,75 @@ pub fn cmd_field_csi(args: &[String]) -> CmdResult {
         }
         Ok(blocks)
     };
-    println!("SEEFI CSI DETECTORS ON PUBLISHED RECORDINGS (source=REPLAY, recorded by others)");
-    let guards = [
-        ("SeeFi's own 100 Hz guard", None),
-        (
-            "guard lowered to 10 Hz for this 20 Hz recording",
-            Some((10.0, 500.0)),
-        ),
-    ];
-    for (name, guard) in guards {
-        let mut tallies = Tallies::default();
-        for (sessions, corridor) in CSI_ROOMS {
-            let (first, later) = sessions.split_at(sessions.len() / 2);
-            let mut holdout = load(later, false)?;
-            holdout.extend(load(corridor, true)?);
-            score_room(&load(first, false)?, &holdout, guard, &mut tallies).map_err(text)?;
+    let (mut own, mut lowered) = (Tallies::default(), Tallies::default());
+    for (sessions, corridor) in CSI_ROOMS {
+        let (first, later) = sessions.split_at(sessions.len() / 2);
+        let set = DetectorSet::calibrate(&load(first, false)?).map_err(text)?;
+        let set_lowered = set.clone().with_guard(10.0, 500.0);
+        for block in load(later, false)?.iter().chain(&load(corridor, true)?) {
+            own.add(block.truth, set.score(block));
+            lowered.add(block.truth, set_lowered.score(block));
         }
-        println!("\n{name}");
-        print!("{}", format_tallies(&tallies));
     }
-    println!("\nNo change detected never means the room is empty.");
+    println!("b5-lag-covariance was designed on these recordings, so this is not a test of it.");
+    println!("\nSeeFi's own 100 Hz guard (b5 has its own rule)");
+    print!("{}", own.format());
+    println!("\nguard of b1-b4 lowered to 10 Hz for this 20 Hz recording");
+    print!("{}", lowered.format());
+    Ok(())
+}
+
+/// Score 3DO by the rule published before the dataset was opened (docs/field-evidence.md).
+fn field_csi_3do(root: &Path) -> CmdResult {
+    const PER_DAY: [&str; 17] = [
+        "b2", "b3", "w1", "w2", "w3", "w4", "w5", "s1", "s2", "s3", "s4", "s5", "l1", "l2", "l3",
+        "l4", "l5",
+    ];
+    let load = |day: &str, name: &str| -> Result<Block, String> {
+        let csv = read_text(&root.join(day).join(name).join("csiposreg.csv"))?;
+        parse_3do(name, &csv).map_err(|e| format!("{day}: {e}"))
+    };
+    let calibrate = |day: &str| -> Result<[DetectorSet; 2], String> {
+        let own = DetectorSet::calibrate(&[load(day, "b1")?]).map_err(text)?;
+        Ok([own.clone(), own.with_guard(10.0, 500.0)])
+    };
+    let day_one = calibrate("d1")?;
+    // Same-day calibration, then day-one calibration; each with both guards.
+    let mut tallies = [[Tallies::default(); 2]; 2];
+    println!("\nTime in alarm per recording, calibrated on b1 of the same day, own guards (%)");
+    println!("  RECORDING      b1      b2      b3      b4      b5");
+    for day in ["d1", "d2", "d3"] {
+        let same_day = calibrate(day)?;
+        for name in PER_DAY {
+            if !root.join(day).join(name).is_dir() {
+                println!("  {day}/{name}    not in the dataset");
+                continue;
+            }
+            let block = load(day, name)?;
+            for (sets, by_guard) in [&same_day, &day_one].into_iter().zip(&mut tallies) {
+                for (i, (set, tally)) in sets.iter().zip(by_guard).enumerate() {
+                    let scores: [Tally; DETECTORS] = set.score(&block);
+                    tally.add(block.truth, scores);
+                    if i == 0 && std::ptr::eq(sets, &same_day) {
+                        let row: String = scores
+                            .iter()
+                            .map(|t| format!("{:>8.1}", t.alarm_percent()))
+                            .collect();
+                        println!("  {day}/{name}  {row}");
+                    }
+                }
+            }
+        }
+    }
+    let titles = ["same day (primary)", "day one only (secondary)"];
+    for (title, by_guard) in titles.into_iter().zip(&tallies) {
+        for (guard, tally) in ["own guards", "guard of b1-b4 lowered to 10 Hz"]
+            .into_iter()
+            .zip(by_guard)
+        {
+            println!("\nCalibrated on {title}, {guard}");
+            print!("{}", tally.format());
+        }
+    }
     Ok(())
 }

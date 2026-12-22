@@ -31,6 +31,7 @@ pub mod kraken_doa;
 pub mod live_csi;
 pub mod live_hackrf;
 pub mod localize;
+pub mod motion;
 pub mod palette;
 pub mod provenance;
 pub mod radar;

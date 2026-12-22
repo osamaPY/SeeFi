@@ -1,21 +1,26 @@
-//! Test of the four frozen CSI motion detectors on recordings published by others.
+//! Test of the CSI motion detectors on recordings published by others.
 //!
-//! Reads the ESP32-S3 presence recordings of AndrewDemsDS (2026, MIT license,
+//! **ESP32-S3 presence recordings** of AndrewDemsDS (2026, MIT license,
 //! <https://github.com/AndrewDemsDS/esp32-wifi-csi-presence>): three rooms, one person, labelled
 //! blocks of an empty room, a still person and a moving person, plus empty-room takes with
-//! someone walking in the corridor outside.
+//! someone walking in the corridor outside. Frames arrive at 20 Hz. The `b5-lag-covariance`
+//! detector was designed on these recordings, so its results here are not a test of it.
 //!
-//! Detectors are calibrated on the empty blocks of the first half of a room's sessions and then
-//! scored on the later ones without retuning. The frames arrive at 20 Hz. SeeFi's own 100 Hz
-//! requirement therefore makes every window unavailable, so the report also shows what happens
-//! when that guard is lowered. Such results describe this dataset and qualify nothing.
+//! **3DO** by Strohmayer and Kampel (2024, <https://doi.org/10.5281/zenodo.10925351>): one person
+//! walking, sitting or lying behind a wall, and an empty room, on three days at about 100 Hz.
+//! The scoring rule was fixed and published before SeeFi's authors opened this dataset.
+//!
+//! Results describe these datasets and qualify nothing.
 
 use std::fmt::Write as _;
 
 use crate::csi::MotionVerdict;
-use crate::csi_detectors::{BaselineKind, calibrate_and_freeze, score_session};
+use crate::csi_detectors::{
+    BaselineKind, FrozenBaseline, WindowVerdict, calibrate_and_freeze, score_session,
+};
 use crate::csi_frame::{CsiFrame, CsiSession, CsiSessionLabel};
 use crate::error::CoreError;
+use crate::motion::{self, MotionDetector};
 use crate::provenance::SourceKind;
 use crate::units::{MonotonicNs, TimestampPair, TimestampProvenance};
 
@@ -33,10 +38,21 @@ pub enum Truth {
     Moving,
     /// Nobody in the room, someone walking in the corridor.
     Corridor,
+    /// One person sitting (3DO).
+    Sitting,
+    /// One person lying (3DO).
+    Lying,
 }
 
 impl Truth {
-    const ALL: [Self; 4] = [Self::Empty, Self::Corridor, Self::Still, Self::Moving];
+    const ALL: [Self; 6] = [
+        Self::Empty,
+        Self::Corridor,
+        Self::Still,
+        Self::Sitting,
+        Self::Lying,
+        Self::Moving,
+    ];
 
     const fn name(self) -> &'static str {
         match self {
@@ -44,6 +60,8 @@ impl Truth {
             Self::Still => "still person",
             Self::Moving => "moving person",
             Self::Corridor => "corridor traffic",
+            Self::Sitting => "sitting person",
+            Self::Lying => "lying person",
         }
     }
 }
@@ -70,19 +88,10 @@ pub fn parse_blocks(name: &str, text: &str, corridor: bool) -> Result<Vec<Block>
             .filter(|c| c.len() == 67 && c[0] >= 0 && (0..=2).contains(&c[2]))
             .ok_or_else(|| CoreError::Format(format!("{name}: expected 67 integer columns")))?;
         let t_ms = cols[0] as u64;
-        let frame = CsiFrame::try_new(
-            TimestampPair {
-                monotonic: MonotonicNs::from_ms(t_ms),
-                wall_utc: None,
-                provenance: TimestampProvenance::DeviceClock,
-            },
-            // Only magnitudes were published; the detectors use nothing else.
+        // Only magnitudes were published; the detectors use nothing else.
+        let frame = frame_at(
+            MonotonicNs::from_ms(t_ms),
             cols[3..].iter().map(|&a| (a as f32, 0.0)).collect(),
-            None,
-            None,
-            0,
-            20,
-            None,
         )?;
         let label = cols[2] as u32;
         match runs.last_mut().filter(|(l, _)| *l == label) {
@@ -110,22 +119,163 @@ pub fn parse_blocks(name: &str, text: &str, corridor: bool) -> Result<Vec<Block>
         if !frames.is_empty() {
             blocks.push(Block {
                 truth,
-                session: CsiSession {
-                    session_id: format!("{name}#{i}"),
-                    day_index: 0,
-                    source: SourceKind::Replay,
-                    label: if truth == Truth::Moving {
-                        CsiSessionLabel::FixtureMotionRadial
-                    } else {
-                        CsiSessionLabel::QuietEmpty
-                    },
-                    motion_onset_ms: None,
-                    frames,
-                },
+                session: session(format!("{name}#{i}"), truth, frames),
             });
         }
     }
     Ok(blocks)
+}
+
+fn frame_at(monotonic: MonotonicNs, carriers: Vec<(f32, f32)>) -> Result<CsiFrame, CoreError> {
+    let timestamp = TimestampPair {
+        monotonic,
+        wall_utc: None,
+        provenance: TimestampProvenance::DeviceClock,
+    };
+    CsiFrame::try_new(timestamp, carriers, None, None, 0, 20, None)
+}
+
+fn session(session_id: String, truth: Truth, frames: Vec<CsiFrame>) -> CsiSession {
+    CsiSession {
+        session_id,
+        day_index: 0,
+        source: SourceKind::Replay,
+        label: if truth == Truth::Moving {
+            CsiSessionLabel::FixtureMotionRadial
+        } else {
+            CsiSessionLabel::QuietEmpty
+        },
+        motion_onset_ms: None,
+        frames,
+    }
+}
+
+/// Truth of a 3DO recording from its name: `b` empty, `w` walking, `s` sitting, `l` lying.
+fn truth_of_3do(name: &str) -> Option<Truth> {
+    match name.as_bytes().first()? {
+        b'b' => Some(Truth::Empty),
+        b'w' => Some(Truth::Moving),
+        b's' => Some(Truth::Sitting),
+        b'l' => Some(Truth::Lying),
+        _ => None,
+    }
+}
+
+/// Parse one 3DO `csiposreg.csv`.
+///
+/// Uses the `data` column, `[I,R,I,R,...]` per subcarrier, and keeps the 52 subcarriers of the
+/// legacy training field that the dataset's authors use. Time comes from `local_timestamp` in
+/// microseconds, a 32-bit counter that wraps. Without that column, frames are 10 ms apart.
+pub fn parse_3do(name: &str, text: &str) -> Result<Block, CoreError> {
+    let bad = |what: &str| CoreError::Format(format!("{name}: {what}"));
+    let truth = truth_of_3do(name).ok_or_else(|| bad("unknown kind of recording"))?;
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let header = split_csv(lines.next().ok_or_else(|| bad("empty file"))?);
+    let column = |wanted: &str| header.iter().position(|h| h.trim() == wanted);
+    let data = column("data").ok_or_else(|| bad("no data column"))?;
+    let clock = column("local_timestamp");
+
+    let mut frames = Vec::new();
+    let (mut elapsed_us, mut previous) = (0u64, None::<u32>);
+    for (i, line) in lines.enumerate() {
+        let cols = split_csv(line);
+        let row = |what: &str| bad(&format!("row {}: {what}", i + 1));
+        match clock {
+            Some(c) => {
+                let now: u32 = cols
+                    .get(c)
+                    .and_then(|v| v.trim().parse().ok())
+                    .ok_or_else(|| row("bad local_timestamp"))?;
+                elapsed_us += u64::from(now.wrapping_sub(previous.unwrap_or(now)));
+                previous = Some(now);
+            }
+            None => elapsed_us = i as u64 * 10_000,
+        }
+        let samples: Vec<f32> = cols
+            .get(data)
+            .ok_or_else(|| row("no data"))?
+            .trim_matches(['[', ']'])
+            .split(',')
+            .map(|v| v.trim().parse::<i8>().map(f32::from))
+            .collect::<Result<_, _>>()
+            .map_err(|_| row("data is not a list of small integers"))?;
+        let carriers = (6..32)
+            .chain(33..59)
+            .map(|k| Some((*samples.get(2 * k)?, *samples.get(2 * k - 1)?)))
+            .collect::<Option<_>>()
+            .ok_or_else(|| row("too few subcarriers"))?;
+        frames.push(frame_at(MonotonicNs::new(elapsed_us * 1_000), carriers)?);
+    }
+    if frames.is_empty() {
+        return Err(bad("no frames"));
+    }
+    Ok(Block {
+        truth,
+        session: session(name.to_owned(), truth, frames),
+    })
+}
+
+/// Split one CSV line. Commas inside double quotes do not separate columns.
+fn split_csv(line: &str) -> Vec<&str> {
+    let mut quoted = false;
+    line.trim()
+        .split(|c| {
+            quoted ^= c == '"';
+            c == ',' && !quoted
+        })
+        .map(|v| v.trim_matches('"'))
+        .collect()
+}
+
+/// The detectors under test: the four of [`BaselineKind::ALL`], then the motion detector.
+pub const DETECTORS: usize = 5;
+
+/// All detectors, calibrated on the same quiet recordings.
+#[derive(Debug, Clone)]
+pub struct DetectorSet {
+    baselines: Vec<FrozenBaseline>,
+    motion: MotionDetector,
+}
+
+impl DetectorSet {
+    /// Calibrate on the empty blocks among `calibration`.
+    pub fn calibrate(calibration: &[Block]) -> Result<Self, CoreError> {
+        let quiet: Vec<&CsiSession> = calibration
+            .iter()
+            .filter(|b| b.truth == Truth::Empty)
+            .map(|b| &b.session)
+            .collect();
+        let frames: Vec<&[CsiFrame]> = quiet.iter().map(|s| s.frames.as_slice()).collect();
+        Ok(Self {
+            baselines: BaselineKind::ALL
+                .into_iter()
+                .map(|kind| calibrate_and_freeze(kind, &quiet))
+                .collect::<Result<_, _>>()?,
+            motion: MotionDetector::calibrate(&frames)?,
+        })
+    }
+
+    /// Replace the packet-rate floor (Hz) and gap limit (ms) of the first four detectors.
+    /// The motion detector keeps its own rule.
+    #[must_use]
+    pub fn with_guard(mut self, rate_hz: f64, gap_ms: f64) -> Self {
+        for b in &mut self.baselines {
+            b.min_packet_rate_hz = rate_hz;
+            b.max_gap_ms = gap_ms;
+        }
+        self
+    }
+
+    /// Score one block. Returns one tally per detector.
+    #[must_use]
+    pub fn score(&self, block: &Block) -> [Tally; DETECTORS] {
+        let mut out = [Tally::default(); DETECTORS];
+        for (tally, frozen) in out.iter_mut().zip(&self.baselines) {
+            *tally = Tally::of(&score_session(frozen, &block.session));
+        }
+        out[DETECTORS - 1] = Tally::of(&self.motion.score(&block.session.frames));
+        out
+    }
 }
 
 /// How one detector behaved during one kind of block.
@@ -143,72 +293,75 @@ pub struct Tally {
     pub unavailable: usize,
 }
 
-/// One detector's behavior, in the order of [`BaselineKind::ALL`].
-pub type Tallies = [[Tally; 4]; 4];
-
-/// Calibrate on the empty blocks of `calibration` and score every block of `holdout`.
-///
-/// `guard` replaces the packet-rate floor (Hz) and gap limit (ms); `None` keeps SeeFi's own.
-pub fn score_room(
-    calibration: &[Block],
-    holdout: &[Block],
-    guard: Option<(f64, f64)>,
-    tallies: &mut Tallies,
-) -> Result<(), CoreError> {
-    let quiet: Vec<&CsiSession> = calibration
-        .iter()
-        .filter(|b| b.truth == Truth::Empty)
-        .map(|b| &b.session)
-        .collect();
-    for (kind, rows) in BaselineKind::ALL.into_iter().zip(tallies) {
-        let mut frozen = calibrate_and_freeze(kind, &quiet)?;
-        if let Some((rate_hz, gap_ms)) = guard {
-            frozen.min_packet_rate_hz = rate_hz;
-            frozen.max_gap_ms = gap_ms;
+impl Tally {
+    fn of(verdicts: &[WindowVerdict]) -> Self {
+        let alarms = verdicts
+            .iter()
+            .filter(|v| matches!(v.verdict, MotionVerdict::ChangeDetected { .. }))
+            .count();
+        Self {
+            blocks: 1,
+            alarmed_blocks: usize::from(alarms > 0),
+            windows: verdicts.len(),
+            alarms,
+            unavailable: verdicts
+                .iter()
+                .filter(|v| v.verdict.is_unavailable())
+                .count(),
         }
-        for (truth, tally) in Truth::ALL.into_iter().zip(rows) {
-            for block in holdout.iter().filter(|b| b.truth == truth) {
-                let verdicts = score_session(&frozen, &block.session);
-                let alarms = verdicts
-                    .iter()
-                    .filter(|v| matches!(v.verdict, MotionVerdict::ChangeDetected { .. }))
-                    .count();
-                tally.blocks += 1;
-                tally.alarmed_blocks += usize::from(alarms > 0);
-                tally.windows += verdicts.len();
-                tally.alarms += alarms;
-                tally.unavailable += verdicts
-                    .iter()
-                    .filter(|v| v.verdict.is_unavailable())
-                    .count();
+    }
+
+    fn add(&mut self, other: Self) {
+        self.blocks += other.blocks;
+        self.alarmed_blocks += other.alarmed_blocks;
+        self.windows += other.windows;
+        self.alarms += other.alarms;
+        self.unavailable += other.unavailable;
+    }
+
+    /// Percentage of all windows in alarm. Unavailable windows count as not in alarm.
+    #[must_use]
+    pub fn alarm_percent(&self) -> f64 {
+        100.0 * self.alarms as f64 / self.windows.max(1) as f64
+    }
+}
+
+/// Results per detector and kind of block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Tallies([[Tally; Truth::ALL.len()]; DETECTORS]);
+
+impl Tallies {
+    /// Add the scores of one block.
+    pub fn add(&mut self, truth: Truth, scores: [Tally; DETECTORS]) {
+        for (rows, score) in self.0.iter_mut().zip(scores) {
+            for (_, tally) in Truth::ALL.iter().zip(rows).filter(|(t, _)| **t == truth) {
+                tally.add(score);
             }
         }
     }
-    Ok(())
-}
 
-/// Format the tallies as text.
-#[must_use]
-pub fn format_tallies(tallies: &Tallies) -> String {
-    let mut s = String::from(
-        "  DETECTOR          TRUTH             BLOCKS WITH ALARM   TIME IN ALARM   UNAVAILABLE\n",
-    );
-    for (kind, rows) in BaselineKind::ALL.iter().zip(tallies) {
-        for (truth, t) in Truth::ALL.iter().zip(rows).filter(|(_, t)| t.blocks > 0) {
-            let share = |n: usize| 100.0 * n as f64 / t.windows.max(1) as f64;
-            let _ = writeln!(
-                s,
-                "  {:<16}  {:<16}  {:>8}/{:<8}  {:>12.1}%  {:>11.1}%",
-                kind.id(),
-                truth.name(),
-                t.alarmed_blocks,
-                t.blocks,
-                share(t.alarms),
-                share(t.unavailable)
-            );
+    /// Format as a text table.
+    #[must_use]
+    pub fn format(&self) -> String {
+        let mut s = String::from(
+            "  DETECTOR           TRUTH             BLOCKS WITH ALARM   TIME IN ALARM   UNAVAILABLE\n",
+        );
+        let ids = BaselineKind::ALL.iter().map(|k| k.id());
+        for (id, rows) in ids.chain([motion::DETECTOR_ID]).zip(&self.0) {
+            for (truth, t) in Truth::ALL.iter().zip(rows).filter(|(_, t)| t.blocks > 0) {
+                let _ = writeln!(
+                    s,
+                    "  {id:<17}  {:<16}  {:>8}/{:<8}  {:>12.1}%  {:>11.1}%",
+                    truth.name(),
+                    t.alarmed_blocks,
+                    t.blocks,
+                    t.alarm_percent(),
+                    100.0 * t.unavailable as f64 / t.windows.max(1) as f64
+                );
+            }
         }
+        s
     }
-    s
 }
 
 #[cfg(test)]
@@ -254,17 +407,58 @@ mod tests {
     fn low_rate_recordings_stay_unavailable_unless_the_guard_is_lowered() {
         let cal = parse_blocks("cal", &recording(&[0]), false).unwrap();
         let test = parse_blocks("test", &recording(&[0, 2]), false).unwrap();
-        let mut guarded = Tallies::default();
-        score_room(&cal, &test, None, &mut guarded).unwrap();
-        let b1 = guarded[0];
+        let own = DetectorSet::calibrate(&cal).unwrap();
+        let tally = |set: &DetectorSet| {
+            let mut t = Tallies::default();
+            test.iter().for_each(|b| t.add(b.truth, set.score(b)));
+            t
+        };
+        let (empty, moving) = (0, Truth::ALL.len() - 1);
+        let guarded = tally(&own);
         assert!(
-            b1.iter()
+            guarded.0[0]
+                .iter()
                 .all(|t| t.unavailable == t.windows && t.alarms == 0)
         );
-        let mut lowered = Tallies::default();
-        score_room(&cal, &test, Some((10.0, 500.0)), &mut lowered).unwrap();
-        assert_eq!(lowered[0][0].alarmed_blocks, 0);
-        assert_eq!((lowered[0][3].alarmed_blocks, lowered[0][3].blocks), (1, 1));
-        assert!(format_tallies(&lowered).contains("moving person"));
+        let lowered = tally(&own.with_guard(10.0, 500.0));
+        assert_eq!(lowered.0[0][empty].alarmed_blocks, 0);
+        let b1 = lowered.0[0][moving];
+        assert_eq!((b1.alarmed_blocks, b1.blocks), (1, 1));
+        // The motion detector accepts 20 Hz under its own rule.
+        assert_eq!(guarded.0[4], lowered.0[4]);
+        assert_eq!(guarded.0[4][empty].alarms, 0);
+        assert!(guarded.0[4][moving].alarm_percent() > 99.0);
+        assert!(lowered.format().contains("moving person"));
+    }
+
+    #[test]
+    fn three_do_rows_give_amplitudes_and_a_clock_that_survives_wrapping() {
+        let data = |v: i32| {
+            let list: Vec<String> = (0..128).map(|i| (i % 7 + v).to_string()).collect();
+            format!("\"[{}]\"", list.join(", "))
+        };
+        let near_wrap = u32::MAX - 4_999;
+        let text = format!(
+            "type,local_timestamp,data,class\nCSI,{near_wrap},{},1\nCSI,5000,{},1\n",
+            data(0),
+            data(1)
+        );
+        let block = parse_3do("w1", &text).unwrap();
+        assert_eq!(block.truth, Truth::Moving);
+        let frames = &block.session.frames;
+        assert_eq!(frames[0].subcarriers().len(), 52);
+        // Subcarrier 6: real part at index 12, imaginary part at index 11.
+        assert_eq!(frames[0].subcarriers()[0], (5.0, 4.0));
+        assert_eq!(frames[1].timestamp.monotonic.as_ns(), 10_000_000);
+        let no_clock = text.replace("local_timestamp", "other");
+        let block = parse_3do("b1", &no_clock).unwrap();
+        assert_eq!(block.truth, Truth::Empty);
+        assert_eq!(
+            block.session.frames[1].timestamp.monotonic.as_ns(),
+            10_000_000
+        );
+        assert!(parse_3do("x1", &text).is_err());
+        assert!(parse_3do("w1", "data\n\"[1,2]\"\n").is_err());
+        assert!(parse_3do("w1", "class\n1\n").is_err());
     }
 }
