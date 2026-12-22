@@ -22,7 +22,7 @@ const FORBIDDEN_CAPTURE_EXTS: &[&str] = &[
     "seefi-csi",
 ];
 
-const ZERO_DEP_CRATES: &[&str] = &["seefi-core", "seefi-cli"];
+const ZERO_DEP_CRATES: &[&str] = &["seefi-core", "seefi-cli", "seefi-web"];
 const UI_MAX_TRANSITIVE_CRATES: usize = 120;
 
 /// Run all repository integrity, privacy, workflow, and zero-dependency Cargo gates.

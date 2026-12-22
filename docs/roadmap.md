@@ -129,6 +129,10 @@ Every wave below stays **100% pure Rust, `0` external crates in `seefi-core`/`se
 - `plan-layout` maps where a person could be found, compares layouts and suggests the best place for one more node ([guide](planning-a-layout.md)).
 - The prediction was compared with real measurements. It is close on average and unreliable for a single position ([evidence](field-evidence.md)).
 
+### Wave 35 — SeeFi in a browser (`v0.9.0`, `Done`; [issue `#10`](https://github.com/pueo-labs/SeeFi/issues/10))
+- One offline page opens `rtl_power`, `hackrf_sweep`, SigMF and SeeFi recordings on a computer or a phone ([guide](browser-viewer.md)). It draws the reference image byte for byte as the desktop does, and CI checks that.
+- The 3D landscape no longer labels a hop or a gap before the moment it happens, and frequency labels no longer overlap on narrow images. Both fixes reach the desktop too.
+
 ---
 
 ## 5. What would make SeeFi ten times better
@@ -140,7 +144,7 @@ SeeFi shows radio that people cannot see, and says plainly how far the picture c
 | **1** | **Detect real motion reliably** | `watch-motion` looks good on the data it was designed on. It still has to pass a test on unseen data. |
 | **2** | **Uncertainty that holds on real data** | The ring fails when several people are present. |
 | **3** | **Say what a setup can see before anyone buys it** | Done in Wave 34 with `plan-layout`. It needs checking against more real rooms. |
-| **4** | **Run in a browser with nothing to install** | The core has no dependencies, so most people could try it in seconds. |
+| **4** | **Run in a browser with nothing to install** | Done in Wave 35 for recordings. |
 | **5** | **Open the recordings people already have** | Done in Wave 32 for `rtl_power` and SigMF. |
 | **6** | **Bluetooth Channel Sounding ranging** | New phones and boards measure distance directly, and open recordings exist. |
 | **7** | **Smooth 3D on ordinary laptops** | Much faster since Wave 31. Not yet confirmed at 60 frames per second on an idle machine. |

@@ -1,6 +1,6 @@
 # Opening recordings from other tools
 
-SeeFi can open recordings you already have. Each command writes a `.seefi-meta.json` file that `seefi-ui`, `seefi render` and `seefi summarize` can read.
+SeeFi can open recordings you already have. To look at one without installing anything, use the [browser page](browser-viewer.md). For the desktop app, each command writes a `.seefi-meta.json` file that `seefi-ui`, `seefi render` and `seefi summarize` can read.
 
 | You have | Command |
 |---|---|

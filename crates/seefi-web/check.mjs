@@ -1,0 +1,42 @@
+// Runs the finished page's program without a browser: node check.mjs <page.html>
+// Checks that it needs nothing from outside, draws the reference image exactly, and opens files.
+import { readFileSync } from "node:fs";
+import assert from "node:assert/strict";
+
+const page = readFileSync(process.argv[2], "utf8");
+const REFERENCE = "e1ded22363751f46";
+
+// Nothing in the page may fetch, and the browser is told to refuse it as well.
+assert.match(page, /Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline';/);
+const own = page.replace(/<script id="program"[^>]*>[^<]*<\/script>/, "");
+assert.notEqual(own, page);
+for (const word of ["http:", "https:", "fetch(", "XMLHttpRequest", "WebSocket", "sendBeacon", "import(", " src=", "<link"])
+  assert.ok(!own.includes(word), `the page contains ${word}`);
+
+const program = Buffer.from(page.match(/<script id="program"[^>]*>([^<]*)</)[1], "base64");
+const module = await WebAssembly.compile(program);
+assert.deepEqual(WebAssembly.Module.imports(module), [], "the program must not import anything");
+const core = (await WebAssembly.instantiate(module, {})).exports;
+const text = () => new TextDecoder().decode(new Uint8Array(core.memory.buffer, core.seefi_text(), core.seefi_text_len()));
+
+assert.equal(core.seefi_reference_digest(), 1, text());
+assert.equal(text().slice(0, 16), REFERENCE, "the image differs from the desktop's");
+
+const open = files => {
+  for (const [name, body] of files) {
+    const n = new TextEncoder().encode(name), b = new TextEncoder().encode(body);
+    const at = core.seefi_input(n.length + b.length);
+    new Uint8Array(core.memory.buffer, at, n.length + b.length).set([...n, ...b]);
+    assert.equal(core.seefi_add_file(n.length), 1);
+  }
+  return core.seefi_open();
+};
+assert.equal(core.seefi_draw(0, 800, 600, 0), 0, "nothing is open yet");
+assert.equal(core.seefi_example(), 1);
+for (const view of [0, 1]) for (const [w, h] of [[360, 640], [1280, 720]]) assert.equal(core.seefi_draw(view, w, h, 0), 1, text());
+const row = s => `2026-01-01, 12:00:0${s}, 100000000, 100500000, 100000.00, 20, -30, -31, -32, -33, -34\n`;
+assert.equal(open([["scan.csv", row(0) + row(5)]]), 1, text());
+assert.match(text(), /REPLAY/);
+assert.equal(open([["photo.jpg", "not a scan"]]), 0);
+assert.equal(core.seefi_draw(0, 800, 600, 0), 1, "a failed open must keep the old recording");
+console.log(`PASS: the browser viewer draws the desktop's reference image (${REFERENCE}) and imports nothing`);

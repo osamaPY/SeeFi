@@ -1,0 +1,38 @@
+name: Browser viewer
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    name: Browser viewer (one offline page)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Add the WebAssembly target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Build the page
+        run: |
+          cargo build --release --locked --target wasm32-unknown-unknown -p seefi-web --lib
+          mkdir -p dist
+          cargo run --release --locked -p seefi-web --bin bundle-web -- \
+            target/wasm32-unknown-unknown/release/seefi_web.wasm dist/seefi-viewer.html
+
+      - name: Check that it matches the desktop image and needs no network
+        run: node crates/seefi-web/check.mjs dist/seefi-viewer.html
+
+      - name: Write SHA-256 checksum
+        run: cd dist && sha256sum seefi-viewer.html > seefi-viewer.html.sha256
+
+      - name: Upload the page
+        uses: actions/upload-artifact@v7
+        with:
+          name: seefi-viewer
+          path: dist/*

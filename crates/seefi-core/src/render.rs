@@ -48,6 +48,32 @@ impl Default for ScaleBounds {
     }
 }
 
+impl ScaleBounds {
+    /// Bounds that show the noise floor and the strongest signal of these sweeps. Unchanged when
+    /// they hold too few levels to tell. The result is not locked.
+    #[must_use]
+    pub fn fitted_to(self, sweeps: &[&SweepRow]) -> Self {
+        let mut vals = Vec::new();
+        let step_row = (sweeps.len() / 24).max(1);
+        for row in sweeps.iter().step_by(step_row) {
+            let bins = row.bins();
+            let step_b = (bins.len() / 128).max(1);
+            vals.extend(bins.iter().step_by(step_b).filter_map(|b| b.as_finite_db()));
+        }
+        vals.sort_by(f32::total_cmp);
+        let (Some(peak), true) = (vals.last(), vals.len() >= 8) else {
+            return self;
+        };
+        let min_db = ((vals[vals.len() / 4] - 10.0) / 5.0).floor() * 5.0;
+        let max_db = (((peak + 6.0) / 5.0).ceil() * 5.0).max(min_db + 35.0);
+        Self {
+            min_db,
+            max_db,
+            locked: false,
+        }
+    }
+}
+
 /// Optional separate text-only Track 2 CSI status strip (`None` by default on Track 1).
 ///
 /// Enforces `docs/visual-direction.md`: never overlays silhouettes, outlines, or room maps
@@ -634,7 +660,7 @@ pub fn render_instrument(
 
     let mut config = config;
     if !config.scale.locked && !sweeps.is_empty() {
-        config.scale = auto_scale_from_sweeps(&sweeps, config.scale);
+        config.scale = config.scale.fitted_to(&sweeps);
     }
 
     let t_start_ns = min_t_ns.unwrap_or(0);
@@ -1429,7 +1455,9 @@ pub fn render_instrument(
         }
 
         let digits = mhz_decimals(span as f64 / major_x_divs as f64, 1);
-        for step in 0..=major_x_divs {
+        // Both ends first; a label between them is left out if it would touch another.
+        let mut taken: Vec<(f32, f32)> = Vec::new();
+        for step in [0, major_x_divs].into_iter().chain(1..major_x_divs) {
             let frac = (step as f64) / (major_x_divs as f64);
             let fx = plot_x + (frac * ((plot_w - 1) as f64)).round() as i32;
             let mhz = ((lo as f64) + frac * (span as f64)) / 1_000_000.0;
@@ -1442,6 +1470,13 @@ pub fn render_instrument(
             let lo_x = plot_x as f32;
             let hi_x = ((plot_x + plot_w) as f32 - tw).max(lo_x);
             let lx = ((fx as f32) - tw * 0.5).clamp(lo_x, hi_x);
+            if taken
+                .iter()
+                .any(|(a, b)| lx < b + 6.0 && lx + tw + 6.0 > *a)
+            {
+                continue;
+            }
+            taken.push((lx, lx + tw));
             fb.draw_text_aa(
                 lx,
                 (footer_y + 11) as f32,
@@ -2362,36 +2397,6 @@ fn encode_zlib_fixed_huffman(raw: &[u8]) -> Vec<u8> {
     let adler = adler32(raw);
     out.extend_from_slice(&adler.to_be_bytes());
     out
-}
-
-fn auto_scale_from_sweeps(sweeps: &[&SweepRow], fallback: ScaleBounds) -> ScaleBounds {
-    let mut vals = Vec::new();
-    let step_row = (sweeps.len() / 24).max(1);
-    let mut peak = f32::NEG_INFINITY;
-    for row in sweeps.iter().step_by(step_row) {
-        let bins = row.bins();
-        let step_b = (bins.len() / 128).max(1);
-        for &b in bins.iter().step_by(step_b) {
-            if let Some(v) = b.as_finite_db() {
-                vals.push(v);
-                if v > peak {
-                    peak = v;
-                }
-            }
-        }
-    }
-    if vals.len() < 8 || !peak.is_finite() {
-        return fallback;
-    }
-    vals.sort_by(f32::total_cmp);
-    let p25 = vals[vals.len() / 4];
-    let min_db = ((p25 - 10.0) / 5.0).floor() * 5.0;
-    let max_db = (((peak + 6.0) / 5.0).ceil() * 5.0).max(min_db + 35.0);
-    ScaleBounds {
-        min_db,
-        max_db,
-        locked: false,
-    }
 }
 
 fn adler32(data: &[u8]) -> u32 {

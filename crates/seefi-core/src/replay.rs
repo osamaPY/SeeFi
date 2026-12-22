@@ -82,7 +82,53 @@ pub fn write_paired_replay(
 /// Read and integrity-verify a paired `.seefi-meta.json` + `.seefi-bin` replay capture.
 pub fn read_paired_replay(meta_path: &Path) -> Result<SpectrumTimeline, CoreError> {
     let meta_text = fs::read_to_string(meta_path).map_err(|e| CoreError::Io(e.to_string()))?;
-    let source_str = extract_json_string(&meta_text, "source")
+    let meta = parse_replay_meta(&meta_text)?;
+    let parent = meta_path.parent().unwrap_or_else(|| Path::new("."));
+    let bin_bytes =
+        fs::read(parent.join(&meta.data_file)).map_err(|e| CoreError::Io(e.to_string()))?;
+    meta.decode(&bin_bytes)
+}
+
+/// Like [`read_paired_replay`], for contents already in memory. Also returns the name of the data
+/// file that the description asks for.
+pub fn decode_paired_replay(
+    meta_text: &str,
+    bin_bytes: &[u8],
+) -> Result<(String, SpectrumTimeline), CoreError> {
+    let meta = parse_replay_meta(meta_text)?;
+    let timeline = meta.decode(bin_bytes)?;
+    Ok((meta.data_file, timeline))
+}
+
+/// Contents of a `.seefi-meta.json` file.
+struct ReplayMeta {
+    source: SourceKind,
+    data_file: String,
+    data_sha256: String,
+    calibration: CalibrationState,
+    quarantined: u64,
+}
+
+impl ReplayMeta {
+    fn decode(&self, bin_bytes: &[u8]) -> Result<SpectrumTimeline, CoreError> {
+        let actual = sha256_hex(bin_bytes);
+        if actual != self.data_sha256 {
+            return Err(CoreError::IntegrityMismatch {
+                expected: self.data_sha256.clone(),
+                actual,
+            });
+        }
+        decode_timeline_bin(
+            bin_bytes,
+            self.source,
+            self.calibration.clone(),
+            self.quarantined,
+        )
+    }
+}
+
+fn parse_replay_meta(meta_text: &str) -> Result<ReplayMeta, CoreError> {
+    let source_str = extract_json_string(meta_text, "source")
         .ok_or_else(|| CoreError::Format("missing 'source' in .seefi-meta.json".to_owned()))?;
     let source = match source_str.as_str() {
         "SYNTHETIC" => SourceKind::Synthetic,
@@ -95,23 +141,23 @@ pub fn read_paired_replay(meta_path: &Path) -> Result<SpectrumTimeline, CoreErro
         }
     };
 
-    let data_file = extract_json_string(&meta_text, "data_file")
+    let data_file = extract_json_string(meta_text, "data_file")
         .ok_or_else(|| CoreError::Format("missing 'data_file' in .seefi-meta.json".to_owned()))?;
-    let expected_sha = extract_json_string(&meta_text, "data_sha256")
+    let expected_sha = extract_json_string(meta_text, "data_sha256")
         .ok_or_else(|| CoreError::Format("missing 'data_sha256' in .seefi-meta.json".to_owned()))?;
 
-    let cal_kind = extract_json_string(&meta_text, "calibration_state").ok_or_else(|| {
+    let cal_kind = extract_json_string(meta_text, "calibration_state").ok_or_else(|| {
         CoreError::Format("missing 'calibration_state' in .seefi-meta.json".to_owned())
     })?;
     let calibration = match cal_kind.as_str() {
         "Uncalibrated" => CalibrationState::Uncalibrated,
         "Calibrated" => {
-            let cal_id = extract_json_string(&meta_text, "calibration_id").ok_or_else(|| {
+            let cal_id = extract_json_string(meta_text, "calibration_id").ok_or_else(|| {
                 CoreError::Format("missing 'calibration_id' for Calibrated state".to_owned())
             })?;
-            let cal_low = extract_json_u64(&meta_text, "calibration_low_hz")
+            let cal_low = extract_json_u64(meta_text, "calibration_low_hz")
                 .ok_or_else(|| CoreError::Format("missing 'calibration_low_hz'".to_owned()))?;
-            let cal_high = extract_json_u64(&meta_text, "calibration_high_hz")
+            let cal_high = extract_json_u64(meta_text, "calibration_high_hz")
                 .ok_or_else(|| CoreError::Format("missing 'calibration_high_hz'".to_owned()))?;
             CalibrationState::Calibrated {
                 id: CalibrationId::try_new(cal_id)?,
@@ -125,7 +171,7 @@ pub fn read_paired_replay(meta_path: &Path) -> Result<SpectrumTimeline, CoreErro
         }
     };
 
-    let quarantined = extract_json_u64(&meta_text, "quarantined_non_monotonic").unwrap_or(0);
+    let quarantined = extract_json_u64(meta_text, "quarantined_non_monotonic").unwrap_or(0);
 
     // Guard against path traversal: data_file must be a single relative filename in meta_path's dir.
     let mut comps = Path::new(&data_file).components();
@@ -136,19 +182,13 @@ pub fn read_paired_replay(meta_path: &Path) -> Result<SpectrumTimeline, CoreErro
             "invalid data_file '{data_file}': must be a plain filename without directory traversal"
         )));
     }
-    let parent = meta_path.parent().unwrap_or_else(|| Path::new("."));
-    let bin_path = parent.join(&data_file);
-    let bin_bytes = fs::read(&bin_path).map_err(|e| CoreError::Io(e.to_string()))?;
-
-    let actual_sha = sha256_hex(&bin_bytes);
-    if actual_sha != expected_sha {
-        return Err(CoreError::IntegrityMismatch {
-            expected: expected_sha,
-            actual: actual_sha,
-        });
-    }
-
-    decode_timeline_bin(&bin_bytes, source, calibration, quarantined)
+    Ok(ReplayMeta {
+        source,
+        data_file,
+        data_sha256: expected_sha,
+        calibration,
+        quarantined,
+    })
 }
 
 /// Encode a `SpectrumTimeline` into the compact versioned `.seefi-bin` byte format.

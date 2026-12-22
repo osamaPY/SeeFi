@@ -121,32 +121,7 @@ pub fn render_terrain_3d_with(
 
     let mut config = config;
     if !config.scale.locked && !sweeps.is_empty() {
-        let mut vals = Vec::new();
-        let mut peak = f32::NEG_INFINITY;
-        let row_step = (sweeps.len() / 24).max(1);
-        for row in sweeps.iter().step_by(row_step) {
-            let bins = row.bins();
-            let b_step = (bins.len() / 128).max(1);
-            for &b in bins.iter().step_by(b_step) {
-                if let Some(v) = b.as_finite_db() {
-                    vals.push(v);
-                    if v > peak {
-                        peak = v;
-                    }
-                }
-            }
-        }
-        if vals.len() >= 8 && peak.is_finite() {
-            vals.sort_by(f32::total_cmp);
-            let p25 = vals[vals.len() / 4];
-            let min_db = ((p25 - 10.0) / 5.0).floor() * 5.0;
-            let max_db = (((peak + 6.0) / 5.0).ceil() * 5.0).max(min_db + 35.0);
-            config.scale = ScaleBounds {
-                min_db,
-                max_db,
-                locked: false,
-            };
-        }
+        config.scale = config.scale.fitted_to(&sweeps);
     }
 
     let t_start_ns = min_t_ns.unwrap_or(0);
@@ -628,8 +603,11 @@ pub fn render_terrain_3d_with(
             );
         }
 
+        // The summary covers the whole recording. Label only what has happened by now.
+        let now_ms = config.freeze_at_ms.unwrap_or(u64::MAX);
+
         // Detected frequency hop callout
-        if let Some(hop) = summary.hops.first() {
+        if let Some(hop) = summary.hops.first().filter(|h| h.at_ms <= now_ms) {
             let hx_pos = freq_to_x(hop.to_freq.as_hz());
             let hy_pos = time_to_y(hop.at_ms);
             let hz_pos =
@@ -650,7 +628,7 @@ pub fn render_terrain_3d_with(
         }
 
         // Explicit acquisition gap canyon callout
-        if let Some(g) = summary.gaps.first() {
+        if let Some(g) = summary.gaps.first().filter(|g| g.start_ms <= now_ms) {
             let mid_ms = (g.start_ms + g.end_ms) / 2;
             let gy = time_to_y(mid_ms);
             let title = format!("GAP CANYON · {:.2} s", (g.duration_ms as f64) / 1000.0);
@@ -760,10 +738,11 @@ fn find_nearest_sweep<'a>(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::{Terrain3DConfig, render_terrain_3d};
+    use super::{Terrain3DConfig, render_terrain_3d, render_terrain_3d_with};
     use crate::fixture::generate_canonical_v1;
     use crate::palette::PaletteKind;
     use crate::sha256::sha256_hex;
+    use crate::summary::WindowSummary;
 
     #[test]
     fn terrain_3d_render_is_deterministic_valid_png_and_supports_mono() {
@@ -788,5 +767,27 @@ mod tests {
         .unwrap()
         .to_png_bytes();
         assert_ne!(sha256_hex(&p1), sha256_hex(&mono));
+    }
+
+    #[test]
+    fn labels_wait_for_their_moment() {
+        // The fixture hops at 7.5 s and has its gap near 10 s.
+        let (_, tl) = generate_canonical_v1().unwrap();
+        let full = WindowSummary::from_timeline(&tl);
+        let mut quiet = full.clone();
+        quiet.hops.clear();
+        quiet.gaps.clear();
+        let same = |ms| {
+            let cfg = Terrain3DConfig {
+                width: 640,
+                height: 400,
+                freeze_at_ms: Some(ms),
+                ..Terrain3DConfig::default()
+            };
+            let draw = |s| render_terrain_3d_with(&tl, s, cfg).unwrap().to_png_bytes();
+            draw(&full) == draw(&quiet)
+        };
+        assert!(same(5_000));
+        assert!(!same(8_000));
     }
 }

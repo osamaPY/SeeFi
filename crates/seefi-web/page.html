@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- default-src 'none' leaves connect-src closed: the browser refuses every network request. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="color-scheme" content="dark">
+<title>SeeFi viewer</title>
+<style>
+:root { --bg:#14171b; --bar:#1b1f24; --line:#343b45; --text:#ddd9d0; --muted:#9ea6b2; --amber:#e8b04b; }
+* { box-sizing:border-box; }
+html, body { height:100%; margin:0; }
+body { display:flex; flex-direction:column; background:var(--bg); color:var(--text); font:15px/1.45 system-ui, sans-serif; }
+header, .controls { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:8px 12px; background:var(--bar); }
+header { border-bottom:1px solid var(--line); }
+h1 { margin:0 8px 0 0; font-size:17px; font-weight:600; }
+button, .file { min-height:40px; padding:0 14px; border:1px solid var(--line); border-radius:6px; background:#242a31; color:var(--text); font:inherit; cursor:pointer; display:inline-flex; align-items:center; }
+button:hover, .file:hover { border-color:var(--muted); }
+button[aria-pressed="true"] { border-color:var(--amber); color:var(--amber); }
+.file { background:var(--amber); border-color:var(--amber); color:#14171b; font-weight:600; }
+.file input { position:absolute; width:1px; height:1px; opacity:0; }
+:focus-visible, .file:focus-within { outline:3px solid #7cb8ce; outline-offset:2px; }
+#status { margin:0; padding:6px 12px; color:var(--muted); overflow-wrap:anywhere; }
+#status.error { color:#ffb4a2; }
+main { flex:1 0 320px; min-height:320px; position:relative; }
+canvas { position:absolute; inset:0; width:100%; height:100%; display:block; touch-action:none; }
+.controls { border-top:1px solid var(--line); }
+.controls label { flex:1 1 180px; display:flex; align-items:center; gap:10px; }
+#time { flex:1; min-width:80px; height:40px; accent-color:var(--amber); }
+#clock { min-width:5.5em; text-align:right; font-variant-numeric:tabular-nums; }
+.group { display:flex; gap:8px; }
+.group button { min-width:44px; justify-content:center; }
+details { padding:8px 12px; border-top:1px solid var(--line); }
+summary { cursor:pointer; min-height:28px; }
+pre { overflow:auto; max-height:45vh; margin:8px 0 0; font:12px/1.4 ui-monospace, Consolas, monospace; color:var(--muted); }
+dl { display:grid; grid-template-columns:max-content 1fr; gap:4px 16px; margin:8px 0; }
+dt { font-weight:600; } dd { margin:0; color:var(--muted); }
+body.drop main::after { content:"Drop the recording here"; position:absolute; inset:12px; display:grid; place-items:center; border:2px dashed var(--amber); background:#14171bdd; font-size:20px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>SeeFi</h1>
+  <label class="file">Open recording<input id="file" type="file" multiple></label>
+  <button id="example" type="button">Example</button>
+  <span class="group" role="group" aria-label="View">
+    <button id="flat" type="button" aria-pressed="true">Waterfall</button>
+    <button id="land" type="button" aria-pressed="false">3D</button>
+    <button id="mono" type="button" aria-pressed="false">Mono</button>
+  </span>
+</header>
+<p id="status" role="status">Loading…</p>
+<main>
+  <canvas id="view" tabindex="0" role="img" aria-label="Radio spectrum over time. The Description section has the same facts as text."></canvas>
+</main>
+<div class="controls">
+  <button id="play" type="button">Play</button>
+  <label>Time <input id="time" type="range" step="50"><output id="clock"></output></label>
+  <span class="group" role="group" aria-label="Zoom">
+    <button id="out" type="button" aria-label="Zoom out">−</button>
+    <button id="in" type="button" aria-label="Zoom in">+</button>
+    <button id="all" type="button">All</button>
+  </span>
+</div>
+<details id="facts"><summary>Description</summary><pre id="text" tabindex="0"></pre></details>
+<details id="help"><summary>Help and privacy</summary>
+  <p>Your recordings stay on this device. This page cannot send them anywhere: it is one file, and it tells the browser to block every network request.</p>
+  <p>It opens <code>hackrf_sweep</code> and <code>rtl_power</code> CSV files, SigMF recordings (pick <code>.sigmf-meta</code> and <code>.sigmf-data</code> together) and SeeFi recordings (pick <code>.seefi-meta.json</code> and <code>.seefi-bin</code> together).</p>
+  <dl>
+    <dt>← →</dt><dd>Move along frequency, or turn the 3D view</dd>
+    <dt>↑ ↓</dt><dd>Later or earlier, or tilt the 3D view</dd>
+    <dt>+ − 0</dt><dd>Zoom in, zoom out, show all</dd>
+    <dt>1 2 M</dt><dd>Waterfall, 3D, monochrome</dd>
+    <dt>Space</dt><dd>Play or pause</dd>
+    <dt>?</dt><dd>This help</dd>
+  </dl>
+  <p>Drag to move, scroll or pinch to zoom. SeeFi @VERSION@.</p>
+</details>
+<script id="program" type="text/plain">@WASM_BASE64@</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const canvas = $("view"), pen = canvas.getContext("2d");
+let core, landscape = 0, mono = 0, playing = false, queued = false, last = 0, at = 0, open = false;
+
+function text() {
+  return new TextDecoder().decode(new Uint8Array(core.memory.buffer, core.seefi_text(), core.seefi_text_len()));
+}
+function say(message, error) {
+  $("status").textContent = message;
+  $("status").classList.toggle("error", !!error);
+}
+/* Run a call into the core. A crash there leaves its state unknown, so ask for a reload. */
+function guard(work) {
+  try { return work(); }
+  catch (e) {
+    open = playing = false;
+    say("SeeFi stopped on this recording. Reload the page to continue. (" + e.message + ")", true);
+    return 0;
+  }
+}
+/* The renderer uses fixed letter sizes. Draw at least 520 pixels wide, so phones show enough. */
+function size() {
+  const box = canvas.getBoundingClientRect();
+  const scale = Math.max(1, 520 / box.width);
+  const w = Math.min(1920, Math.max(320, Math.round(box.width * scale)));
+  return [w, Math.min(1400, Math.max(240, Math.round(w * box.height / box.width)))];
+}
+function draw() {
+  queued = false;
+  if (!open) return;
+  const [w, h] = size();
+  guard(() => {
+    if (!core.seefi_draw(landscape, w, h, mono)) return say(text(), true);
+    canvas.width = w; canvas.height = h;
+    pen.putImageData(new ImageData(new Uint8ClampedArray(core.memory.buffer, core.seefi_image(), w * h * 4), w, h), 0, 0);
+  });
+}
+function redraw() { if (!queued) { queued = true; requestAnimationFrame(draw); } }
+
+function seek(ms) {
+  const start = core.seefi_start_ms(), end = core.seefi_end_ms();
+  at = Math.min(end, Math.max(start, ms));
+  $("time").value = at;
+  $("clock").textContent = ((at - start) / 1000).toFixed(1) + " s";
+  core.seefi_seek(at);
+  redraw();
+}
+function setPlaying(on) {
+  playing = on && open;
+  $("play").textContent = playing ? "Pause" : "Play";
+  if (playing) {
+    if (at >= core.seefi_end_ms()) seek(core.seefi_start_ms());
+    last = performance.now();
+    requestAnimationFrame(tick);
+  }
+}
+function tick(now) {
+  if (!playing) return;
+  seek(at + now - last);
+  last = now;
+  if (at >= core.seefi_end_ms()) setPlaying(false); else requestAnimationFrame(tick);
+}
+function shown(name) {
+  open = true;
+  setPlaying(false);
+  $("text").textContent = text();
+  const slider = $("time");
+  slider.min = core.seefi_start_ms(); slider.max = core.seefi_end_ms();
+  say(name);
+  seek(core.seefi_end_ms());
+}
+function example() {
+  if (guard(() => core.seefi_example())) shown("Example: a synthetic recording, not a measurement.");
+  else if (open) say(text(), true);
+}
+async function openFiles(list) {
+  const files = [...list];
+  if (!files.length || !core) return;
+  const total = files.reduce((n, f) => n + f.size, 0);
+  if (total > 1e9) return say("These files hold " + (total / 1e9).toFixed(1) + " GB. The viewer opens up to 1 GB. The desktop app has no such limit.", true);
+  say("Opening " + files.map(f => f.name).join(", ") + "…");
+  try {
+    const loaded = [];
+    for (const f of files) loaded.push([new TextEncoder().encode(f.name), new Uint8Array(await f.arrayBuffer())]);
+    guard(() => {
+      for (const [name, bytes] of loaded) {
+        const start = core.seefi_input(name.length + bytes.length);
+        const input = new Uint8Array(core.memory.buffer, start, name.length + bytes.length);
+        input.set(name); input.set(bytes, name.length);
+        core.seefi_add_file(name.length);
+      }
+      if (core.seefi_open()) shown(files.map(f => f.name).join(", "));
+      else say("Could not open it: " + text(), true);
+    });
+  } catch (e) { say("Could not read the file: " + e.message, true); }
+}
+function view(to3d) {
+  landscape = to3d ? 1 : 0;
+  $("flat").setAttribute("aria-pressed", !to3d);
+  $("land").setAttribute("aria-pressed", !!to3d);
+  redraw();
+}
+function toggleMono() { mono ^= 1; $("mono").setAttribute("aria-pressed", !!mono); redraw(); }
+function zoom(factor, around = 0.5) {
+  if (landscape) core.seefi_orbit(0, 0, factor); else core.seefi_zoom(factor, around);
+  redraw();
+}
+function move(dx, dy) {
+  if (landscape) { core.seefi_orbit(dx * 90, dy * 60, 1); redraw(); }
+  else { core.seefi_pan(-dx); redraw(); }
+}
+
+$("file").onchange = e => { openFiles(e.target.files); e.target.value = ""; };
+$("example").onclick = example;
+$("flat").onclick = () => view(false);
+$("land").onclick = () => view(true);
+$("mono").onclick = toggleMono;
+$("play").onclick = () => setPlaying(!playing);
+$("time").oninput = e => { setPlaying(false); seek(+e.target.value); };
+$("in").onclick = () => zoom(landscape ? 1 / 1.25 : 0.5);
+$("out").onclick = () => zoom(landscape ? 1.25 : 2);
+$("all").onclick = () => { core.seefi_reset(); redraw(); };
+
+addEventListener("keydown", e => {
+  if (!core || e.ctrlKey || e.metaKey || e.altKey) return;
+  const inControl = e.target.closest("button, input, summary, pre");
+  if (inControl && (e.key === " " || e.key.startsWith("Arrow"))) return;
+  const step = 500;
+  const keys = {
+    "ArrowLeft": () => move(landscape ? -0.06 : 0.1, 0), "ArrowRight": () => move(landscape ? 0.06 : -0.1, 0),
+    "ArrowUp": () => landscape ? move(0, 0.06) : seek(at + step), "ArrowDown": () => landscape ? move(0, -0.06) : seek(at - step),
+    "+": () => $("in").onclick(), "=": () => $("in").onclick(), "-": () => $("out").onclick(), "0": () => $("all").onclick(),
+    "1": () => view(false), "2": () => view(true), "m": toggleMono, "M": toggleMono,
+    " ": () => setPlaying(!playing), "?": () => { $("help").open = !$("help").open; $("help").scrollIntoView(); },
+  };
+  if (keys[e.key]) { e.preventDefault(); keys[e.key](); }
+});
+
+const fingers = new Map();
+const share = x => { const b = canvas.getBoundingClientRect(); return (x - b.left) / b.width; };
+canvas.onpointerdown = e => { canvas.setPointerCapture(e.pointerId); fingers.set(e.pointerId, [e.clientX, e.clientY]); };
+canvas.onpointermove = e => {
+  if (!core) return;
+  const was = fingers.get(e.pointerId), box = canvas.getBoundingClientRect();
+  if (!was) {
+    if (e.pointerType === "mouse" && !landscape) { core.seefi_cursor(share(e.clientX) * canvas.width, canvas.width); redraw(); }
+    return;
+  }
+  const now = [e.clientX, e.clientY];
+  if (fingers.size === 2) {
+    const other = [...fingers].find(([id]) => id !== e.pointerId)[1];
+    const gap = p => Math.max(20, Math.hypot(p[0] - other[0], p[1] - other[1]));
+    zoom(gap(was) / gap(now), share((now[0] + other[0]) / 2));
+  } else move((now[0] - was[0]) / box.width, (now[1] - was[1]) / box.height);
+  fingers.set(e.pointerId, now);
+};
+canvas.onpointerup = canvas.onpointercancel = e => fingers.delete(e.pointerId);
+canvas.onpointerleave = () => { if (core && !fingers.size) { core.seefi_cursor(-1, canvas.width); redraw(); } };
+canvas.addEventListener("wheel", e => { e.preventDefault(); if (core) zoom(Math.exp(Math.sign(e.deltaY) * 0.2), share(e.clientX)); }, { passive: false });
+
+let dragging = 0;
+addEventListener("dragenter", e => { e.preventDefault(); dragging++; document.body.classList.add("drop"); });
+addEventListener("dragleave", () => { if (--dragging <= 0) { dragging = 0; document.body.classList.remove("drop"); } });
+addEventListener("dragover", e => e.preventDefault());
+addEventListener("drop", e => { e.preventDefault(); dragging = 0; document.body.classList.remove("drop"); openFiles(e.dataTransfer.files); });
+new ResizeObserver(redraw).observe(canvas);
+
+(async () => {
+  try {
+    const packed = atob($("program").textContent.trim());
+    $("program").remove();
+    const bytes = Uint8Array.from(packed, c => c.charCodeAt(0));
+    core = (await WebAssembly.instantiate(bytes, {})).instance.exports;
+    example();
+  } catch (e) { say("This browser cannot run SeeFi: " + e.message, true); }
+})();
+</script>
+</body>
+</html>
