@@ -44,7 +44,7 @@ use seefi_core::rti_accuracy::{
     AccuracyAuditor, MAX_OPEN_RMSE_M, parse_truth_csv, simulate_accuracy,
 };
 use seefi_core::rti_ingest::{
-    RtiLinkPacket, generate_mock_rti_mesh_lines, parse_room_topology_json, parse_rti_mesh_line,
+    RtiLinkPacket, for_each_rti_packet, generate_mock_rti_mesh_lines, parse_room_topology_json,
 };
 use seefi_core::rti_soak::{SoakAuditor, SoakConfig, SoakReport};
 use seefi_core::sha256::sha256_hex;
@@ -448,20 +448,10 @@ fn print_change(from: &LayoutPlan, to: &LayoutPlan) {
 
 /// Feed every packet of a mesh log to `push` and return the number of malformed lines.
 fn for_each_packet(
-    mut reader: impl BufRead,
+    reader: impl BufRead,
     mut push: impl FnMut(RtiLinkPacket) -> Result<(), CoreError>,
-) -> Result<u64, String> {
-    let mut malformed = 0;
-    let mut line = Vec::new();
-    while reader.read_until(b'\n', &mut line).map_err(text)? > 0 {
-        match parse_rti_mesh_line(&String::from_utf8_lossy(&line)) {
-            Ok(Some(pkt)) => push(pkt).map_err(text)?,
-            Ok(None) => {}
-            Err(_) => malformed += 1,
-        }
-        line.clear();
-    }
-    Ok(malformed)
+) -> Result<usize, String> {
+    for_each_rti_packet(reader, |p| push(p).map(|()| true)).map_err(text)
 }
 
 fn audit_mesh(
@@ -469,7 +459,7 @@ fn audit_mesh(
     source: SourceKind,
     solver: RtiSolver,
     cfg: SoakConfig,
-) -> Result<(SoakReport, u64), String> {
+) -> Result<(SoakReport, usize), String> {
     let mut auditor = SoakAuditor::new(solver, cfg).map_err(text)?;
     let malformed = for_each_packet(reader, |p| auditor.push(p))?;
     Ok((auditor.finish(source).map_err(text)?, malformed))
@@ -1339,14 +1329,15 @@ pub fn cmd_field_people(args: &[String]) -> CmdResult {
 
 /// Draw the recording of "Who killed movie night?" at the moment the culprit is in the picture.
 pub fn cmd_case(args: &[String]) -> CmdResult {
-    let Some(out) = parse_flag_value(args, "--out") else {
+    if !args.iter().any(|a| a == "--out") {
         println!("CASE 001: WHO KILLED MOVIE NIGHT?\n");
         println!("{}\n", Case::open().map_err(text)?.0.scene().text);
         println!("Solve it in the browser viewer (seefi-viewer.html, button 'Solve a case'):");
         println!("  https://github.com/pueo-labs/SeeFi/releases/latest");
         println!("Or draw the evidence: seefi case --out <PNG>");
         return Ok(());
-    };
+    }
+    let out = required(args, "--out")?;
     let config = RenderConfig {
         width: 1280,
         height: 720,
@@ -1354,6 +1345,7 @@ pub fn cmd_case(args: &[String]) -> CmdResult {
         ..RenderConfig::default()
     };
     let image = render_instrument(&Case::open().map_err(text)?.1, config).map_err(text)?;
+    create_parent(Path::new(out))?;
     fs::write(out, image.to_png_bytes()).map_err(|e| format!("failed to write {out}: {e}"))?;
     println!("wrote {out} (source=SYNTHETIC, staged for the case)");
     Ok(())

@@ -112,6 +112,7 @@ function text() {
 function say(message, error) {
   $("status").textContent = message;
   $("status").classList.toggle("error", !!error);
+  if (error) $("status").hidden = false;
 }
 /* Run a call into the core. A crash there leaves its state unknown, so ask for a reload. */
 function guard(work) {
@@ -150,6 +151,7 @@ function seek(ms) {
   redraw();
 }
 function setPlaying(on) {
+  target = null; // whoever moves the tape last wins
   playing = on && open;
   $("play").textContent = playing ? "Pause" : "Play";
   if (playing) {
@@ -166,7 +168,7 @@ function tick(now) {
 }
 function shown(name) {
   open = true;
-  inCase = false; target = null;
+  inCase = false;
   $("case").hidden = true; $("status").hidden = false;
   setPlaying(false);
   $("text").textContent = text();
@@ -195,6 +197,8 @@ function mystery() {
 }
 function scene(told) {
   const [buttons, ...lines] = told.split("\n");
+  setPlaying(false);
+  if (!buttons && landscape) view(false); // clues are tapped on the flat picture
   $("story").replaceChildren(...lines.map(line => Object.assign(document.createElement("p"), { textContent: line })));
   $("remark").textContent = "";
   const add = (label, work, quiet) => {
@@ -220,7 +224,7 @@ function move_on(work) {
   const result = guard(work);
   if (result === 2) {
     const next = text();
-    if (core.seefi_case_until_ms() < at) { setPlaying(false); seek(core.seefi_case_until_ms()); }
+    if (core.seefi_case_until_ms() < at) seek(core.seefi_case_until_ms());
     scene(next);
     $("story").focus({ preventScroll: true });
   } else if (result === 1) $("remark").textContent = text();
@@ -294,6 +298,9 @@ addEventListener("keydown", e => {
 
 const fingers = new Map();
 const share = x => { const b = canvas.getBoundingClientRect(); return (x - b.left) / b.width; };
+/* The flat picture has a 68 pixel scale on the left and 76 pixels of margin on the right. */
+const plot = () => canvas.width - 144;
+const across = x => Math.min(1, Math.max(0, (share(x) * canvas.width - 68) / plot()));
 canvas.onpointerdown = e => { canvas.setPointerCapture(e.pointerId); fingers.set(e.pointerId, [e.clientX, e.clientY]); pressed = fingers.size === 1 ? [e.clientX, e.clientY] : null; };
 canvas.onpointermove = e => {
   if (!core) return;
@@ -306,19 +313,20 @@ canvas.onpointermove = e => {
   if (fingers.size === 2) {
     const other = [...fingers].find(([id]) => id !== e.pointerId)[1];
     const gap = p => Math.max(20, Math.hypot(p[0] - other[0], p[1] - other[1]));
-    zoom(gap(was) / gap(now), share((now[0] + other[0]) / 2));
-  } else move((now[0] - was[0]) / box.width, (now[1] - was[1]) / box.height);
+    zoom(gap(was) / gap(now), across((now[0] + other[0]) / 2));
+  } else move((now[0] - was[0]) / box.width * (landscape ? 1 : canvas.width / plot()), (now[1] - was[1]) / box.height);
   fingers.set(e.pointerId, now);
 };
 canvas.onpointerup = e => {
   fingers.delete(e.pointerId);
-  if (!inCase || !pressed || landscape || target !== null || Math.hypot(e.clientX - pressed[0], e.clientY - pressed[1]) > 8) return;
+  if (!inCase || !pressed || target !== null || Math.hypot(e.clientX - pressed[0], e.clientY - pressed[1]) > 8) return;
+  if (landscape) { view(false); $("remark").textContent = "Clues are on the flat picture. Here it is."; return; }
   const box = canvas.getBoundingClientRect();
   move_on(() => core.seefi_case_tap(share(e.clientX) * canvas.width, (e.clientY - box.top) / box.height * canvas.height, canvas.width, canvas.height));
 };
 canvas.onpointercancel = e => fingers.delete(e.pointerId);
 canvas.onpointerleave = () => { if (core && !fingers.size) { core.seefi_cursor(-1, canvas.width); redraw(); } };
-canvas.addEventListener("wheel", e => { e.preventDefault(); if (core) zoom(Math.exp(Math.sign(e.deltaY) * 0.2), share(e.clientX)); }, { passive: false });
+canvas.addEventListener("wheel", e => { e.preventDefault(); if (core) zoom(Math.exp(Math.sign(e.deltaY) * 0.2), across(e.clientX)); }, { passive: false });
 
 let dragging = 0;
 addEventListener("dragenter", e => { e.preventDefault(); dragging++; document.body.classList.add("drop"); });
