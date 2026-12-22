@@ -8,8 +8,7 @@ Every other result in this repository comes from signals SeeFi generated for its
 |---|---|
 | Can the RTI solver find a real person from radio loss alone? | Yes. With 20 readings averaged, single people were placed within 0.10–0.35 m. With two or three people the error rose to about 0.5–0.7 m. |
 | Does the uncertainty ring hold the true position? | With 20 readings averaged: for one person, yes; for several people, not dependably. Overall it held 58–81%. The ring is no longer called a 90% ring. |
-| Do the motion detectors catch real motion? | The four older ones, not reliably: the best alarmed in 5 of 9 motion blocks. A newer one was in alarm for 93.5% of walking time through a wall, on data it had never seen. |
-| Do they stay quiet in an empty room? | The newer one, not well enough. It was in alarm for 7.5% of empty time, and the goal was 5%. |
+| Do the motion detectors catch real motion? | Not proven. Two new detectors were tested on data they had never seen, and both missed their goal: one raised too many false alarms, the other missed most walking. A third fixes both problems on paper and awaits its own test. |
 
 ## 1. Finding people with radio tomography
 
@@ -65,7 +64,7 @@ A quiet result never means that a room is empty: in 8 of 9 blocks each detector 
 
 ## 3. A new motion detector on data it had never seen
 
-The results above led to a fifth detector, `b5-lag-covariance` ([source](../crates/seefi-core/src/motion.rs)). The plan below was [published](https://github.com/pueo-labs/SeeFi/commit/954a19c) before the test data was opened.
+The results above led to a fifth detector, `b5-lag-covariance` ([source](https://github.com/pueo-labs/SeeFi/blob/954a19c/crates/seefi-core/src/motion.rs)). The plan below was [published](https://github.com/pueo-labs/SeeFi/commit/954a19c) before the test data was opened.
 
 **Detector, frozen before the test.** Divide each frame by its own strength, average into 50 ms steps, and look at 4 s windows every 0.5 s. The score is the covariance between readings 50 ms apart minus the covariance between readings 100 ms apart, summed over all subcarriers. The threshold is the median quiet score plus 8 robust standard deviations (1.4826 × the median absolute deviation). A window with readings in fewer than 60% of its steps is unavailable.
 
@@ -168,6 +167,30 @@ With their own 100 Hz guard, the older detectors reached at most 11.6%, because 
 
 No file-reading code changed after the data was opened. Two garbled frames were skipped by the existing rule.
 
+## 5. The detector SeeFi ships now, not yet tested on unseen data
+
+`b7-motion-share` ([source](../crates/seefi-core/src/motion.rs)) fixes what section 4 exposed, and it needs **no calibration**. It compares readings 50 ms apart with the average of all spacings from 100 to 800 ms, so slow walking is no longer filtered out. It then divides by the total variation, which gives the share of the signal's variation that is motion. An alarm starts above 0.35 and lasts while the share stays above 0.2.
+
+**It was designed with all three datasets in view. The figures below describe the design and are not a test.** The versions in sections 3 and 4 also looked good on their design data, and then failed.
+
+| Dataset | Walking or moving time in alarm | Empty time in alarm |
+|---|---:|---:|
+| ESP32-S3 recordings, 20 frames per second | 67.1%, and 30.7% unavailable | 6.5%, and 29.1% unavailable |
+| 3DO, through a wall | 99.6% | 7.5% |
+| Wallhack1.8k, in sight | 99.7% | 4.9% |
+| Wallhack1.8k, through walls | 75% | 2.3% |
+
+Every one of the 9, 14 and 40 moving recordings raised an alarm.
+
+**What to expect**
+
+- **False alarms.** Empty rooms were in alarm for 2–8% of the time on average, and up to 16% in one recording. The alarms last several seconds and look like real movement, possibly from outside the room. Requiring stronger motion removed them only by also losing people behind walls.
+- **It reports motion, not people.** Someone sitting was in alarm for 59% of the time on 3DO, someone lying for 18%. A fan or a neighbour counts too.
+- **Weak coverage stays weak.** Some rooms behind walls gave 9–40% of walking time in alarm, others 100%. Placement decides.
+- **Only 2.4 GHz has been tried.** Channels at 5 GHz change about twice as fast, and very fast changes look like noise to this detector.
+
+**Next sealed test.** The [Wi-Fi 6 dataset](https://doi.org/10.5281/zenodo.21335109) of the University of Brescia and Monash University (2026) comes from a different group, building and radio. It is one 52 GB archive and has not been downloaded. The rule, fixed now: run `b7-motion-share` unchanged on every recording in the 5 ms and 10 ms folders; count recordings whose `config.json` says `present: false` as empty and `moving: true` as motion. The goal is at least 80% of motion time and at most 10% of empty time in alarm.
+
 ## Reproduce
 
 The datasets are not copied into this repository. Fetch the exact versions used here, then run:
@@ -192,6 +215,8 @@ curl -L -o wallhack1.8k.zip https://zenodo.org/api/records/15147388/files/wallha
 unzip wallhack1.8k.zip
 seefi field-csi wallhack1.8k
 ```
+
+Sections 3 and 4 used earlier versions of the detector. To repeat them exactly, build commits `6d623c3` and `cdff492`. The current version prints the figures of section 5.
 
 `field-rti` also prints the results of the old fixed threshold for comparison.
 

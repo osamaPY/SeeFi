@@ -184,6 +184,10 @@ fn print_help() {
     println!("BENCH QUALIFICATION (owned hardware; see docs/bench-*.md):");
     println!("  live-csi ... --record-out <FILE.seefi-csi> --label <LABEL> [--max-seconds <N>]");
     println!("                                          Also record an amplitude-only CSI session");
+    println!("  watch-motion --source-file <PATH|-> [--max-seconds <N>]");
+    println!(
+        "                                          Report motion on a CSI link, no calibration (experimental)"
+    );
     println!("  csi-freeze --primary <DETECTOR> --out <FILE.seefi-freeze> <QUIET_SESSION>...");
     println!(
         "                                          Freeze the four detectors on Day-1 sessions"
@@ -2218,6 +2222,7 @@ fn main() -> ExitCode {
         Some("rti-soak") => exit_with("error", bench_cmds::cmd_rti_soak(&args[1..])),
         Some("rti-accuracy") => exit_with("error", bench_cmds::cmd_rti_accuracy(&args[1..])),
         Some("array-phase") => exit_with("error", bench_cmds::cmd_array_phase(&args[1..])),
+        Some("watch-motion") => exit_with("error", bench_cmds::cmd_watch_motion(&args[1..])),
         Some("field-csi") => exit_with("error", bench_cmds::cmd_field_csi(&args[1..])),
         Some("field-rti") => exit_with("error", bench_cmds::cmd_field_rti(&args[1..])),
         Some("kraken-fix") => exit_with("error", bench_cmds::cmd_kraken_fix(&args[1..])),

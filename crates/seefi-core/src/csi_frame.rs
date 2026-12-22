@@ -309,7 +309,12 @@ impl EspCsiParser {
 
     /// Parse one serial line. Returns `None` for log lines and for rows that cannot be trusted.
     pub fn parse_line(&mut self, raw: &str) -> Option<CsiFrame> {
-        let line = raw.trim();
+        // Some loggers put quotes around every column.
+        let unquoted = raw
+            .trim_start()
+            .starts_with('"')
+            .then(|| raw.replace('"', ""));
+        let line = unquoted.as_deref().unwrap_or(raw).trim();
         if line.is_empty() {
             return None;
         }
@@ -464,9 +469,21 @@ pub fn format_wifi6_csi_row(seq: u64, timestamp_us: u32, agc: i8, fft: i8, iq: &
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::{CsiFrame, format_wifi6_csi_row, parse_esp_csi_csv};
+    use super::{CsiFrame, EspCsiParser, format_wifi6_csi_row, parse_esp_csi_csv};
     use crate::provenance::SourceKind;
     use crate::units::{MonotonicNs, TimestampPair, TimestampProvenance};
+
+    #[test]
+    fn rows_with_quotes_around_every_column_are_read() {
+        let iq: Vec<i16> = (1..=16).collect();
+        let row = format_wifi6_csi_row(1, 5_000, 18, 2, &iq);
+        let (head, data) = row.split_once(",\"[").unwrap();
+        let head: Vec<String> = head.split(',').map(|c| format!("\"{c}\"")).collect();
+        let quoted = format!("{},\"[{data}", head.join(","));
+        let parse = |line: &str| EspCsiParser::new(SourceKind::Replay, 36).parse_line(line);
+        assert!(parse(&row).is_some());
+        assert_eq!(parse(&quoted), parse(&row));
+    }
 
     #[test]
     fn normalized_amplitudes_are_invariant_to_multiplicative_agc_steps() {

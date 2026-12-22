@@ -3,16 +3,17 @@
 //! **ESP32-S3 presence recordings** of AndrewDemsDS (2026, MIT license,
 //! <https://github.com/AndrewDemsDS/esp32-wifi-csi-presence>): three rooms, one person, labelled
 //! blocks of an empty room, a still person and a moving person, plus empty-room takes with
-//! someone walking in the corridor outside. Frames arrive at 20 Hz. The `b5-lag-covariance`
-//! detector was designed on these recordings, so its results here are not a test of it.
+//! someone walking in the corridor outside. Frames arrive at 20 Hz.
 //!
 //! **3DO** by Strohmayer and Kampel (2024, <https://doi.org/10.5281/zenodo.10925351>): one person
 //! walking, sitting or lying behind a wall, and an empty room, on three days at about 100 Hz.
-//! The scoring rule was fixed and published before SeeFi's authors opened this dataset.
 //!
-//! **Wallhack1.8k** by the same authors (2023, <https://doi.org/10.5281/zenodo.15147388>): one
-//! person walking, in sight and behind a wall, with two antenna types. Same file format as 3DO.
-//! Its scoring rule was also published first.
+//! **Wallhack1.8k** by the same authors (<https://doi.org/10.5281/zenodo.15147388>): one person
+//! walking, in sight and behind a wall, with two antenna types. Same file format as 3DO.
+//!
+//! The scoring rules for the last two were published before SeeFi's authors opened them. Two
+//! earlier versions of the motion detector failed those tests. The current version was designed
+//! with all three datasets in view, so none of these results is a test of it.
 //!
 //! Results describe these datasets and qualify nothing.
 
@@ -24,7 +25,7 @@ use crate::csi_detectors::{
 };
 use crate::csi_frame::{CsiFrame, CsiSession, CsiSessionLabel};
 use crate::error::CoreError;
-use crate::motion::{self, MotionDetector};
+use crate::motion::{self, detect_motion};
 use crate::provenance::SourceKind;
 use crate::units::{MonotonicNs, TimestampPair, TimestampProvenance};
 
@@ -276,15 +277,13 @@ fn split_csv(line: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The detectors under test: the four of [`BaselineKind::ALL`], then the motion detector with one
-/// threshold and with two.
-pub const DETECTORS: usize = 6;
+/// The detectors under test: the four of [`BaselineKind::ALL`], then the motion detector.
+pub const DETECTORS: usize = 5;
 
-/// All detectors, calibrated on the same quiet recordings.
+/// The four baselines, calibrated on the same quiet recordings. The motion detector needs none.
 #[derive(Debug, Clone)]
 pub struct DetectorSet {
     baselines: Vec<FrozenBaseline>,
-    motion: MotionDetector,
 }
 
 impl DetectorSet {
@@ -295,13 +294,11 @@ impl DetectorSet {
             .filter(|b| b.truth == Truth::Empty)
             .map(|b| &b.session)
             .collect();
-        let frames: Vec<&[CsiFrame]> = quiet.iter().map(|s| s.frames.as_slice()).collect();
         Ok(Self {
             baselines: BaselineKind::ALL
                 .into_iter()
                 .map(|kind| calibrate_and_freeze(kind, &quiet))
                 .collect::<Result<_, _>>()?,
-            motion: MotionDetector::calibrate(&frames)?,
         })
     }
 
@@ -323,9 +320,7 @@ impl DetectorSet {
         for (tally, frozen) in out.iter_mut().zip(&self.baselines) {
             *tally = Tally::of(&score_session(frozen, &block.session));
         }
-        let frames = &block.session.frames;
-        out[DETECTORS - 2] = Tally::of(&self.motion.single_level().score(frames));
-        out[DETECTORS - 1] = Tally::of(&self.motion.score(frames));
+        out[DETECTORS - 1] = Tally::of(&detect_motion(&block.session.frames));
         out
     }
 }
@@ -399,10 +394,7 @@ impl Tallies {
             "  DETECTOR           TRUTH             BLOCKS WITH ALARM   TIME IN ALARM   UNAVAILABLE\n",
         );
         let ids = BaselineKind::ALL.iter().map(|k| k.id());
-        for (id, rows) in ids
-            .chain([motion::SINGLE_LEVEL_ID, motion::DETECTOR_ID])
-            .zip(&self.0)
-        {
+        for (id, rows) in ids.chain([motion::DETECTOR_ID]).zip(&self.0) {
             for (truth, t) in Truth::ALL.iter().zip(rows).filter(|(_, t)| t.blocks > 0) {
                 let _ = writeln!(
                     s,
@@ -480,11 +472,9 @@ mod tests {
         let b1 = lowered.0[0][moving];
         assert_eq!((b1.alarmed_blocks, b1.blocks), (1, 1));
         // The motion detector accepts 20 Hz under its own rule.
-        for motion in [4, 5] {
-            assert_eq!(guarded.0[motion], lowered.0[motion]);
-            assert_eq!(guarded.0[motion][empty].alarms, 0);
-            assert!(guarded.0[motion][moving].alarm_percent() > 99.0);
-        }
+        assert_eq!(guarded.0[4], lowered.0[4]);
+        assert_eq!(guarded.0[4][empty].alarms, 0);
+        assert!(guarded.0[4][moving].alarm_percent() > 99.0);
         assert!(lowered.format().contains("moving person"));
     }
 

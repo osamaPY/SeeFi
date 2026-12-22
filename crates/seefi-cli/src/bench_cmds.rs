@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use seefi_core::array_phase::audit_phase_csv;
+use seefi_core::csi::MotionVerdict;
 use seefi_core::csi_bench::{
     CsiFreeze, CsiQualifier, CsiSessionHeader, CsiSessionWriter, QualificationStatus,
     RecordedCsiSession, format_qualification, freeze_baselines, parse_holdout_manifest,
     parse_session_label, read_csi_session,
 };
-use seefi_core::csi_detectors::BaselineKind;
+use seefi_core::csi_detectors::{BaselineKind, WindowVerdict};
 use seefi_core::csi_fixture::generate_synthetic_csi_bank;
 use seefi_core::csi_frame::CsiSession;
 use seefi_core::error::CoreError;
@@ -28,6 +29,7 @@ use seefi_core::kraken_doa::{
     KrakenBearing, format_kraken_row, parse_kraken_row, triangulate_kraken,
 };
 use seefi_core::live_csi::{CsiStreamLimits, LiveCsiStreamSummary, stream_esp_csi};
+use seefi_core::motion::{DETECTOR_ID, MotionMonitor};
 use seefi_core::provenance::SourceKind;
 use seefi_core::render::{RenderConfig, encode_apng, render_instrument};
 use seefi_core::replay::read_paired_replay;
@@ -142,6 +144,72 @@ pub fn record_csi(
     fs::rename(&partial, out).map_err(text)?;
     eprintln!("recorded {} (sha256={digest})", out.display());
     Ok(summary)
+}
+
+/// `watch-motion --source-file <PATH|-> [--max-seconds <N>]`
+pub fn cmd_watch_motion(args: &[String]) -> CmdResult {
+    let limits = CsiStreamLimits {
+        max_frames: usize::MAX,
+        max_seconds: flag(args, "--max-seconds")?,
+    };
+    let spec = crate::parse_flag_value(args, "--source-file").unwrap_or("-");
+    let (reader, source) = open_stream(spec)?;
+    println!(
+        "SEEFI MOTION WATCH (source={}, detector={DETECTOR_ID}, experimental)",
+        source.badge()
+    );
+    println!("Lines appear when the state changes. Fans and people next door count as motion too.");
+
+    let mut shown = None;
+    let mut counts = [0u32; 3];
+    let mut show = |w: WindowVerdict| {
+        let label = w.verdict.display_label();
+        let time = format!("{:>9.1} s", w.window_end_ms as f64 / 1_000.0);
+        let new = shown.replace(label) != Some(label);
+        match w.verdict {
+            MotionVerdict::ChangeDetected { score, .. } => {
+                counts[0] += 1;
+                if new {
+                    println!("{time}  {label} (motion share {score:.2})");
+                }
+            }
+            MotionVerdict::NoChangeDetected { score, .. } => {
+                counts[1] += 1;
+                if new {
+                    println!("{time}  {label} (motion share {score:.2})");
+                }
+            }
+            MotionVerdict::Abstain(_) => {
+                counts[2] += 1;
+                if new {
+                    println!("{time}  {label}: too few frames");
+                }
+            }
+        }
+    };
+    let mut monitor = MotionMonitor::default();
+    let summary = stream_esp_csi(reader, source, 0, limits, |frame| {
+        monitor.push(frame).into_iter().for_each(&mut show);
+        Ok(())
+    })
+    .map_err(text)?;
+    monitor.finish().into_iter().for_each(&mut show);
+
+    let windows: u32 = counts.iter().sum();
+    if windows == 0 {
+        return Err(format!(
+            "nothing to judge: {} CSI frames were read, and 4 s of them are needed",
+            summary.frames_ingested
+        ));
+    }
+    let share = |n: u32| 100.0 * f64::from(n) / f64::from(windows);
+    println!(
+        "\nChange detected {:.1}% of the time, unavailable {:.1}%.",
+        share(counts[0]),
+        share(counts[2])
+    );
+    println!("No change detected never means the room is empty.");
+    Ok(())
 }
 
 fn load_session(path: &Path) -> Result<RecordedCsiSession, String> {
@@ -691,6 +759,9 @@ pub fn cmd_field_csi(args: &[String]) -> CmdResult {
         .map(PathBuf::from)
         .ok_or_else(|| "missing dataset directory".to_owned())?;
     println!("SEEFI CSI DETECTORS ON PUBLISHED RECORDINGS (source=REPLAY, recorded by others)");
+    println!(
+        "b7-motion-share was designed with these recordings in view: this is not a test of it."
+    );
     if root.join("d1").is_dir() {
         field_csi_3do(&root)?;
     } else if root.join("LOS").is_dir() {
@@ -721,8 +792,7 @@ fn field_csi_presence(root: &Path) -> CmdResult {
             lowered.add(block.truth, set_lowered.score(block));
         }
     }
-    println!("b5 and b6 were designed on these recordings, so this is not a test of them.");
-    println!("\nSeeFi's own 100 Hz guard (b5 and b6 have their own rule)");
+    println!("\nSeeFi's own 100 Hz guard (b7 has its own rule and no calibration)");
     print!("{}", own.format());
     println!("\nguard of b1-b4 lowered to 10 Hz for this 20 Hz recording");
     print!("{}", lowered.format());
@@ -749,7 +819,7 @@ fn percent_row(scores: &[Tally; DETECTORS]) -> String {
 fn field_csi_wallhack(root: &Path) -> CmdResult {
     let mut tallies = [Tallies::default(); 2];
     println!("\nTime in alarm per recording, calibrated on the first half of b1, own guards (%)");
-    println!("  RECORDING             b1      b2      b3      b4      b5      b6");
+    println!("  RECORDING             b1      b2      b3      b4      b7");
     for setup in ["LOS/BQ", "LOS/PIFA", "NLOS/BQ", "NLOS/PIFA"] {
         let load = |name: &str| {
             let path = root.join(setup).join(format!("{name}.csv"));
@@ -813,7 +883,7 @@ fn field_csi_3do(root: &Path) -> CmdResult {
     // Same-day calibration, then day-one calibration; each with both guards.
     let mut tallies = [[Tallies::default(); 2]; 2];
     println!("\nTime in alarm per recording, calibrated on b1 of the same day, own guards (%)");
-    println!("  RECORDING      b1      b2      b3      b4      b5      b6");
+    println!("  RECORDING      b1      b2      b3      b4      b7");
     for day in ["d1", "d2", "d3"] {
         let same_day = calibrate(day)?;
         for name in PER_DAY {
