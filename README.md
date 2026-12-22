@@ -1,103 +1,105 @@
 # SeeFi
 
-**Look, ma, no camera.** A local-first, pure-Rust 2D + 3D radio physics and Wi-Fi sensing workstation (`pueo-labs/SeeFi`, formerly `roomwave`).
+**See the radio in your room. No camera, no cloud, no exaggeration.**
 
-![SeeFi canonical synthetic spectrum waterfall and aligned 1D trace](docs/assets/hero.png)
+![A radio waterfall. A wide block of Wi-Fi is buried under a bright, ragged signal that starts near the top.](docs/assets/case-001.png)
 
-> *Deterministic offline **`SYNTHETIC`** acceptance fixture (`seefi_canonical_v1`: `1,024` bins @ `78.125 kHz` × `320` slots @ `50 ms`) rendered directly by zero-dependency `seefi-core` (anti-aliased SDF geometric typography, `seefi-radio-light` Oklab luminance ramp, derived `MAX-HOLD` whisper contour, calibrated right-margin colorbar with noise-floor caret, steady & hopping narrowband carriers, wideband OFDM-like bursts, `+5 dB` weak track, and an explicit matte hatched gap band). Synthetic fixtures are never evidence of a physical sensor.*
+*8:47 PM. The dragon was about to say something important. Then the movie froze. Everyone looked at the router. The router didn't do it. (`SYNTHETIC` recording, staged for the case.)*
 
-## Physically Honest 3D RF Visualization Modes (Pure Rust, Zero GPU Crates)
+Your home is full of radio, and SeeFi turns it into pictures you can read. It shows who is on the air, and with a ring of cheap radios it works out where people are, even behind a wall, from how they dim the signals.
 
-Click the bottom 7-mode dock or press **`1`–`7`** in `seefi-ui` to switch live between the 2D Studio Spectrum and all **six** pure-Rust 3D radio physics engines (exact Reverse-Z `1/z` depth buffer, 360° mouse-drag orbit, `T` turntable auto-orbit, scroll zoom, HUD toasts, live animation, zero camera training or fake human silhouettes). Press **`?`** for the control card. While that card is open, other keys do not change the view.
+It has one character flaw: it won't say anything it can't back up. SeeFi will never tell you that a room is empty. It will tell you that it saw nobody, which is not the same thing.
 
-![SeeFi 3D spectral terrain](docs/assets/terrain-3d.png)
+## Solve a case
 
-Mode `2` is a peak-preserving `(Freq × Time × Power)` topography with carved unbridged gap canyons. It works with **`$0` laptop Wi-Fi**, **1 SDR**, or offline replay.
+Two minutes, nothing to install, and you'll know how to read a waterfall by the end.
 
-| Key | Mode | Caption |
-|---|---|---|
-| `2` | 3D terrain | Peak-preserving `(Freq × Time × Power)` topography with carved unbridged gap canyons. |
-| `3` | Through-wall RTI | Wilson–Patwari Tikhonov-MAP across **12 ESP32 nodes / 66 links** (`0.110 m` synthetic through-wall error with 26% dropped links; see [real-data results](docs/field-evidence.md)). |
-| `4` | Emitters | 802.11mc FTM (`0.156 m` error), ambiguity-free 5-element KrakenSDR UCA MUSIC (`0.74°`), DF triangulation, and hyperbolic TDOA (`7.7 cm`). |
-| `5` | Fresnel wavefield | Nested `2.437 GHz` Fresnel ellipsoids, Method-of-Images wall/ceiling/floor bounces, and bistatic phase-sensitivity fringes. |
-| `6` | Wi-Fi holography | Two-antenna `5.800 GHz` holography, zero-dep `ASM-2D` + `TDBP-3D`, Snell slab compensation, and `[` / `]` depth focusing. |
-| `7` | Passive radar | ECA, CAF, CLEAN, a mechanical-rotor STFT, and sub-thermal CP-CAF. The fixture is not a person. |
+1. Download [`seefi-viewer.html`](https://github.com/pueo-labs/SeeFi/releases/latest/download/seefi-viewer.html).
+2. Open it in a browser and press **Solve a case**.
 
-The six mode stills, with these captions, are on [3D spatial & EM physics verification](docs/spatial-3d-verification.md). 2D studio stills stay in [visual verification](docs/visual-verification.md).
+The same page opens your own `rtl_power`, `hackrf_sweep`, SigMF and SeeFi recordings, on a computer or a phone. It works offline and blocks its own network access, so your recordings stay with you ([more](docs/browser-viewer.md)).
 
-## Try it without installing
+## Install
 
-Download [`seefi-viewer.html`](https://github.com/pueo-labs/SeeFi/releases/latest/download/seefi-viewer.html) and open it in a browser. It opens `rtl_power`, `hackrf_sweep`, SigMF and SeeFi recordings on a computer or a phone. It works offline, and it blocks its own network access, so your recordings stay with you ([more](docs/browser-viewer.md)).
-
-## Quick install (1 command)
-
-**macOS & Linux:**
+**macOS and Linux**
 ```sh
 curl -fsSL https://raw.githubusercontent.com/pueo-labs/SeeFi/main/scripts/install.sh | sh
 ```
 
-**Windows (PowerShell):**
+**Windows (PowerShell)**
 ```powershell
 irm https://raw.githubusercontent.com/pueo-labs/SeeFi/main/scripts/install.ps1 | iex
 ```
 
-Linux x86_64 release binaries are built in Ubuntu 22.04 (glibc 2.35). That floor starts on Ubuntu 22.04, Debian 12, Ubuntu 24.04, and Debian 13. Both installers run `seefi --version` and `seefi-ui --version` before replacing either file. If a downloaded release cannot start, or the second file cannot be replaced, the command exits non-zero and leaves the current binaries and `PATH` unchanged. A missing or unusable release does not build from source unless `SEEFI_FROM_SOURCE=1`. `seefi verify` replays a synthetic fixture. It does not qualify a physical radio or a room.
+The installer checks that both programs start before it replaces anything. Linux needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12). To check where a downloaded file was built: `gh attestation verify <FILE> --repo pueo-labs/SeeFi`.
 
-## Quick start (Zero extra hardware required!)
+## Point it at your own house
 
-Run live on your own laptop's built-in Wi-Fi card right now (MAC addresses hashed with an ephemeral session nonce; SSIDs hidden by default), explore all seven 2D + 3D workstation modes, or plug in real ESP32 / HackRF hardware:
+You already own the first sensor. It's in your laptop.
 
 ```sh
-seefi scan-wifi                                # Zero-hardware live OS Wi-Fi scan (Windows/macOS/Linux)
-seefi-ui --live-wifi                           # Live scrolling 2D & 3D spectrum ([B] switches 2.4/5/6 GHz)
-seefi walkaround-localize survey.csv --out map.png  # Walk-around RSSI AP localizer (Gudmundson CRLB)
-seefi-ui                                       # Keys 1-7 or dock | Drag / [T] orbit | [C]/[F] Mode 7 | ? help
-seefi-ui --mode radar                          # Launch directly into Mode 7 Passive Bistatic Wi-Fi Radar
-seefi-ui --live-rti <MESH_LOG.csv>             # Stream recorded/piped ESP32 through-wall RTI telemetry
-seefi import-sigmf rec.sigmf-meta --stem rec   # Open a SigMF recording (also: import-rtl-power scan.csv)
-
-# Run all built-in offline physics, radar, tracker & ingestor verification suites:
-seefi doctor && seefi verify && seefi rti-verify && seefi localize-verify
-seefi holo-verify && seefi radar-verify && seefi track-verify && seefi verify-rti-stream && seefi verify-wifi-scan
+seefi-ui --live-wifi                     # your Wi-Fi neighborhood, live ([B] switches 2.4/5/6 GHz)
+seefi scan-wifi                          # the same, as text
+seefi-ui                                 # all seven views, with built-in synthetic signals
+seefi plan-layout                        # what a ring of sensors would see, before you buy one
+seefi walkaround-localize survey.csv --out map.png   # find an access point by walking around
+seefi-ui --live-rti <MESH_LOG.csv>       # people behind a wall, from an ESP32 mesh
 ```
 
-## Does it work on real radio?
+Network names are hidden and hardware addresses are scrambled by default. `seefi --help` lists the rest.
 
-Partly. Most checks in this repository use synthetic signals, so SeeFi is also run on measurements that other researchers published:
+## Seven ways to look
 
-- **Finding people by radio tomography works.** Single people were placed within 0.10–0.35 m using default settings and averaged readings. With two or three people the error was about 0.5–0.7 m.
-- **Several people at once is partly solved.** In an office with 32 radios, a new method placed most of the people it found within 0.5 m, but it often reports too few. Its uncertainty rings failed a test planned in public, so they stay uncalibrated.
-- **Measuring distance with Bluetooth works in the open.** From the tones of two still devices, the typical error was 0.2 m in sight, up to 72 m outdoors, and 0.6 m with an obstacle between them. A strong reflection can still add several meters.
-- **Motion detection is promising but unproven.** Two new detectors failed tests on recordings they had never seen. Their successor, `seefi watch-motion`, needs no calibration and raised an alarm in all 63 recordings of people moving. It was designed on those same recordings, so its own test is still to come. It also alarms 2–8% of the time in empty rooms.
+![A 3D landscape of radio signals, with a hole where nothing was recorded](docs/assets/terrain-3d.png)
 
-These are other people's recordings and qualify no hardware. Methods, limits and commands are in [field evidence](docs/field-evidence.md).
+| Key | What you see | What it takes |
+|---|---|---|
+| `1` | **Waterfall:** who is talking, on which frequency, since when | Laptop Wi-Fi, an RTL-SDR or HackRF recording, or a live HackRF |
+| `2` | **Landscape:** the same in 3D. Gaps are holes, never smoothed over | The same |
+| `3` | **Through the wall:** where people dim the signals between radios | 8–12 ESP32 boards |
+| `4` | **Transmitters:** where a signal comes from, with its uncertainty | Wi-Fi ranging, or a KrakenSDR |
+| `5` | **Fresnel zones:** the space a radio link really uses | Nothing, it's a simulation |
+| `6` | **Holography:** objects behind drywall, by focusing Wi-Fi | Two synchronized receivers |
+| `7` | **Passive radar:** movement, by the light of someone else's transmitter | Two synchronized receivers |
 
-## Two strictly separated tracks
+Drag to turn, `T` to spin, `Space` to freeze, `?` for all keys. All views run on synthetic signals out of the box and are labeled that way. [How each was checked](docs/spatial-3d-verification.md).
 
-- **Spectrum & 3D Spatial Visualization (Issues `#2` & `#3`):** see signal energy in 2D and 3D with recorded/synthetic input, zero-hardware live OS Wi-Fi scanning, receive-only HackRF Pro, multi-node ESP32 RTI meshes, or coherent UCA/dual-RX SDRs. Honest units (`dBFS (uncal)` unless calibrated), explicit acquisition gaps, explicit uncertainty regions, zero raw I/Q retention.
-- **Motion (Issue `#1`):** separately test Wi-Fi channel measurements (CSI) on a consented owned lab link using transparent non-ML baselines and a calibrated mechanical fixture. Report uncertainty and abstention (`change detected` / `no change detected` / `unavailable`), never an X-ray view or a claim that a quiet room is empty.
+## Does it work?
 
-## Documentation
+Partly, and here is exactly which part. SeeFi was run on radio measurements of real people and devices that other researchers published. For the most important tests, the method and the goals were published before the data was opened.
 
-- [Legal, Regulatory, Safety & Responsible Use Notice](docs/legal-and-responsible-use.md) — warranty disclaimer, FCC/ETSI/ISED RF compliance, consent & privacy boundaries, and SDR front-end hardware input-power safety.
-- [Hardware & Live Sensing Guide (Zero Python)](docs/hardware-mesh-guide.md) — `$0` laptop Wi-Fi scanning & walk-around localization, copy-pasteable pure-C ESP-NOW firmware for an 8–12 node through-wall ESP32 RTI mesh (`seefi live-rti`), ESP32-S3/C5 CSI bench (`seefi live-csi`), and HackRF Pro / KrakenSDR notes.
-- [Plan a sensor layout before you buy](docs/planning-a-layout.md) — see which parts of a room a set of nodes would cover, compare layouts, and find the best place for one more.
-- [Opening recordings from other tools](docs/opening-recordings.md) — RTL-SDR `rtl_power` scans, SigMF recordings and `hackrf_sweep` files.
-- [SeeFi in a browser](docs/browser-viewer.md) — one offline page that opens recordings, with nothing to install.
-- [Field evidence](docs/field-evidence.md) — SeeFi's solver, motion detectors and Bluetooth ranging, tested on published recordings.
-- [3D spatial & EM physics verification](docs/spatial-3d-verification.md) — mathematical derivations, 6-gate holography, 6-gate passive radar, 5-gate Kalman/Student-$t$/Hungarian/RF-SLAM tracker, 5-element KrakenSDR UCA MUSIC + DF triangulation + hyperbolic TDOA, and pure-CPU 3D redraw benchmarks.
-- [2D visual verification, Gate G1 stills & desktop benchmarks](docs/visual-verification.md) — `1440×860` studio-metrology hero, paused hop/burst/gap, zoomed help overlay, `800×600`, high-contrast monochrome, matched textual summary, and `seefi-ui` `p99` redraw latency.
-- [Engineering roadmap & wave schedule](docs/roadmap.md) — locked ADRs, completed Waves 0–38 (`v0.11.0`), and physical hardware qualification track.
-- [HackRF Pro receive-only bench qualification runbook](docs/bench-hackrf-qualification.md) — receive-only `hackrf_sweep` adapter, recorded Windows x64 `HackRF Pro r1.2` (`fw 2026.01.3`) smoke test (`120 sweeps/s` @ 2.4 GHz, `12 GHz/s` @ 5 GHz, `0` drops/gaps), and open calibrated-CW Gate G3 checklist.
-- [Track 2 offline CSI verification & Gate G4 baselines](docs/csi-offline-verification.md) — 4 frozen zero-dep non-ML baselines (`b1-espectre-mvs`, `b2-rmt-eigen`, `b3-widetect-acf`, `b4-cusum-glrt`), cross-day Garwood/Clopper–Pearson evaluation, spillover gate, and abstention verification on synthetic physics fixtures.
-- [Consented lab ESP32-S3 / ESP32-C5 CSI bench runbook](docs/bench-csi-qualification.md) — MAC-scrubbing USB-UART streaming ingestor, calibrated vertical-cylinder fixture, multi-day holdout & spillover gate protocol (physical hardware bench run pending owned equipment).
-- [Research and test plan](docs/research.md) · [How Wi-Fi sensing works](docs/how-wifi-sensing-works.md) · [Visual direction](docs/visual-direction.md).
-- [PhD-level foundational library](docs/foundations/README.md) — **16 monographs (~10,400 lines)** covering RF propagation, SDR spectral estimation, Wi-Fi CSI/802.11bf, detection theory & privacy, perceptual color science, harmonic/inverse math, EM scattering, art in technology, open-source teardown, minimal-dependency Rust architecture, Radio Tomographic Imaging & inverse scattering, MUSIC/ESPRIT/SpotFi/FTM array processing, Wi-Fi holography & passive radar, zero-dep safe-Rust 3D rendering, multi-sensor RF fusion/Kalman tracking/RF-SLAM, and cyclostationary spectrum sensing & RF fingerprinting limits.
+| Question | Result |
+|---|---|
+| Find one person | **Yes.** Within 0.10–0.35 m in one lab, about 0.55 m in a harder office |
+| Find several people | **Partly.** One or two are usually counted right in an office with 32 radios. Three or four are not |
+| Say how sure it is | **Not yet.** The rings around people failed a public test, so they're labeled uncalibrated |
+| Measure distance with Bluetooth | **Mostly.** 0.2 m typical error in sight, 0.6 m obstructed. Reflections can add meters |
+| Notice motion | **Unproven.** Two detectors failed. The third caught all 63 recordings of movement, but was designed on them, and raises alarms 2–8% of the time in empty rooms |
 
-## Legal, Regulatory & Responsible Use Notice
+These are replays of other people's recordings. No hardware has been qualified. [Everything, including the failures](docs/field-evidence.md).
 
-> **Provided "AS IS" for educational, scientific, and hobbyist RF experimentation only** (MIT OR Apache-2.0). **Not certified or suitable for life-safety, medical/vital-sign monitoring, intrusion/security alarms, emergency response, or covert/non-consensual surveillance.** Operate live SDR, Wi-Fi, or ESP32 sensing strictly inside owned or explicitly consented spaces and in compliance with local RF & privacy laws (FCC Part 15, ETSI/CE, ISED, etc.). Never connect transmitters directly to an SDR RX port without adequate attenuation (keep a HackRF input at or below `-5 dBm`). See [docs/legal-and-responsible-use.md](docs/legal-and-responsible-use.md) for full terms, safety rules, and privacy boundaries.
+## What it won't do
 
-Pure-Rust, minimal-dependency architecture: **`0` external crates** in `seefi-core`, `seefi-cli` and `seefi-web`, and only **`winit` + `softbuffer`** in `seefi-ui` (`#![forbid(unsafe_code)]` everywhere except the function exports `seefi-web` needs, zero GPU crates, zero Python anywhere in the repo or CI — enforced automatically by `seefi repo-check`). No account, telemetry, background capture, sharing, or Electron.
+- **Say a room is empty.** Radio can miss someone. A quiet room is only a quiet room.
+- **Guess during a gap.** Where nothing was recorded, it draws a hole.
+- **Draw people-shaped people.** It doesn't see them, so it doesn't pretend to.
+- **Phone home.** No account, no telemetry, no cloud.
+- **Be your alarm or your doctor.** It isn't certified for safety, security or medical use. Use it only where you have permission.
 
-**Status:** `v0.11.0`, Waves 0–38. CI checks Linux, macOS and Windows. A HackRF Pro r1.2 smoke test has been run on Windows. No calibrated bench has: HackRF frequency accuracy, ESP32 motion detection, the ESP32 mesh and coherent arrays all remain unqualified. The tools to record and judge those bench runs are included (`csi-freeze`, `csi-qualify`, `hackrf-cw`, `rti-soak`, `rti-accuracy`, `array-phase`).
+## Read more
+
+**Start here:** [How Wi-Fi sensing works](docs/how-wifi-sensing-works.md) · [Browser viewer](docs/browser-viewer.md) · [Opening recordings](docs/opening-recordings.md) · [Planning a sensor layout](docs/planning-a-layout.md) · [Hardware guide](docs/hardware-mesh-guide.md)
+
+**The proof:** [Field evidence](docs/field-evidence.md) · [3D and physics checks](docs/spatial-3d-verification.md) · [2D checks and speed](docs/visual-verification.md) · [Motion detector checks](docs/csi-offline-verification.md)
+
+**On the bench:** [HackRF Pro](docs/bench-hackrf-qualification.md) · [ESP32 motion sensing](docs/bench-csi-qualification.md)
+
+**Going deep:** [Roadmap](docs/roadmap.md) · [Research plan](docs/research.md) · [16 monographs on the theory](docs/foundations/README.md) · [Visual direction](docs/visual-direction.md) · [How SeeFi talks](docs/voice.md)
+
+**Under the hood:** pure Rust. The core, the command line and the browser viewer use no external crates. The desktop app uses two, `winit` and `softbuffer`. There is no GPU code and no Python. `seefi doctor` and `seefi verify` check an installation on synthetic signals.
+
+## Legal and responsible use
+
+> **Provided "as is" for education, science and hobby radio** (MIT OR Apache-2.0). **Not for life safety, medical or vital-sign monitoring, intrusion or security alarms, emergency response, or covert or non-consensual surveillance.** Use live sensing only in spaces you own or where everyone has agreed, and follow local radio and privacy law. Never connect a transmitter directly to a receiver without enough attenuation (keep a HackRF input at or below `-5 dBm`). The full terms are in [legal and responsible use](docs/legal-and-responsible-use.md).
+
+**Status:** `v0.11.0`. CI checks Linux, macOS and Windows. A HackRF Pro has passed a smoke test on Windows. No calibrated bench test has been run, so HackRF frequency accuracy, ESP32 motion sensing, the ESP32 mesh and coherent arrays remain unqualified.

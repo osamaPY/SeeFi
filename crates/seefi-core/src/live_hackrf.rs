@@ -439,6 +439,9 @@ pub struct LiveSessionSummary {
     pub ended_abnormally: bool,
 }
 
+/// The whole 6 GHz range at the finest bin width HackRF offers (2,445 Hz) stays below this.
+const MAX_LIVE_BINS: usize = 4_000_000;
+
 /// Incremental streaming assembler for interleaved `hackrf_sweep` CSV quarter-bands.
 struct StreamingSweepAssembler {
     gain: Option<GainConfig>,
@@ -495,6 +498,9 @@ impl StreamingSweepAssembler {
         }
         let span = self.global_high - self.global_low;
         let total_bins = ((span + self.ref_bin_width / 2) / self.ref_bin_width).max(1) as usize;
+        if total_bins > MAX_LIVE_BINS {
+            return None;
+        }
         let mut unified = vec![BinSample::Missing; total_bins];
 
         for (hz_low, bins) in chunks {

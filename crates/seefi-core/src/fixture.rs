@@ -17,13 +17,13 @@ use crate::units::{
 
 /// Deterministic PCG32 (XSH-RR) generator with fixed seed/stream for cross-platform bit parity.
 #[derive(Debug, Clone)]
-struct Pcg32 {
+pub(crate) struct Pcg32 {
     state: u64,
     inc: u64,
 }
 
 impl Pcg32 {
-    fn new(seed: u64, stream: u64) -> Self {
+    pub(crate) fn new(seed: u64, stream: u64) -> Self {
         let mut rng = Self {
             state: 0,
             inc: (stream << 1) | 1,
@@ -45,7 +45,7 @@ impl Pcg32 {
     }
 
     /// Uniform float in `(0, 1]` avoiding `0.0` so `ln()` is always finite.
-    fn next_f64_open0(&mut self) -> f64 {
+    pub(crate) fn next_f64_open0(&mut self) -> f64 {
         let v = (f64::from(self.next_u32()) + 0.5) / 4_294_967_296.0;
         v.clamp(1e-12, 1.0)
     }
@@ -65,7 +65,7 @@ impl Pcg32 {
     /// `P_avg = (1/K) * sum_{k=1..K} |Z_k|^2`, which follows a scaled noncentral
     /// chi-squared distribution with `2K` degrees of freedom (and reduces to Gamma(`K`, `sigma^2/K`)
     /// when `amp = 0`).
-    fn sample_averaged_bin_power(
+    pub(crate) fn sample_averaged_bin_power(
         &mut self,
         noise_power_lin: f64,
         signal_power_lin: f64,
@@ -138,11 +138,11 @@ pub const CANONICAL_V1_SPEC: CanonicalFixtureSpec = CanonicalFixtureSpec {
     gap_end_ms: 11_200,
 };
 
-fn db_to_lin(db: f64) -> f64 {
+pub(crate) fn db_to_lin(db: f64) -> f64 {
     10.0_f64.powf(db / 10.0)
 }
 
-fn lin_to_db(lin: f64) -> f32 {
+pub(crate) fn lin_to_db(lin: f64) -> f32 {
     (10.0 * lin.max(1e-20).log10()) as f32
 }
 

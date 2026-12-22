@@ -18,7 +18,7 @@
 
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufReader};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -49,7 +49,7 @@ use seefi_core::render3d::{
 };
 use seefi_core::replay::read_paired_replay;
 use seefi_core::rti::{RtiReconstruction, RtiRoomGeometry, RtiSolver, canonical_rti_scatterers};
-use seefi_core::rti_ingest::{RtiMeshTracker, parse_room_topology_json, parse_rti_mesh_line};
+use seefi_core::rti_ingest::{RtiMeshTracker, for_each_rti_packet, parse_room_topology_json};
 use seefi_core::scene_fresnel::{Fresnel3DConfig, render_fresnel_3d};
 use seefi_core::scene_holography::{Holography3DConfig, render_holography_3d};
 use seefi_core::scene_localize::{Localize3DConfig, render_emitters_3d};
@@ -71,6 +71,8 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
+/// A mesh that delivers no picture for this long is reported as silent.
+const RTI_SILENCE: Duration = Duration::from_secs(5);
 const LIVE_RING_MAX_ENTRIES: usize = 400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,9 +211,10 @@ struct InstrumentApp {
     cached_radar: Option<(i32, RadarFixtureKind, PassiveRadarFrame)>,
     anim_time_sec: f32,
     rti_solver: Option<RtiSolver>,
-    live_rti_active: bool,
+    /// Where the mesh packets come from: a device is `Live`, an ordinary file is `Replay`.
+    live_rti: Option<SourceKind>,
     live_rti_rx: Option<Receiver<RtiReconstruction>>,
-    live_rti_recon: Option<RtiReconstruction>,
+    live_rti_recon: Option<(Instant, RtiReconstruction)>,
     live_wifi_rx: Option<Receiver<Vec<WifiScanObservation>>>,
     live_wifi_band: WifiBand,
     live_wifi_history: Vec<Vec<WifiScanObservation>>,
@@ -284,7 +287,7 @@ impl InstrumentApp {
             cached_radar: None,
             anim_time_sec: 0.0,
             rti_solver: RtiSolver::build_default(RtiRoomGeometry::default()).ok(),
-            live_rti_active: false,
+            live_rti: None,
             live_rti_rx: None,
             live_rti_recon: None,
             live_wifi_rx: None,
@@ -346,7 +349,7 @@ impl InstrumentApp {
             cached_radar: None,
             anim_time_sec: 0.0,
             rti_solver: RtiSolver::build_default(RtiRoomGeometry::default()).ok(),
-            live_rti_active: false,
+            live_rti: None,
             live_rti_rx: None,
             live_rti_recon: None,
             live_wifi_rx: None,
@@ -381,7 +384,7 @@ impl InstrumentApp {
     }
 
     const fn is_live_input(&self) -> bool {
-        self.live_session.is_some() || self.live_wifi_rx.is_some() || self.live_rti_active
+        self.live_session.is_some() || self.live_wifi_rx.is_some() || self.live_rti.is_some()
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
@@ -396,7 +399,9 @@ impl InstrumentApp {
             "SeeFi {} — {} · {} [{}]",
             env!("CARGO_PKG_VERSION"),
             self.mode.label(),
-            self.timeline.source().badge(),
+            self.live_rti
+                .unwrap_or_else(|| self.timeline.source())
+                .badge(),
             self.timeline.calibration().power_unit().display_label()
         ));
     }
@@ -531,7 +536,17 @@ impl InstrumentApp {
         // 2. Poll live multi-node ESP32 RTI mesh frames
         if let Some(rx) = self.live_rti_rx.as_ref() {
             while let Ok(recon) = rx.try_recv() {
-                self.live_rti_recon = Some(recon);
+                self.live_rti_recon = Some((Instant::now(), recon));
+                changed = true;
+            }
+            // Never keep showing people as live after the mesh goes quiet.
+            if self.live_rti == Some(SourceKind::Live)
+                && self
+                    .live_rti_recon
+                    .take_if(|(at, _)| at.elapsed() > RTI_SILENCE)
+                    .is_some()
+            {
+                self.show_toast("NO DATA FROM THE MESH");
                 changed = true;
             }
         }
@@ -611,13 +626,13 @@ impl InstrumentApp {
                     .rti_solver
                     .as_ref()
                     .ok_or_else(|| "RTI solver failed to initialize".to_owned())?;
-                if self.live_rti_active {
+                if let Some(source) = self.live_rti {
                     let recon = match self.live_rti_recon.as_ref() {
-                        Some(r) => r.clone(),
+                        Some((_, r)) => r.clone(),
                         None => {
                             let empty = vec![None; solver.links.len()];
                             solver
-                                .reconstruct_masked(SourceKind::Live, &empty)
+                                .reconstruct_masked(source, &empty)
                                 .map_err(|e| e.to_string())?
                         }
                     };
@@ -1640,11 +1655,15 @@ fn main() -> ExitCode {
             };
 
             // Validate file source synchronously on main thread (never silently fall back to synthetic!)
-            let opened_file = if source_spec == "-" {
-                None
+            let (opened_file, source) = if source_spec == "-" {
+                (None, SourceKind::Live)
             } else {
                 match File::open(&source_spec) {
-                    Ok(f) => Some(f),
+                    // An ordinary file is a recording. A serial device or pipe is live.
+                    Ok(f) if f.metadata().is_ok_and(|m| m.is_file()) => {
+                        (Some(f), SourceKind::Replay)
+                    }
+                    Ok(f) => (Some(f), SourceKind::Live),
                     Err(e) => {
                         eprintln!("error opening --live-rti source '{source_spec}': {e}");
                         return ExitCode::FAILURE;
@@ -1665,31 +1684,28 @@ fn main() -> ExitCode {
                 let mut tracker = RtiMeshTracker::new(bg_solver, 5, 2500);
                 let total_links = tracker.solver.links.len().max(1);
                 let mut counter = 0usize;
-                let mut process_line = |line: &str| {
-                    if let Ok(Some(pkt)) = parse_rti_mesh_line(line)
-                        && tracker.push_packet(pkt).is_some()
-                    {
+                let push = |pkt| {
+                    if tracker.push_packet(pkt).is_some() {
                         counter += 1;
                         if tracker.is_calibrated() && counter >= total_links {
                             counter = 0;
-                            if let Ok(Some(recon)) = tracker.reconstruct_now(SourceKind::Live) {
-                                let _ = tx.send(recon);
+                            if let Some(recon) = tracker.reconstruct_now(source)? {
+                                // The window is gone when nobody receives.
+                                return Ok(tx.send(recon).is_ok());
                             }
                         }
                     }
+                    Ok(true)
                 };
-                if let Some(file) = opened_file {
-                    for line in BufReader::new(file).lines().map_while(Result::ok) {
-                        process_line(&line);
-                    }
-                } else {
-                    let stdin = io::stdin();
-                    for line in stdin.lock().lines().map_while(Result::ok) {
-                        process_line(&line);
-                    }
+                let read = match opened_file {
+                    Some(file) => for_each_rti_packet(BufReader::new(file), push),
+                    None => for_each_rti_packet(io::stdin().lock(), push),
+                };
+                if let Err(e) = read {
+                    eprintln!("error reading the mesh stream: {e}");
                 }
                 if tracker.is_calibrated()
-                    && let Ok(Some(recon)) = tracker.reconstruct_now(SourceKind::Live)
+                    && let Ok(Some(recon)) = tracker.reconstruct_now(source)
                 {
                     let _ = tx.send(recon);
                 }
@@ -1703,7 +1719,7 @@ fn main() -> ExitCode {
                 }
             };
             app.rti_solver = Some(solver);
-            app.live_rti_active = true;
+            app.live_rti = Some(source);
             app.live_rti_rx = Some(rx);
 
             let Ok(event_loop) = EventLoop::new() else {

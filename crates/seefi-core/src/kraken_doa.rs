@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::error::CoreError;
+use crate::error::{CoreError, printable};
 use crate::localize::{DfBearingObservation, PassiveGeoFix2D, solve_bearing_triangulation_2d};
 
 const EARTH_RADIUS_M: f64 = 6_371_008.8;
@@ -57,7 +57,7 @@ pub fn parse_kraken_row(line: &str) -> Result<KrakenBearing, CoreError> {
         unix_ms: num(0, "timestamp")? as u64,
         true_bearing_deg: (num(1, "bearing")? + num(10, "heading")?).rem_euclid(360.0),
         freq_hz: num(4, "frequency")? as u64,
-        station_id: f[7].to_owned(),
+        station_id: printable(f[7]),
         lat_deg: lat,
         lon_deg: lon,
     })

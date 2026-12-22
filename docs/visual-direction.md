@@ -1,5 +1,7 @@
 # SeeFi visual direction
 
+How SeeFi looks. [How SeeFi talks](voice.md) covers the words.
+
 **A room in radio light.** The data is the spectacle. Make a tool someone would leave open while tuning a radio because it is both gorgeous and easy to read. Think charcoal anodized aluminum, warm white type, a deep blue field and narrow amber highlights. Not glowing cards over a stock radar, not a cyberpunk dashboard, and no fake 3D silhouette.
 
 ## One signature screen first

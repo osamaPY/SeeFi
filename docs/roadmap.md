@@ -1,6 +1,6 @@
 # Engineering Roadmap & Wave Schedule
 
-> **Current status (`v0.6.0`, Waves 0–32 complete):** all software gates pass in CI on Linux, macOS and Windows, with `0` external crates in `seefi-core` and `seefi-cli`. The solver and motion detectors have now been tested on [published measurements of real people](field-evidence.md): finding people works, and motion detection does not work well enough yet. A receive-only HackRF Pro r1.2 smoke test has been run. No calibrated bench has, so HQ-1 to HQ-4 below remain open.
+> **Current status (`v0.11.0`, Waves 0–40 complete):** all software gates pass in CI on Linux, macOS and Windows, with `0` external crates in `seefi-core`, `seefi-cli` and `seefi-web`. The solver, motion detectors and ranging have been tested on [published measurements](field-evidence.md): finding one person and measuring distance work, several people work partly, and motion detection is unproven. A receive-only HackRF Pro r1.2 smoke test has been run. No calibrated bench has, so HQ-1 to HQ-4 below remain open.
 
 See [Legal, Regulatory, Safety & Responsible Use Notice](legal-and-responsible-use.md) before operating any live RF hardware.
 
@@ -10,8 +10,8 @@ See [Legal, Regulatory, Safety & Responsible Use Notice](legal-and-responsible-u
 
 | ADR | Decision | Enforcement |
 |---|---|---|
-| **ADR-1 — Pure Rust First, Zero Python** | All DSP, inverse solvers, 2D/3D rasterization, PNG/SVG export, CLI, desktop GUI, and repository verification are written in safe Rust (`#![forbid(unsafe_code)]`, `unwrap`/`expect`/`panic` denied outside tests). Optional microcontroller companion sketches are pure C. | Automated CI gate (`seefi repo-check` forbids `.py` / Python tooling). |
-| **ADR-2 — Minimal Dependencies** | **`0` external crates** in `seefi-core` and `seefi-cli`. `seefi-ui` uses strictly `winit` + `softbuffer` (`<= 120` transitive crates in `Cargo.lock`, zero GPU shader crates, zero Electron/Qt). | Automated CI gate (`seefi repo-check` inspects `Cargo.toml` & `Cargo.lock`). |
+| **ADR-1 — Pure Rust First, Zero Python** | All DSP, inverse solvers, 2D/3D rasterization, PNG/SVG export, CLI, desktop GUI, and repository verification are written in safe Rust (`#![forbid(unsafe_code)]`, except the exports of the browser viewer; `unwrap`/`expect`/`panic` denied outside tests). Optional microcontroller companion sketches are pure C. | Automated CI gate (`seefi repo-check` forbids `.py` / Python tooling). |
+| **ADR-2 — Minimal Dependencies** | **`0` external crates** in `seefi-core`, `seefi-cli` and `seefi-web`. `seefi-ui` uses strictly `winit` + `softbuffer` (`<= 120` transitive crates in `Cargo.lock`, zero GPU shader crates, zero Electron/Qt). | Automated CI gate (`seefi repo-check` inspects `Cargo.toml` & `Cargo.lock`). |
 | **ADR-3 — Shared Deterministic CPU Rasterizer** | Headless CLI stills (`seefi render`, `seefi render-3d`) and live desktop GUI (`seefi-ui`) execute the exact same pure-Rust Oklab 2D/3D CPU rasterizer (Reverse-Z `1/z` depth buffer, SDF vector typography), ensuring bit-exact reproducibility across Linux, macOS, and Windows. | Gate G1 + Gate G2 parity tests in 3-OS CI. |
 | **ADR-4 — Aperture-Honest 2D & 3D Provenance** | Every output embeds compile-time `SourceKind` (`Synthetic`, `Replay`, `Live`) and `CalibrationState` (`Uncalibrated` `dBFS (uncal)` vs. `CalibratedDbm`). 3D spatial modes strictly match visual degrees of freedom to physical sensor aperture (explicit 90%/95% uncertainty regions, Rayleigh bounds, zero camera-trained human skeletons). | Compile-fail doctests + runtime invariants (`seefi self-check`). |
 | **ADR-5 — Strict Track Separation & Privacy Boundary** | Track 1 (Spectrum & 3D Spatial Visualization) and Track 2 (Consented CSI Tri-State Motion: `change` / `no change` / `unavailable`, never claiming an empty room) remain strictly separated. Raw MACs/BSSIDs are scrubbed at parser boundaries; raw I/Q captures are blocked from git. | `seefi repo-check` + `verify-csi-stream` + `verify-wifi-scan`. |
@@ -33,7 +33,9 @@ flowchart LR
     W22 --> W23["Waves 23-28: bench tools\nfor every hardware gate"]
     W23 --> W29["Waves 29-30: v0.5.0\ntested on real recordings"]
     W29 --> W31["Waves 31-32: v0.6.0\nfaster 3D, RTL-SDR and SigMF"]
-    W31 -. "Owned Lab Hardware" .-> HQ["Physical Qualification\nHQ-1 HackRF CW | HQ-2 CSI | HQ-3 RTI | HQ-4 UCA"]
+    W31 --> W33["Waves 33-37: v0.7.0-v0.10.0\nlive motion watch, layout planner,\nbrowser viewer, Bluetooth ranging"]
+    W33 --> W38["Waves 38-40: v0.11.0\nseveral people, a case to solve,\nbug hunt and security review"]
+    W38 -. "Owned Lab Hardware" .-> HQ["Physical Qualification\nHQ-1 HackRF CW | HQ-2 CSI | HQ-3 RTI | HQ-4 UCA"]
 ```
 
 ---
@@ -144,6 +146,17 @@ Every wave below stays **100% pure Rust, `0` external crates in `seefi-core`/`se
 - Live radio tomography now places people instead of picking peaks from the image, and decides how many there are ([evidence](field-evidence.md)). `field-people` runs it on three published datasets.
 - In a test planned in public, the rings held two and three people more than 90% of the time and the empty office stayed empty. One person in a second office was held only 72% of the time, so the test failed and the rings stay uncalibrated.
 - The count was improved afterwards. That still needs a test on new data.
+
+### Wave 39 — A story worth opening (`v0.11.0`, `Done`)
+- The browser viewer has a mystery to solve, "Who killed movie night?". It teaches how to read a waterfall by tapping the suspects in it.
+- The README starts with what SeeFi is for. [How SeeFi talks](voice.md) says where jokes go, and where they never do.
+
+### Wave 40 — Bug hunt and security review (`v0.11.0`, `Done`)
+- **Live radio tomography could show old data as live.** After a gateway restart, one garbled time or one stray byte, the picture froze or went blind. The tracker now follows a restart, needs a second packet before it believes a large jump in time, and reads any byte. The desktop app stops showing people when the mesh goes silent, and labels a recorded file as a replay.
+- **Damaged or hostile files.** A few hundred bytes could ask for gigabytes of memory or run for minutes. Sweep recordings, room files and MAT files now have limits, and text from files can no longer send commands to the terminal. Room files are limited to 50 m and 32 nodes.
+- **Releases.** Only the last release job can write to the repository, every action is pinned to a commit, and each file is signed with where it was built. From `v0.11.0`, `gh attestation verify <FILE> --repo pueo-labs/SeeFi` checks it.
+- **Installer.** It stops if it cannot back up the installed version. Before, two failures together could delete it.
+- **Smaller fixes.** `rtl_power` scans survive the autumn clock change, and the browser viewer zooms around the pointer and shows errors during a case.
 
 ---
 

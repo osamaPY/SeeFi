@@ -4,12 +4,13 @@
 //! functions in [`exports`] make it available to the page in `page.html`. Nothing here can reach
 //! the network or the disk: the page hands over the bytes of files the user picked.
 
+use seefi_core::case_file::Case;
 use seefi_core::error::CoreError;
 use seefi_core::fixture::generate_canonical_v1;
 use seefi_core::hackrf_sweep::{HackRfSweepImportConfig, import_hackrf_sweep_csv};
 use seefi_core::palette::PaletteKind;
 use seefi_core::render::{
-    FrameBuffer, RenderConfig, ScaleBounds, plot_x_bounds, render_instrument,
+    FrameBuffer, RenderConfig, ScaleBounds, plot_x_bounds, render_instrument, waterfall_y_bounds,
 };
 use seefi_core::render3d::OrbitCamera;
 use seefi_core::replay::decode_paired_replay;
@@ -62,6 +63,29 @@ impl Viewer {
         let mut viewer = Self::new(generate_canonical_v1()?.1)?;
         viewer.scale = ScaleBounds::default();
         Ok(viewer)
+    }
+
+    /// The recording of "Who killed movie night?" and the case itself.
+    pub fn case() -> Result<(Self, Case), CoreError> {
+        let (case, timeline) = Case::open()?;
+        let mut viewer = Self::new(timeline)?;
+        viewer.scale = ScaleBounds::default();
+        Ok((viewer, case))
+    }
+
+    /// Frequency and moment at a point of the waterfall, if the point is inside it.
+    #[must_use]
+    pub fn spot(&self, (x, y): (f64, f64), width: u32, height: u32) -> Option<(u64, u64)> {
+        let share = |v: f64, (start, length): (i32, i32)| {
+            let s = (v - f64::from(start)) / f64::from(length);
+            (0.0..1.0).contains(&s).then_some(s)
+        };
+        let across = share(x, plot_x_bounds(width))?;
+        let down = share(y, waterfall_y_bounds(height))?;
+        let hz = self.view.0 + (across * (self.view.1 - self.view.0) as f64) as u64;
+        // The newest moment is at the top.
+        let shown = self.at_ms.saturating_sub(self.span_ms.0);
+        Some((hz, self.at_ms - (down * shown as f64) as u64))
     }
 
     /// Open the files the user picked. Formats are recognized by name, then by content.
@@ -282,6 +306,7 @@ impl Viewer {
 #[allow(unsafe_code)]
 pub mod exports {
     use super::{PickedFile, View, Viewer};
+    use seefi_core::case_file::Case;
     use seefi_core::error::CoreError;
     use seefi_core::fixture::generate_canonical_v1;
     use seefi_core::render::{RenderConfig, render_instrument};
@@ -293,6 +318,7 @@ pub mod exports {
         input: Vec<u8>,
         files: Vec<PickedFile>,
         viewer: Option<Viewer>,
+        case: Option<Case>,
         /// Last text result: a description, a digest or an error.
         text: String,
         rgba: Vec<u8>,
@@ -367,6 +393,80 @@ pub mod exports {
             p.viewer = Some(viewer);
             Ok(text)
         })
+    }
+
+    /// The buttons of a scene on the first line, then what the narrator says.
+    fn told(case: &Case) -> String {
+        let scene = case.scene();
+        format!("{}\n{}", scene.buttons.join("|"), scene.text)
+    }
+
+    /// Run one move in the case. Returns 2 with the next scene as text, 1 with a remark, or 0.
+    fn play(f: impl FnOnce(&mut Case, &mut Viewer) -> Option<&'static str>) -> u32 {
+        PAGE.with_borrow_mut(|p| {
+            let (Some(case), Some(viewer)) = (&mut p.case, &mut p.viewer) else {
+                return 0;
+            };
+            let remark = f(case, viewer);
+            p.text = remark.map_or_else(|| told(case), str::to_owned);
+            2 - u32::from(remark.is_some())
+        })
+    }
+
+    /// Open "Who killed movie night?". The text is its first scene.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_case_start() -> u32 {
+        run(|p| {
+            let (viewer, case) = Viewer::case()?;
+            let text = told(&case);
+            p.viewer = Some(viewer);
+            p.case = Some(case);
+            Ok(text)
+        })
+    }
+
+    /// Tap the image, which is `width` by `height` pixels. Returns as [`play`] does. A tap outside
+    /// the waterfall does nothing.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_case_tap(x: f64, y: f64, width: u32, height: u32) -> u32 {
+        let spot = PAGE.with_borrow(|p| p.viewer.as_ref()?.spot((x, y), width, height));
+        let Some((hz, ms)) = spot else {
+            return 0;
+        };
+        play(|case, viewer| {
+            viewer.cursor_hz = None;
+            case.tap(case.who(hz, ms))
+        })
+    }
+
+    /// Press a button of the current scene.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_case_press(button: u32) -> u32 {
+        play(|case, viewer| {
+            viewer.cursor_hz = None;
+            case.press(button as usize)
+        })
+    }
+
+    /// Point out the answer with the cursor and go on.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_case_give_up() -> u32 {
+        play(|case, viewer| {
+            viewer.cursor_hz = case.give_up();
+            None
+        })
+    }
+
+    /// How far the recording may play in this scene, in milliseconds.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_case_until_ms() -> f64 {
+        PAGE.with_borrow(|p| p.case.as_ref().map_or(0.0, |c| c.scene().until_ms as f64))
+    }
+
+    /// Text description of the open recording.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_describe() -> u32 {
+        run(|p| Ok(viewer(p)?.describe()))
     }
 
     /// Draw into the image buffer as RGBA.
@@ -516,6 +616,39 @@ mod tests {
         assert!(error(&[file("photo.jpg", &[0xFF, 0xD8, 0xFF])]).contains("not a text file"));
         assert!(error(&[]).contains("one recording"));
         assert!(error(&[file("notes.txt", b"hello")]).contains("does not look like"));
+    }
+
+    /// Plays the case through the picture: finds a pixel for each suspect and taps it.
+    #[test]
+    fn the_case_can_be_solved_by_tapping() {
+        use seefi_core::case_file::Need;
+        let (mut v, mut case) = Viewer::case().unwrap();
+        let (width, height) = (520, 700);
+        let mut taps = 0;
+        for _ in 0..13 {
+            let scene = case.scene();
+            v.seek(scene.until_ms);
+            match scene.need {
+                Need::Button(b) => assert_eq!(case.press(b), None),
+                Need::Tap(who) => {
+                    let hits = (0..height)
+                        .step_by(4)
+                        .flat_map(|y| (0..width).step_by(4).map(move |x| (x, y)))
+                        .filter(|&(x, y)| {
+                            v.spot((f64::from(x), f64::from(y)), width, height)
+                                .is_some_and(|(hz, ms)| case.who(hz, ms) == who)
+                        })
+                        .count();
+                    // Big enough to hit with a finger.
+                    assert!(hits >= 100, "{who:?} has {hits} spots");
+                    assert_eq!(case.tap(who), None);
+                    taps += 1;
+                }
+            }
+        }
+        assert_eq!(taps, 5);
+        assert_eq!(v.spot((5.0, 300.0), width, height), None);
+        assert_eq!(v.spot((300.0, 20.0), width, height), None);
     }
 
     #[test]

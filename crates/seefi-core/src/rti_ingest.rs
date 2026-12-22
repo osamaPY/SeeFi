@@ -6,7 +6,7 @@
 //! `RtiSolver::reconstruct_masked` (preventing Monograph #11 MNAR target erasure), and supports
 //! custom room/node topologies via a zero-dependency JSON parser.
 
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 
 use std::collections::VecDeque;
 
@@ -43,6 +43,67 @@ pub struct RoomTopology {
     pub nodes: Vec<RtiNode>,
 }
 
+/// A step back of more than this is a gateway restart or a garbled line, not a late report.
+const MAX_LATE_MS: u64 = 1_000;
+/// A step forward of more than this is a long outage or a garbled line.
+const MAX_SILENCE_MS: u64 = 60_000;
+/// How close two packets must be to agree that the clock really moved.
+const CLOCK_AGREEMENT_MS: u64 = 10_000;
+/// Milliseconds beyond this (285,000 years) are garbage.
+const MAX_CLOCK_MS: u64 = 1 << 53;
+/// Largest room side and coordinate in a room file.
+const MAX_ROOM_M: f32 = 50.0;
+/// Most nodes in a room file. Work grows with the sixth power of the node count.
+const MAX_NODES: usize = 32;
+/// Longest accepted telemetry line. Real ones are under 100 bytes.
+const MAX_LINE_BYTES: u64 = 4_096;
+
+/// Turns the gateway's `millis()` into a timeline that never jumps back.
+///
+/// The gateway restarts from zero after a power cut, and a serial line can garble one number.
+/// Either would leave the room frozen on old data. So one packet with a large step is ignored
+/// until a second one agrees with it.
+#[derive(Debug, Clone, Default)]
+struct GatewayClock {
+    offset_ms: u64,
+    now_ms: Option<u64>,
+    /// Raw time of a packet that jumped and waits for a second one.
+    jumped_to: Option<u64>,
+    resets: u64,
+}
+
+impl GatewayClock {
+    fn place(&mut self, raw_ms: u64) -> Option<u64> {
+        if raw_ms > MAX_CLOCK_MS {
+            return None;
+        }
+        let Some(now) = self.now_ms else {
+            self.now_ms = Some(raw_ms);
+            return Some(raw_ms);
+        };
+        let mut ts = raw_ms + self.offset_ms;
+        let back = ts + MAX_LATE_MS < now;
+        if back || ts > now + MAX_SILENCE_MS {
+            let Some(first) = self
+                .jumped_to
+                .filter(|j| j.abs_diff(raw_ms) <= CLOCK_AGREEMENT_MS)
+            else {
+                self.jumped_to = Some(raw_ms);
+                return None;
+            };
+            if back {
+                // The restart happened at the latest when the first of the two packets left.
+                self.offset_ms = now.saturating_sub(first);
+                ts = raw_ms + self.offset_ms;
+                self.resets += 1;
+            }
+        }
+        self.jumped_to = None;
+        self.now_ms = Some(now.max(ts));
+        Some(ts)
+    }
+}
+
 /// Streaming baseline & masked tomographic reconstruction state for a live RTI mesh.
 #[derive(Debug, Clone)]
 pub struct RtiMeshTracker {
@@ -65,7 +126,7 @@ pub struct RtiMeshTracker {
     /// Reports from the last `average_ms`, oldest first.
     recent: Vec<VecDeque<(u64, f32)>>,
     last_seen_ms: Vec<u64>,
-    latest_ts_ms: u64,
+    clock: GatewayClock,
     packets_applied: usize,
     pub(crate) unknown_link_packets: usize,
 }
@@ -108,7 +169,7 @@ impl RtiMeshTracker {
             noise_floor_db: vec![RSSI_STEP_STD_DB; m],
             recent: vec![VecDeque::new(); m],
             last_seen_ms: vec![0; m],
-            latest_ts_ms: 0,
+            clock: GatewayClock::default(),
             packets_applied: 0,
             unknown_link_packets: 0,
         }
@@ -117,8 +178,26 @@ impl RtiMeshTracker {
     /// Push one parsed link RSSI packet into the online baseline / live state.
     ///
     /// Returns `Some(link_idx)` when matched to a configured link, or `None` if the node pair
-    /// is not in the solver topology.
-    pub fn push_packet(&mut self, pkt: RtiLinkPacket) -> Option<usize> {
+    /// is not in the solver topology. A packet whose time jumps far away is also `None`, until a
+    /// second packet confirms that the gateway restarted or was silent for long.
+    pub fn push_packet(&mut self, mut pkt: RtiLinkPacket) -> Option<usize> {
+        pkt.ts_ms = self.place(pkt.ts_ms)?;
+        self.apply(pkt)
+    }
+
+    /// Times the gateway clock restarted.
+    #[must_use]
+    pub const fn clock_resets(&self) -> u64 {
+        self.clock.resets
+    }
+
+    /// Put a gateway time on the tracker's timeline, or `None` if it cannot be trusted yet.
+    pub(crate) fn place(&mut self, raw_ms: u64) -> Option<u64> {
+        self.clock.place(raw_ms)
+    }
+
+    /// Apply a packet whose time came from [`Self::place`].
+    pub(crate) fn apply(&mut self, pkt: RtiLinkPacket) -> Option<usize> {
         if !pkt.rssi_dbm.is_finite() || pkt.rssi_dbm < -120.0 || pkt.rssi_dbm > 20.0 {
             return None;
         }
@@ -134,9 +213,6 @@ impl RtiMeshTracker {
         }
 
         self.packets_applied += 1;
-        if pkt.ts_ms > self.latest_ts_ms {
-            self.latest_ts_ms = pkt.ts_ms;
-        }
         self.last_seen_ms[li] = pkt.ts_ms;
         let recent = &mut self.recent[li];
         recent.push_back((pkt.ts_ms, pkt.rssi_dbm));
@@ -184,7 +260,7 @@ impl RtiMeshTracker {
 
     /// Reconstruct the current tomographic frame using exact masked dual GP inversion.
     ///
-    /// Any link lacking a baseline or older than `stale_timeout_ms` relative to `latest_ts_ms`
+    /// Any link lacking a baseline or older than `stale_timeout_ms` than the newest report
     /// is passed as `None` (never zero-filled!), inflating posterior uncertainty instead of
     /// erasing targets. Each link is averaged over `average_ms`, and the noise measured during
     /// calibration sets the link weights and the detection threshold. The markers come from
@@ -206,12 +282,13 @@ impl RtiMeshTracker {
         typical.sort_by(f32::total_cmp);
         let typical = typical[typical.len() / 2];
         let mut noise = vec![0.0; m];
+        let now_ms = self.clock.now_ms.unwrap_or(0);
         for (li, slot) in observed.iter_mut().enumerate().take(m) {
             let recent = &self.recent[li];
             let (Some(base), false) = (self.baseline_dbm[li], recent.is_empty()) else {
                 continue;
             };
-            let age = self.latest_ts_ms.saturating_sub(self.last_seen_ms[li]);
+            let age = now_ms.saturating_sub(self.last_seen_ms[li]);
             if age > self.stale_timeout_ms {
                 continue;
             }
@@ -229,6 +306,46 @@ impl RtiMeshTracker {
             recon.hotspots = people.iter().map(|p| self.solver.marker(p)).collect();
         }
         Ok(Some(recon))
+    }
+}
+
+/// Feed every packet of a telemetry stream to `push` until it returns `false`. Returns how many
+/// lines were malformed.
+///
+/// A serial line can deliver any byte, so text that is not UTF-8 and lines without an end count
+/// as malformed instead of ending the stream.
+pub fn for_each_rti_packet(
+    mut reader: impl BufRead,
+    mut push: impl FnMut(RtiLinkPacket) -> Result<bool, CoreError>,
+) -> Result<usize, CoreError> {
+    let mut malformed = 0;
+    let mut line = Vec::new();
+    let mut too_long = false;
+    loop {
+        line.clear();
+        let n = reader
+            .by_ref()
+            .take(MAX_LINE_BYTES)
+            .read_until(b'\n', &mut line)
+            .map_err(|e| CoreError::Render(format!("RTI stream I/O error: {e}")))?;
+        if n == 0 {
+            return Ok(malformed);
+        }
+        let cut = n as u64 == MAX_LINE_BYTES && !line.ends_with(b"\n");
+        // Neither a cut line nor the rest of it is a report.
+        if std::mem::replace(&mut too_long, cut) || cut {
+            malformed += usize::from(!cut);
+            continue;
+        }
+        match parse_rti_mesh_line(&String::from_utf8_lossy(&line)) {
+            Ok(Some(pkt)) => {
+                if !push(pkt)? {
+                    return Ok(malformed);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => malformed += 1,
+        }
     }
 }
 
@@ -386,6 +503,24 @@ pub fn parse_room_topology_json(text: &str) -> Result<RoomTopology, CoreError> {
         ));
     }
 
+    let far = |v: f32| v.abs() > MAX_ROOM_M;
+    if [
+        width_m,
+        depth_m,
+        height_m,
+        partition_y_m,
+        px_min,
+        px_max,
+        sensor_z_m,
+    ]
+    .into_iter()
+    .any(far)
+    {
+        return Err(CoreError::Render(format!(
+            "room sizes and positions must stay within {MAX_ROOM_M} m"
+        )));
+    }
+
     let room = RtiRoomGeometry {
         width_m,
         depth_m,
@@ -434,6 +569,20 @@ pub fn parse_room_topology_json(text: &str) -> Result<RoomTopology, CoreError> {
             .ok_or_else(|| CoreError::Render("node object missing \"y_m\"".to_owned()))?;
         let z_m = extract_json_f64(obj, "z_m").unwrap_or(f64::from(sensor_z_m));
 
+        // Not-a-number fails this comparison too.
+        if ![x_m, y_m, z_m]
+            .iter()
+            .all(|v| v.abs() <= f64::from(MAX_ROOM_M))
+        {
+            return Err(CoreError::Render(format!(
+                "node positions must stay within {MAX_ROOM_M} m"
+            )));
+        }
+        if nodes.len() == MAX_NODES {
+            return Err(CoreError::Render(format!(
+                "a room can have at most {MAX_NODES} nodes"
+            )));
+        }
         nodes.push(RtiNode {
             id: id.max(0.0).round() as usize,
             x_m: x_m as f32,
@@ -465,38 +614,24 @@ pub fn ingest_rti_mesh_stream<R: BufRead>(
     let total_links = solver.links.len();
     let mut tracker = RtiMeshTracker::new(solver, cal_samples_per_link, stale_timeout_ms);
     let mut packets_parsed = 0usize;
-    let mut malformed_lines = 0usize;
     let mut frames_reconstructed = 0usize;
     let mut last_reconstruction = None;
     let mut since_last_frame = 0usize;
 
-    for line_res in reader.lines() {
-        let line = line_res.map_err(|e| CoreError::Render(format!("RTI stream I/O error: {e}")))?;
-        match parse_rti_mesh_line(&line) {
-            Ok(Some(pkt)) => {
-                packets_parsed += 1;
-                if tracker.push_packet(pkt).is_some() {
-                    since_last_frame += 1;
-                    if tracker.is_calibrated() && since_last_frame >= total_links.max(1) {
-                        if let Some(recon) = tracker.reconstruct_now(source)? {
-                            frames_reconstructed += 1;
-                            last_reconstruction = Some(recon);
-                        }
-                        since_last_frame = 0;
-                    }
+    let malformed_lines = for_each_rti_packet(reader, |pkt| {
+        packets_parsed += 1;
+        if tracker.push_packet(pkt).is_some() {
+            since_last_frame += 1;
+            if tracker.is_calibrated() && since_last_frame >= total_links.max(1) {
+                if let Some(recon) = tracker.reconstruct_now(source)? {
+                    frames_reconstructed += 1;
+                    last_reconstruction = Some(recon);
                 }
-                if let Some(limit) = max_packets
-                    && packets_parsed >= limit
-                {
-                    break;
-                }
-            }
-            Ok(None) => {}
-            Err(_) => {
-                malformed_lines += 1;
+                since_last_frame = 0;
             }
         }
-    }
+        Ok(max_packets.is_none_or(|limit| packets_parsed < limit))
+    })?;
 
     // Final flush frame if packets arrived since the last full epoch reconstruction
     if tracker.is_calibrated()
@@ -680,6 +815,106 @@ mod tests {
         let topo = parse_room_topology_json(json).unwrap();
         assert!((topo.room.width_m - 5.5).abs() < 1e-4);
         assert_eq!(topo.nodes.len(), 4);
+        for (good, bad) in [
+            ("\"width_m\": 5.5", "\"width_m\": 1e9"),
+            ("\"partition_x_max\": 1.8", "\"partition_x_max\": 1e9"),
+            ("\"x_m\": -2.6", "\"x_m\": 1e30"),
+        ] {
+            assert!(json.contains(good));
+            assert!(parse_room_topology_json(&json.replace(good, bad)).is_err());
+        }
+        let many = "{\"id\": 9, \"x_m\": 1, \"y_m\": 1}, ".repeat(40);
+        let crowded = json.replace("\"nodes\": [", &format!("\"nodes\": [{many}"));
+        assert!(parse_room_topology_json(&crowded).is_err());
+    }
+
+    /// A calibrated tracker, and a function that sends one round of every link at `ts_ms`.
+    fn running_mesh() -> (RtiMeshTracker, impl Fn(&mut RtiMeshTracker, u64)) {
+        let solver = RtiSolver::build_default(RtiRoomGeometry::default()).unwrap();
+        let ids: Vec<(usize, usize)> = solver
+            .links
+            .iter()
+            .map(|l| (solver.nodes[l.a].id, solver.nodes[l.b].id))
+            .collect();
+        let round = move |t: &mut RtiMeshTracker, ts_ms: u64| {
+            for &(tx_id, rx_id) in &ids {
+                t.push_packet(RtiLinkPacket {
+                    ts_ms,
+                    tx_id,
+                    rx_id,
+                    rssi_dbm: -60.0,
+                });
+            }
+        };
+        let mut tracker = RtiMeshTracker::new(solver, 5, 2_500);
+        for i in 0..10 {
+            round(&mut tracker, 500_000 + i * 200);
+        }
+        (tracker, round)
+    }
+
+    fn online(t: &RtiMeshTracker) -> usize {
+        t.reconstruct_now(SourceKind::Live)
+            .unwrap()
+            .unwrap()
+            .online_links
+    }
+
+    #[test]
+    fn a_gateway_restart_does_not_freeze_the_room() {
+        let (mut t, round) = running_mesh();
+        let before = t.packets_applied;
+        for i in 0..5 {
+            round(&mut t, 40 + i * 200);
+        }
+        assert_eq!(t.clock_resets(), 1);
+        // Only the first packet after the restart is spent on noticing it.
+        assert_eq!(t.packets_applied - before, 5 * 66 - 1);
+        assert_eq!(online(&t), 66);
+    }
+
+    #[test]
+    fn one_garbled_time_does_not_blind_the_mesh() {
+        for garbled in [0, 900_000_000, MAX_CLOCK_MS, u64::MAX] {
+            let (mut t, round) = running_mesh();
+            t.push_packet(RtiLinkPacket {
+                ts_ms: garbled,
+                tx_id: 0,
+                rx_id: 1,
+                rssi_dbm: -60.0,
+            });
+            assert_eq!(online(&t), 66, "time {garbled}");
+            round(&mut t, 502_000);
+            assert_eq!((online(&t), t.clock_resets()), (66, 0), "time {garbled}");
+        }
+    }
+
+    #[test]
+    fn a_long_outage_is_accepted_and_marks_silent_links_stale() {
+        let (mut t, _) = running_mesh();
+        for ts_ms in [900_000, 900_020] {
+            t.push_packet(RtiLinkPacket {
+                ts_ms,
+                tx_id: 0,
+                rx_id: 1,
+                rssi_dbm: -60.0,
+            });
+        }
+        assert_eq!((online(&t), t.clock_resets()), (1, 0));
+    }
+
+    #[test]
+    fn stray_bytes_and_endless_lines_do_not_end_the_stream() {
+        let mut bytes = b"1,0,1,-60\n\xff\xfe,2,3\n".to_vec();
+        bytes.extend(vec![b'7'; 3 * MAX_LINE_BYTES as usize]);
+        bytes.extend(b",5,0,1,-61\n2,0,1,-62\n3,0,1,-63");
+        let mut seen = Vec::new();
+        let malformed = for_each_rti_packet(Cursor::new(bytes), |p| {
+            seen.push(p.ts_ms);
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!((seen, malformed), (vec![1, 2, 3], 2));
     }
 
     #[test]

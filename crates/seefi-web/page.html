@@ -23,6 +23,20 @@ button[aria-pressed="true"] { border-color:var(--amber); color:var(--amber); }
 :focus-visible, .file:focus-within { outline:3px solid #7cb8ce; outline-offset:2px; }
 #status { margin:0; padding:6px 12px; color:var(--muted); overflow-wrap:anywhere; }
 #status.error { color:#ffb4a2; }
+#case { padding:12px; border-bottom:1px solid var(--line); border-left:4px solid var(--amber); background:#1f1d1a; }
+#case h2 { margin:0 0 6px; font-size:12px; letter-spacing:.08em; color:var(--amber); font-weight:600; }
+#case p { margin:0 0 6px; max-width:68ch; font-size:16px; }
+#remark { color:var(--amber); min-height:1.45em; font-weight:600; }
+#choices { display:flex; flex-wrap:wrap; gap:8px; }
+#choices button:first-child:not(.quiet) { border-color:var(--amber); }
+.quiet { border-color:transparent; background:none; color:var(--muted); text-decoration:underline; }
+.quiet { padding-left:0; }
+@media (min-width:900px) {
+  #case { display:grid; grid-template-columns:minmax(0,68ch) 1fr; column-gap:32px; }
+  #case h2, #remark { grid-column:1; }
+  #choices { grid-column:2; grid-row:1 / 4; align-self:center; }
+}
+[hidden] { display:none !important; }
 main { flex:1 0 320px; min-height:320px; position:relative; }
 canvas { position:absolute; inset:0; width:100%; height:100%; display:block; touch-action:none; }
 .controls { border-top:1px solid var(--line); }
@@ -44,6 +58,7 @@ body.drop main::after { content:"Drop the recording here"; position:absolute; in
   <h1>SeeFi</h1>
   <label class="file">Open recording<input id="file" type="file" multiple></label>
   <button id="example" type="button">Example</button>
+  <button id="mystery" type="button">Solve a case</button>
   <span class="group" role="group" aria-label="View">
     <button id="flat" type="button" aria-pressed="true">Waterfall</button>
     <button id="land" type="button" aria-pressed="false">3D</button>
@@ -51,6 +66,12 @@ body.drop main::after { content:"Drop the recording here"; position:absolute; in
   </span>
 </header>
 <p id="status" role="status">Loading…</p>
+<section id="case" aria-label="Case" hidden>
+  <h2>CASE 001: WHO KILLED MOVIE NIGHT?</h2>
+  <div id="story" aria-live="polite" tabindex="-1"></div>
+  <p id="remark" role="status"></p>
+  <div id="choices"></div>
+</section>
 <main>
   <canvas id="view" tabindex="0" role="img" aria-label="Radio spectrum over time. The Description section has the same facts as text."></canvas>
 </main>
@@ -65,7 +86,7 @@ body.drop main::after { content:"Drop the recording here"; position:absolute; in
 </div>
 <details id="facts"><summary>Description</summary><pre id="text" tabindex="0"></pre></details>
 <details id="help"><summary>Help and privacy</summary>
-  <p>Your recordings stay on this device. This page cannot send them anywhere: it is one file, and it tells the browser to block every network request.</p>
+  <p>Your recordings stay on this device. This page never sends them anywhere: it is one file with no code for it, and it tells the browser to block every network request.</p>
   <p>It opens <code>hackrf_sweep</code> and <code>rtl_power</code> CSV files, SigMF recordings (pick <code>.sigmf-meta</code> and <code>.sigmf-data</code> together) and SeeFi recordings (pick <code>.seefi-meta.json</code> and <code>.seefi-bin</code> together).</p>
   <dl>
     <dt>← →</dt><dd>Move along frequency, or turn the 3D view</dd>
@@ -82,6 +103,7 @@ body.drop main::after { content:"Drop the recording here"; position:absolute; in
 "use strict";
 const $ = id => document.getElementById(id);
 const canvas = $("view"), pen = canvas.getContext("2d");
+let inCase = false, target = null, pressed = null;
 let core, landscape = 0, mono = 0, playing = false, queued = false, last = 0, at = 0, open = false;
 
 function text() {
@@ -90,6 +112,7 @@ function text() {
 function say(message, error) {
   $("status").textContent = message;
   $("status").classList.toggle("error", !!error);
+  if (error) $("status").hidden = false;
 }
 /* Run a call into the core. A crash there leaves its state unknown, so ask for a reload. */
 function guard(work) {
@@ -128,6 +151,7 @@ function seek(ms) {
   redraw();
 }
 function setPlaying(on) {
+  target = null; // whoever moves the tape last wins
   playing = on && open;
   $("play").textContent = playing ? "Pause" : "Play";
   if (playing) {
@@ -144,6 +168,8 @@ function tick(now) {
 }
 function shown(name) {
   open = true;
+  inCase = false;
+  $("case").hidden = true; $("status").hidden = false;
   setPlaying(false);
   $("text").textContent = text();
   const slider = $("time");
@@ -152,9 +178,59 @@ function shown(name) {
   seek(core.seefi_end_ms());
 }
 function example() {
-  if (guard(() => core.seefi_example())) shown("Example: a synthetic recording, not a measurement.");
+  if (guard(() => core.seefi_example())) shown("Example: a synthetic recording, not a measurement. New to this? Solve a case.");
   else if (open) say(text(), true);
 }
+/* The case: the core tells the story, this shows it. */
+function mystery() {
+  guard(() => {
+    if (!core.seefi_case_start()) return say(text(), true);
+    const first = text();
+    core.seefi_describe();
+    shown("Case 001: a staged, synthetic recording.");
+    inCase = true;
+    $("case").hidden = false; $("status").hidden = true;
+    view(false);
+    seek(core.seefi_case_until_ms());
+    scene(first);
+  });
+}
+function scene(told) {
+  const [buttons, ...lines] = told.split("\n");
+  setPlaying(false);
+  if (!buttons && landscape) view(false); // clues are tapped on the flat picture
+  $("story").replaceChildren(...lines.map(line => Object.assign(document.createElement("p"), { textContent: line })));
+  $("remark").textContent = "";
+  const add = (label, work, quiet) => {
+    const b = Object.assign(document.createElement("button"), { type: "button", textContent: label, onclick: work });
+    if (quiet) b.className = "quiet";
+    return b;
+  };
+  $("choices").replaceChildren(...(buttons
+    ? buttons.split("|").map((label, i) => add(label, () => move_on(() => core.seefi_case_press(i))))
+    : [add("I give up, show me", () => move_on(() => core.seefi_case_give_up()), true)]));
+  target = core.seefi_case_until_ms();
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches || target <= at) { seek(target); target = null; }
+  else { last = performance.now(); requestAnimationFrame(roll); }
+}
+/* Run the tape forward to where the scene plays, in about three seconds. */
+function roll(now) {
+  if (target === null) return;
+  seek(Math.min(target, at + (now - last) * 14));
+  last = now;
+  if (at < target) requestAnimationFrame(roll); else target = null;
+}
+function move_on(work) {
+  const result = guard(work);
+  if (result === 2) {
+    const next = text();
+    if (core.seefi_case_until_ms() < at) seek(core.seefi_case_until_ms());
+    scene(next);
+    $("story").focus({ preventScroll: true });
+  } else if (result === 1) $("remark").textContent = text();
+  redraw();
+}
+
 async function openFiles(list) {
   const files = [...list];
   if (!files.length || !core) return;
@@ -194,6 +270,7 @@ function move(dx, dy) {
 
 $("file").onchange = e => { openFiles(e.target.files); e.target.value = ""; };
 $("example").onclick = example;
+$("mystery").onclick = mystery;
 $("flat").onclick = () => view(false);
 $("land").onclick = () => view(true);
 $("mono").onclick = toggleMono;
@@ -205,6 +282,7 @@ $("all").onclick = () => { core.seefi_reset(); redraw(); };
 
 addEventListener("keydown", e => {
   if (!core || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (inCase && e.key === " ") return;
   const inControl = e.target.closest("button, input, summary, pre");
   if (inControl && (e.key === " " || e.key.startsWith("Arrow"))) return;
   const step = 500;
@@ -220,7 +298,10 @@ addEventListener("keydown", e => {
 
 const fingers = new Map();
 const share = x => { const b = canvas.getBoundingClientRect(); return (x - b.left) / b.width; };
-canvas.onpointerdown = e => { canvas.setPointerCapture(e.pointerId); fingers.set(e.pointerId, [e.clientX, e.clientY]); };
+/* The flat picture has a 68 pixel scale on the left and 76 pixels of margin on the right. */
+const plot = () => canvas.width - 144;
+const across = x => Math.min(1, Math.max(0, (share(x) * canvas.width - 68) / plot()));
+canvas.onpointerdown = e => { canvas.setPointerCapture(e.pointerId); fingers.set(e.pointerId, [e.clientX, e.clientY]); pressed = fingers.size === 1 ? [e.clientX, e.clientY] : null; };
 canvas.onpointermove = e => {
   if (!core) return;
   const was = fingers.get(e.pointerId), box = canvas.getBoundingClientRect();
@@ -232,13 +313,20 @@ canvas.onpointermove = e => {
   if (fingers.size === 2) {
     const other = [...fingers].find(([id]) => id !== e.pointerId)[1];
     const gap = p => Math.max(20, Math.hypot(p[0] - other[0], p[1] - other[1]));
-    zoom(gap(was) / gap(now), share((now[0] + other[0]) / 2));
-  } else move((now[0] - was[0]) / box.width, (now[1] - was[1]) / box.height);
+    zoom(gap(was) / gap(now), across((now[0] + other[0]) / 2));
+  } else move((now[0] - was[0]) / box.width * (landscape ? 1 : canvas.width / plot()), (now[1] - was[1]) / box.height);
   fingers.set(e.pointerId, now);
 };
-canvas.onpointerup = canvas.onpointercancel = e => fingers.delete(e.pointerId);
+canvas.onpointerup = e => {
+  fingers.delete(e.pointerId);
+  if (!inCase || !pressed || target !== null || Math.hypot(e.clientX - pressed[0], e.clientY - pressed[1]) > 8) return;
+  if (landscape) { view(false); $("remark").textContent = "Clues are on the flat picture. Here it is."; return; }
+  const box = canvas.getBoundingClientRect();
+  move_on(() => core.seefi_case_tap(share(e.clientX) * canvas.width, (e.clientY - box.top) / box.height * canvas.height, canvas.width, canvas.height));
+};
+canvas.onpointercancel = e => fingers.delete(e.pointerId);
 canvas.onpointerleave = () => { if (core && !fingers.size) { core.seefi_cursor(-1, canvas.width); redraw(); } };
-canvas.addEventListener("wheel", e => { e.preventDefault(); if (core) zoom(Math.exp(Math.sign(e.deltaY) * 0.2), share(e.clientX)); }, { passive: false });
+canvas.addEventListener("wheel", e => { e.preventDefault(); if (core) zoom(Math.exp(Math.sign(e.deltaY) * 0.2), across(e.clientX)); }, { passive: false });
 
 let dragging = 0;
 addEventListener("dragenter", e => { e.preventDefault(); dragging++; document.body.classList.add("drop"); });

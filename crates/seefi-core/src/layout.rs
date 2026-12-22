@@ -30,6 +30,8 @@ pub const CLEAR: f32 = 0.9;
 pub const PARTIAL: f32 = 0.5;
 /// Distance between tested positions.
 const CELL_M: f32 = 0.25;
+/// Rooms over 12 m get larger cells, so that a plan still finishes.
+const MAX_CELLS_PER_SIDE: usize = 48;
 /// Readings simulated per position.
 const DRAWS: usize = 40;
 
@@ -95,7 +97,7 @@ pub fn plan_layout(
         .map(|l| noise_db * if l.crosses_wall { 1.35 } else { 1.0 })
         .collect();
     let operator = solver.noise_operator(&noise)?;
-    let cells = |side: f32| ((side / CELL_M).round() as usize).max(1);
+    let cells = |side: f32| ((side / CELL_M).round() as usize).clamp(1, MAX_CELLS_PER_SIDE);
     let (nx, ny) = (cells(room.width_m), cells(room.depth_m));
     let mut found = Vec::with_capacity(nx * ny);
     for i in 0..nx * ny {

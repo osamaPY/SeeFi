@@ -101,16 +101,16 @@ probe_executable() {
 restore_previous() {
     backup="$1"
     dest_dir="$2"
-    if [ -f "${backup}/${BIN_NAME}" ]; then
-        cp -f "${backup}/${BIN_NAME}" "${dest_dir}/${BIN_NAME}"
-    else
-        rm -f "${dest_dir}/${BIN_NAME}"
-    fi
-    if [ -f "${backup}/${UI_NAME}" ]; then
-        cp -f "${backup}/${UI_NAME}" "${dest_dir}/${UI_NAME}"
-    else
-        rm -f "${dest_dir}/${UI_NAME}"
-    fi
+    # Every earlier file has a complete backup, or the install stopped before touching it.
+    for name in "$BIN_NAME" "$UI_NAME"; do
+        if [ ! -f "${backup}/${name}" ]; then
+            rm -f "${dest_dir}/${name}"
+        elif ! cp -f "${backup}/${name}" "${dest_dir}/${name}"; then
+            printf '%s\n' "Could not restore ${name}. The previous copy is in ${backup}." >&2
+            return 1
+        fi
+    done
+    rm -rf "$backup"
 }
 
 # Stage both executables on the destination filesystem, probe those copies,
@@ -123,17 +123,24 @@ commit_release_binaries() {
     staged_cli=""
     staged_ui=""
 
-    mkdir -p "$dest_dir"
-    backup="$(mktemp -d)"
-    if [ -f "${dest_dir}/${BIN_NAME}" ]; then
-        cp -p "${dest_dir}/${BIN_NAME}" "${backup}/${BIN_NAME}"
-    fi
-    if [ -f "${dest_dir}/${UI_NAME}" ]; then
-        cp -p "${dest_dir}/${UI_NAME}" "${backup}/${UI_NAME}"
-    fi
+    # The caller checks the result of this function, which turns `set -e` off in here.
+    mkdir -p "$dest_dir" || return 1
+    backup="$(mktemp -d)" || return 1
+    for name in "$BIN_NAME" "$UI_NAME"; do
+        if [ -f "${dest_dir}/${name}" ] && ! cp -p "${dest_dir}/${name}" "${backup}/${name}"; then
+            rm -rf "$backup"
+            printf '%s\n' "Could not back up ${name}. Existing binaries and PATH were not changed." >&2
+            return 1
+        fi
+    done
 
-    staged_cli="$(mktemp "${dest_dir}/.${BIN_NAME}-install.XXXXXX")"
-    staged_ui="$(mktemp "${dest_dir}/.${UI_NAME}-install.XXXXXX")"
+    if ! staged_cli="$(mktemp "${dest_dir}/.${BIN_NAME}-install.XXXXXX")" ||
+        ! staged_ui="$(mktemp "${dest_dir}/.${UI_NAME}-install.XXXXXX")"; then
+        rm -f "$staged_cli"
+        rm -rf "$backup"
+        printf '%s\n' "Could not write to ${dest_dir}. Existing binaries and PATH were not changed." >&2
+        return 1
+    fi
 
     if ! cp "${src_dir}/${BIN_NAME}" "$staged_cli"; then
         rm -f "$staged_cli" "$staged_ui"
@@ -168,21 +175,18 @@ commit_release_binaries() {
     fi
     if ! mv -f "$staged_ui" "${dest_dir}/${UI_NAME}"; then
         printf '%s\n' "Could not replace ${UI_NAME}. Restoring the previous binaries." >&2
-        restore_previous "$backup" "$dest_dir"
         rm -f "$staged_ui"
-        rm -rf "$backup"
+        restore_previous "$backup" "$dest_dir" || return 1
         printf '%s\n' "Existing binaries and PATH were not changed." >&2
         return 1
     fi
 
     if ! probe_executable "${dest_dir}/${BIN_NAME}" "$BIN_NAME" "$probe_err"; then
         restore_previous "$backup" "$dest_dir"
-        rm -rf "$backup"
         return 1
     fi
     if ! probe_executable "${dest_dir}/${UI_NAME}" "$UI_NAME" "$probe_err"; then
         restore_previous "$backup" "$dest_dir"
-        rm -rf "$backup"
         return 1
     fi
 
@@ -485,6 +489,29 @@ EOF
     fi
     assert_unchanged "$dest" "$profile"
     say "rollback: second replacement failure restored both binaries"
+
+    # A backup that cannot be made stops the install before anything is replaced.
+    dest="${work}/no-backup-dest"
+    mkdir -p "$dest"
+    printf 'old-seefi\n' >"$dest/seefi"
+    printf 'old-seefi-ui\n' >"$dest/seefi-ui"
+    cp "$dest/seefi" "$dest/seefi.orig"
+    cp "$dest/seefi-ui" "$dest/seefi-ui.orig"
+    printf '#!/bin/sh\n[ "$1" = "-p" ] && exit 1\nexec "%s" "$@"\n' "$(command -v cp)" >"${mv_dir}/cp"
+    chmod 755 "${mv_dir}/cp"
+    err_file="${work}/no-backup.err"
+    status=0
+    (
+        PATH="${mv_dir}:${PATH}"
+        INSTALL_DIR="$dest"
+        SEEFI_RELEASE_BASE="$rel"
+        try_release_install linux-x86_64
+    ) >/dev/null 2>"$err_file" || status=$?
+    if [ "$status" -eq 0 ] || ! grep -q "Could not back up seefi" "$err_file"; then
+        err "a failed backup did not stop the install"
+    fi
+    assert_unchanged "$dest" "$profile"
+    say "failed backup: the install stopped and left both binaries alone"
 
     # Positive control: fresh directory, both executables, profile untouched.
     payload="${work}/good"

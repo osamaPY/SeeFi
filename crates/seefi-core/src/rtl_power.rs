@@ -9,8 +9,10 @@
 //! - Levels are called dBm but have no calibration behind them. They are relative.
 //! - The middle bin of each tuning is a copy of its neighbour, which hides the receiver's DC spike.
 
+use std::collections::HashSet;
+
 use crate::error::CoreError;
-use crate::hackrf_sweep::parse_hackrf_datetime_ns;
+use crate::hackrf_sweep::{MAX_HZ, parse_hackrf_datetime_ns};
 use crate::provenance::SourceKind;
 use crate::spectrum::{
     AcquisitionGap, AppendOutcome, BinSample, GapReason, SpectrumTimeline, SweepRow,
@@ -110,10 +112,13 @@ pub(crate) fn too_large() -> CoreError {
     ))
 }
 
+const HOUR_NS: i64 = 3_600_000_000_000;
+
 /// Read `rtl_power` CSV text as an uncalibrated replay.
 pub fn import_rtl_power_csv(text: &str) -> Result<(SpectrumTimeline, RtlPowerStats), CoreError> {
     let mut stats = RtlPowerStats::default();
     let mut sweeps: Vec<Vec<Row>> = Vec::new();
+    let mut tuned = HashSet::new();
     for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -125,10 +130,15 @@ pub fn import_rtl_power_csv(text: &str) -> Result<(SpectrumTimeline, RtlPowerSta
         stats.rows += 1;
         // A sweep is one pass over all tunings, so a repeated tuning starts the next one.
         match sweeps.last_mut() {
-            Some(s) if s.iter().all(|r| r.low_hz != row.low_hz) && s[0].wall_ns == row.wall_ns => {
+            Some(s) if !tuned.contains(&row.low_hz) && s[0].wall_ns == row.wall_ns => {
+                tuned.insert(row.low_hz);
                 s.push(row);
             }
-            _ => sweeps.push(vec![row]),
+            _ => {
+                tuned.clear();
+                tuned.insert(row.low_hz);
+                sweeps.push(vec![row]);
+            }
         }
     }
     let rows = || sweeps.iter().flatten();
@@ -168,7 +178,14 @@ pub fn import_rtl_power_csv(text: &str) -> Result<(SpectrumTimeline, RtlPowerSta
 
     let mut timeline = SpectrumTimeline::new(SourceKind::Replay, CalibrationState::Uncalibrated);
     let mut prev: Option<i64> = None;
+    // `rtl_power` writes local time, so in autumn the clock goes back one hour mid-scan.
+    let mut clock_back = 0;
     for (sweep, &t) in sweeps.iter().zip(&times) {
+        let mut t = t + clock_back;
+        if prev.is_some_and(|p| t < p && (p..p + HOUR_NS / 2).contains(&(t + HOUR_NS))) {
+            clock_back += HOUR_NS;
+            t += HOUR_NS;
+        }
         if let Some(p) = prev
             && t - p > max_step
         {
@@ -193,6 +210,8 @@ pub fn import_rtl_power_csv(text: &str) -> Result<(SpectrumTimeline, RtlPowerSta
         if timeline.push_sweep(grid.row(at, bins)?)? == AppendOutcome::Appended {
             prev = Some(t);
             stats.sweeps += 1;
+        } else {
+            stats.skipped_lines += sweep.len() as u64;
         }
     }
     Ok((timeline, stats))
@@ -205,7 +224,7 @@ fn parse_row(line: &str) -> Option<Row> {
     let high_hz = parts.next()?.parse::<u64>().ok()?;
     let step_hz = parts.next()?.parse::<f64>().ok()?;
     let _samples = parts.next()?.parse::<u64>().ok()?;
-    if high_hz <= low_hz || !step_hz.is_finite() || step_hz < 0.5 {
+    if high_hz <= low_hz || high_hz > MAX_HZ || !step_hz.is_finite() || step_hz < 0.5 {
         return None;
     }
     let mut bins: Vec<BinSample> = parts
@@ -268,6 +287,26 @@ mod tests {
                 TimelineEntry::Gap(_) => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn the_autumn_clock_change_loses_nothing_and_other_backward_steps_are_counted() {
+        let scan = |times: &[&str]| -> String {
+            times
+                .iter()
+                .map(|t| row(t, 100_000_000, 1_000_000.0, 16, 0.0))
+                .collect()
+        };
+        let csv = scan(&[
+            "02:59:40", "02:59:50", "02:00:00", "02:00:10", "02:59:50", "03:00:00",
+        ]);
+        let (tl, stats) = import_rtl_power_csv(&csv).unwrap();
+        assert_eq!((stats.sweeps, stats.skipped_lines, stats.gaps), (6, 0, 1));
+        assert_eq!(sweeps(&tl).len(), 6);
+
+        let csv = scan(&["10:00:00", "10:00:10", "10:00:20", "10:00:05", "10:00:30"]);
+        let (_, stats) = import_rtl_power_csv(&csv).unwrap();
+        assert_eq!((stats.sweeps, stats.skipped_lines), (4, 1));
     }
 
     #[test]
@@ -356,7 +395,7 @@ mod tests {
         let huge = "2026-12-21, 10:00:00, 0, 9000000000000, 1.00, 1, -4\n";
         assert!(import_rtl_power_csv(huge).is_err());
         let far = "2026-12-21, 10:00:00, 0, 2, 1.00, 1, -4, -4\n\
-                   2026-12-21, 10:00:00, 9000000000000, 9000000000002, 1.00, 1, -4, -4\n";
+                   2026-12-21, 10:00:00, 900000000000, 900000000002, 1.00, 1, -4, -4\n";
         assert!(
             import_rtl_power_csv(far)
                 .unwrap_err()

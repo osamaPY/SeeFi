@@ -12,11 +12,13 @@
 | SigMF | `.sigmf-meta` and `.sigmf-data` together |
 | SeeFi | `.seefi-meta.json` and `.seefi-bin` together |
 
+New to waterfalls? Press **Solve a case**. "Who killed movie night?" takes about two minutes and teaches you to read one. The recording is synthetic, and what each device does on the air is real ([sources](voice.md#the-cast)).
+
 It shows the waterfall and the 3D landscape, and works by mouse, touch or keyboard. Press `?` for the keys. The facts of the recording are also there as text, under **Description**.
 
 ## Your recordings stay with you
 
-The page is a single file with the program inside it, and it works offline. It carries a browser rule (a content security policy) that blocks every network request, so it cannot send a recording anywhere.
+The page is a single file with the program inside it, and it works offline. It carries a browser rule (a content security policy) that blocks every network request, and has no code that sends a recording anywhere.
 
 ## Limits
 

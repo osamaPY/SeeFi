@@ -199,8 +199,6 @@ pub struct SoakAuditor {
     trends: Vec<Trend>,
     start_ms: Option<u64>,
     now_ms: u64,
-    clock_offset_ms: u64,
-    clock_resets: u64,
     next_reconstruct_ms: u64,
     last_qualified_ms: Option<u64>,
     exposure_ms: u64,
@@ -224,8 +222,6 @@ impl SoakAuditor {
             trends: vec![Trend::default(); m],
             start_ms: None,
             now_ms: 0,
-            clock_offset_ms: 0,
-            clock_resets: 0,
             next_reconstruct_ms: 0,
             last_qualified_ms: None,
             exposure_ms: 0,
@@ -242,18 +238,14 @@ impl SoakAuditor {
 
     /// Account for one packet and reconstruct when due.
     pub fn push(&mut self, mut pkt: RtiLinkPacket) -> Result<(), CoreError> {
-        // The gateway reports `millis()`. A large backward step is a restart (or 49-day wrap).
-        pkt.ts_ms += self.clock_offset_ms;
-        if pkt.ts_ms + 1_000 < self.now_ms {
-            let jump = self.now_ms - pkt.ts_ms;
-            self.clock_offset_ms += jump;
-            pkt.ts_ms += jump;
-            self.clock_resets += 1;
-        }
+        let Some(ts_ms) = self.tracker.place(pkt.ts_ms) else {
+            return Ok(());
+        };
+        pkt.ts_ms = ts_ms;
         let start = *self.start_ms.get_or_insert(pkt.ts_ms);
         self.now_ms = self.now_ms.max(pkt.ts_ms);
 
-        let Some(li) = self.tracker.push_packet(pkt) else {
+        let Some(li) = self.tracker.apply(pkt) else {
             return Ok(());
         };
         let link = self.tracker.solver.links[li];
@@ -386,7 +378,7 @@ impl SoakAuditor {
             false_hotspots: self.false_hotspots,
             exposure_hours,
             hotspot_ci_95,
-            clock_resets: self.clock_resets,
+            clock_resets: self.tracker.clock_resets(),
             unknown_link_packets: self.tracker.unknown_link_packets,
             failures,
             missing,
@@ -453,6 +445,23 @@ mod tests {
         // Half the nodes go silent after 5 s: too few links remain to claim a quiet room.
         let r = soak(20, |c, tx, rx| c < 50 || (tx < 6 && rx < 6));
         assert!(r.exposure_hours * 3_600.0 < 9.0, "{}", r.exposure_hours);
+    }
+
+    #[test]
+    fn a_garbled_time_does_not_turn_minutes_into_a_day() {
+        let solver = RtiSolver::build_default(RtiRoomGeometry::default()).unwrap();
+        let mut a = SoakAuditor::new(solver, SoakConfig::default()).unwrap();
+        for ts_ms in [50_000, 60_000, 90_000_000, 61_000] {
+            a.push(RtiLinkPacket {
+                ts_ms,
+                tx_id: 0,
+                rx_id: 1,
+                rssi_dbm: -60.0,
+            })
+            .unwrap();
+        }
+        let r = a.finish(SourceKind::Live).unwrap();
+        assert!((r.hours * 3_600.0 - 11.0).abs() < 1e-6);
     }
 
     #[test]

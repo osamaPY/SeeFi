@@ -526,6 +526,26 @@ pub fn plot_x_bounds(width: u32) -> (i32, i32) {
     (pad_left, plot_w)
 }
 
+/// Top and height of the waterfall in an image `height` pixels high, without a motion strip.
+#[must_use]
+pub fn waterfall_y_bounds(height: u32) -> (i32, i32) {
+    let h = height as i32;
+    let y = trace_top() + trace_height(h) + 16;
+    (y, (h - y - FOOTER_H).max(16))
+}
+
+const STATUS_H: i32 = 38;
+const FOOTER_H: i32 = 30;
+
+const fn trace_top() -> i32 {
+    STATUS_H + 18
+}
+
+fn trace_height(h: i32) -> i32 {
+    let least = if h < 320 { 48.0 } else { 108.0 };
+    ((h as f32) * 0.24).round().clamp(least, 210.0) as i32
+}
+
 /// Measure TTFMF and sustained redraw latency percentiles (`p50`, `p95`, `p99`, `p99.9`, `max`).
 pub fn benchmark_render_latency(
     timeline: &SpectrumTimeline,
@@ -605,13 +625,12 @@ pub fn render_instrument(
     let h = config.height as i32;
 
     // Studio-metrology layout geometry: balanced 1D optical cavity + deep 2D waterfall + calibrated right colorbar.
-    let status_h = 38;
+    let status_h = STATUS_H;
     let (plot_x, plot_w) = plot_x_bounds(config.width);
-    let trace_y = status_h + 18;
-    let footer_h = 30;
+    let trace_y = trace_top();
+    let footer_h = FOOTER_H;
     let csi_strip_h = if config.csi_strip.is_some() { 26 } else { 0 };
-    let trace_min = if h < 320 { 48.0 } else { 108.0 };
-    let trace_h = ((h as f32) * 0.24).round().clamp(trace_min, 210.0) as i32;
+    let trace_h = trace_height(h);
     let divider_y = trace_y + trace_h + 12;
     let wf_y = divider_y + 4;
     let avail_wf = (h - wf_y - footer_h - csi_strip_h).max(16);
@@ -664,7 +683,7 @@ pub fn render_instrument(
     let t_start_ns = min_t_ns.unwrap_or(0);
     let t_end_ns = horizon_ms
         .map_or(max_t_ns, |ms| max_t_ns.max(ms.saturating_mul(1_000_000)))
-        .max(t_start_ns + 1_000_000);
+        .max(t_start_ns.saturating_add(1_000_000));
     let t_span_ns = (t_end_ns - t_start_ns).max(1);
 
     // Palette-matched surface & instrumentation tokens (strictly achromatic in Mono mode).
@@ -1963,7 +1982,7 @@ pub fn render_ascii_preview(
     }
 
     let t0 = t_min.unwrap_or(0);
-    let t1 = t_max.max(t0 + 1_000_000);
+    let t1 = t_max.max(t0.saturating_add(1_000_000));
     let span = (t1 - t0).max(1);
     let cadence = estimate_cadence_ns(&sweeps).max(1_000_000);
 

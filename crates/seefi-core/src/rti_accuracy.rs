@@ -300,8 +300,12 @@ impl AccuracyAuditor {
     }
 
     /// Apply one packet, first scoring every ground-truth time that precedes it.
-    pub fn push(&mut self, pkt: RtiLinkPacket) -> Result<(), CoreError> {
-        if pkt.ts_ms + 1_000 < self.now_ms {
+    pub fn push(&mut self, mut pkt: RtiLinkPacket) -> Result<(), CoreError> {
+        let Some(ts_ms) = self.tracker.place(pkt.ts_ms) else {
+            return Ok(());
+        };
+        pkt.ts_ms = ts_ms;
+        if self.tracker.clock_resets() > 0 {
             return Err(CoreError::Format(
                 "the gateway clock restarted, so ground truth no longer lines up with the log"
                     .to_owned(),
@@ -315,7 +319,7 @@ impl AccuracyAuditor {
             self.score(p)?;
         }
         self.now_ms = self.now_ms.max(pkt.ts_ms);
-        self.tracker.push_packet(pkt);
+        self.tracker.apply(pkt);
         Ok(())
     }
 
@@ -513,6 +517,8 @@ mod tests {
             rssi_dbm: -60.0,
         };
         a.push(pkt(60_000)).unwrap();
-        assert!(a.push(pkt(10)).is_err());
+        // One odd time may be a garbled line. A second one means a restart.
+        a.push(pkt(10)).unwrap();
+        assert!(a.push(pkt(20)).is_err());
     }
 }
