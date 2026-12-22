@@ -120,6 +120,11 @@ Every wave below stays **100% pure Rust, `0` external crates in `seefi-core`/`se
 - **Wave 31 ([issue `#13`](https://github.com/pueo-labs/SeeFi/issues/13)):** 3D drawing now uses up to 8 threads. Images are identical to before, whatever the thread count. Frames took between a third and two thirds of their earlier time in back-to-back runs. The 60 frames-per-second target still needs a measurement on an idle machine.
 - **Wave 32 ([issue `#11`](https://github.com/pueo-labs/SeeFi/issues/11)):** `import-rtl-power` and `import-sigmf` open recordings from other tools ([guide](opening-recordings.md)). Frequency labels show more decimals on narrow spans.
 
+### Wave 33 — Motion detection put to the test (`v0.7.0`, `Done`; [issue `#7`](https://github.com/pueo-labs/SeeFi/issues/7) stays open)
+- Two new detectors were tested on recordings nobody here had opened, with the scoring rule published first. Both missed their goal, and the results are [published](field-evidence.md).
+- The third version needs no calibration and works on a live stream: `seefi watch-motion`. Its test data and scoring rule are fixed, but the 52 GB download is still to do.
+- The 100 frames-per-second floor of `b1`–`b4` rejects more than half of real recordings made at a nominal 100 frames per second.
+
 ---
 
 ## 5. What would make SeeFi ten times better
@@ -128,7 +133,7 @@ SeeFi shows radio that people cannot see, and says plainly how far the picture c
 
 | Priority | Theme | Why |
 |---:|---|---|
-| **1** | **Detect real motion reliably** | The best detector caught 5 of 9 real motion blocks. |
+| **1** | **Detect real motion reliably** | `watch-motion` looks good on the data it was designed on. It still has to pass a test on unseen data. |
 | **2** | **Uncertainty that holds on real data** | The ring fails when several people are present. |
 | **3** | **Say what a setup can see before anyone buys it** | Placement matters more than the algorithm, and people choose it blind. |
 | **4** | **Run in a browser with nothing to install** | The core has no dependencies, so most people could try it in seconds. |

@@ -194,10 +194,15 @@ For Track 2 calibrated tri-state motion detection (`change detected` / `no chang
 # Pipe ESP32 USB-UART CSI_DATA lines into SeeFi (raw MACs scrubbed at parser boundary!)
 cat /dev/ttyUSB0 | seefi live-csi --source-file - --channel 36 --max-frames 400 --receipt-out bench_receipt.json
 
+# Watch for motion, no calibration needed (experimental)
+cat /dev/ttyUSB0 | seefi watch-motion --source-file -
+
 # Verify offline Gate G4 cross-day baselines and MAC-scrubbing ingestor
 seefi csi-verify
 seefi verify-csi-stream
 ```
+
+`watch-motion` needs at least 12 frames per second, spread evenly. It reports movement of any kind, including fans and people next door, and alarms now and then in an empty room ([evidence](field-evidence.md)).
 
 See [bench-csi-qualification.md](bench-csi-qualification.md) for the full calibrated vertical-cylinder fixture and multi-day holdout protocol.
 

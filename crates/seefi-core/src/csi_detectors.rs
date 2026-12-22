@@ -659,7 +659,7 @@ fn whitened_window_energy(
     sum_ratio / (selected.len() as f64)
 }
 
-fn median_f64(vals: &[f64]) -> f64 {
+pub(crate) fn median_f64(vals: &[f64]) -> f64 {
     if vals.is_empty() {
         return 0.0;
     }
