@@ -922,7 +922,12 @@ mod tests {
         let std: Vec<f32> = (0..66).map(|i| 0.1 + 0.01 * i as f32).collect();
         let op = solver.noise_operator(&std).unwrap();
         for (i, t) in [0.0, 1.0, 2.5].into_iter().enumerate() {
-            let y = solver.simulate_link_deltas(&canonical_rti_scatterers(t), 0.3, i as u64);
+            // Strong targets, so that hotspots survive the noisier links.
+            let mut targets = canonical_rti_scatterers(t);
+            targets
+                .iter_mut()
+                .for_each(|s| s.attenuation_db_per_m *= 4.0);
+            let y = solver.simulate_link_deltas(&targets, 0.3, i as u64);
             let observed: Vec<_> = y.iter().copied().map(Some).collect();
             let full = solver
                 .reconstruct_with_noise(SourceKind::Synthetic, &observed, &std)

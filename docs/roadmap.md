@@ -125,6 +125,10 @@ Every wave below stays **100% pure Rust, `0` external crates in `seefi-core`/`se
 - The third version needs no calibration and works on a live stream: `seefi watch-motion`. Its test data and scoring rule are fixed, but the 52 GB download is still to do.
 - The 100 frames-per-second floor of `b1`–`b4` rejects more than half of real recordings made at a nominal 100 frames per second.
 
+### Wave 34 — See what a layout covers before buying it (`v0.8.0`, `Done`; [issue `#9`](https://github.com/pueo-labs/SeeFi/issues/9))
+- `plan-layout` maps where a person could be found, compares layouts and suggests the best place for one more node ([guide](planning-a-layout.md)).
+- The prediction was compared with real measurements. It is close on average and unreliable for a single position ([evidence](field-evidence.md)).
+
 ---
 
 ## 5. What would make SeeFi ten times better
@@ -135,7 +139,7 @@ SeeFi shows radio that people cannot see, and says plainly how far the picture c
 |---:|---|---|
 | **1** | **Detect real motion reliably** | `watch-motion` looks good on the data it was designed on. It still has to pass a test on unseen data. |
 | **2** | **Uncertainty that holds on real data** | The ring fails when several people are present. |
-| **3** | **Say what a setup can see before anyone buys it** | Placement matters more than the algorithm, and people choose it blind. |
+| **3** | **Say what a setup can see before anyone buys it** | Done in Wave 34 with `plan-layout`. It needs checking against more real rooms. |
 | **4** | **Run in a browser with nothing to install** | The core has no dependencies, so most people could try it in seconds. |
 | **5** | **Open the recordings people already have** | Done in Wave 32 for `rtl_power` and SigMF. |
 | **6** | **Bluetooth Channel Sounding ranging** | New phones and boards measure distance directly, and open recordings exist. |

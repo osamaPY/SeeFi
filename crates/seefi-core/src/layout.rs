@@ -289,7 +289,7 @@ mod tests {
     }
 
     #[test]
-    fn more_nodes_and_less_noise_help_and_the_suggestion_fills_the_blind_side() {
+    fn more_nodes_and_less_noise_help() {
         let (room, few) = default_nodes(|id| id < 5 || id == 11);
         let (_, all) = default_nodes(|_| true);
         let few_plan = plan_layout(room, &few, 0.5).unwrap();
@@ -297,13 +297,36 @@ mod tests {
         assert!(all_plan.mean_found() > few_plan.mean_found() + 0.2);
         let noisy = plan_layout(room, &all, 4.0).unwrap();
         assert!(noisy.mean_found() < all_plan.mean_found());
-        let (node, better) = suggest_node(&few_plan, 0.5).unwrap();
-        assert!(node.y_m > 0.0, "{node:?}");
-        assert!(better.mean_found() > few_plan.mean_found());
         let shares = few_plan.shares();
         assert!((shares.iter().sum::<f32>() - 1.0).abs() < 1e-5);
         assert_eq!(few_plan.map().lines().count(), 22);
         assert_eq!(few_plan.map().matches('N').count(), few.len());
+    }
+
+    #[test]
+    fn the_suggested_node_goes_to_the_blind_side() {
+        // A small room keeps the search short.
+        let room = RtiRoomGeometry {
+            width_m: 2.5,
+            depth_m: 2.0,
+            partition_y_m: 1.0,
+            ..RtiRoomGeometry::default()
+        };
+        let nodes: Vec<RtiNode> = [(-1.2, -1.0), (-0.4, -1.0), (0.4, -1.0), (1.2, -1.0)]
+            .into_iter()
+            .enumerate()
+            .map(|(id, (x_m, y_m))| RtiNode {
+                id,
+                x_m,
+                y_m,
+                z_m: 1.0,
+            })
+            .collect();
+        let plan = plan_layout(room, &nodes, 0.5).unwrap();
+        let (node, better) = suggest_node(&plan, 0.5).unwrap();
+        assert!(node.y_m > 0.0, "{node:?}");
+        assert_eq!(node.id, 4);
+        assert!(better.mean_found() > plan.mean_found());
     }
 
     #[test]

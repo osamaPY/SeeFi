@@ -35,6 +35,8 @@ A perimeter ring of 8–12 commodity ESP32 / ESP32-S3 / ESP32-C5 boards (~`$4–
 
 ### 1. Define Your Room & Node Coordinates (`room.json`)
 
+Before buying nodes, see [what a layout would cover](planning-a-layout.md).
+
 Measure your room width (`X`), depth (`Y`), ceiling height (`Z`), interior drywall partition span, and exact `(x_m, y_m, z_m)` coordinates of each mounted ESP32 node (centered at `(0, 0)`):
 
 ```json
