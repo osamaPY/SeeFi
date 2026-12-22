@@ -222,6 +222,9 @@ fn print_help() {
     println!("  render-capture <META_JSON> --out <PNG> [--from-ms N] [--to-ms N] [--frames N]");
     println!("                 [--hold-ms N] [--cursor-mhz F] [--width W] [--height H]");
     println!("                                          Render a short animated PNG of a replay");
+    println!(
+        "  case [--out <PNG>]                      Who killed movie night? A mystery on 2.4 GHz"
+    );
     println!("  field-rti <DATASET_DIR> [--metric rss|first-path] [--average <N>]");
     println!("  field-people <DATASET_DIR> [--metric rss|first-path] [--average <N>]");
     println!("                 [--readings <N>] [--only <NAME_START>]");
@@ -2228,6 +2231,7 @@ fn main() -> ExitCode {
         Some("rti-soak") => exit_with("error", bench_cmds::cmd_rti_soak(&args[1..])),
         Some("rti-accuracy") => exit_with("error", bench_cmds::cmd_rti_accuracy(&args[1..])),
         Some("array-phase") => exit_with("error", bench_cmds::cmd_array_phase(&args[1..])),
+        Some("case") => exit_with("error", bench_cmds::cmd_case(&args[1..])),
         Some("plan-layout") => exit_with("error", bench_cmds::cmd_plan_layout(&args[1..])),
         Some("watch-motion") => exit_with("error", bench_cmds::cmd_watch_motion(&args[1..])),
         Some("field-csi") => exit_with("error", bench_cmds::cmd_field_csi(&args[1..])),

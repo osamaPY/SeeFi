@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use seefi_core::array_phase::audit_phase_csv;
+use seefi_core::case_file::Case;
 use seefi_core::csi::MotionVerdict;
 use seefi_core::csi_bench::{
     CsiFreeze, CsiQualifier, CsiSessionHeader, CsiSessionWriter, QualificationStatus,
@@ -1333,5 +1334,27 @@ pub fn cmd_field_people(args: &[String]) -> CmdResult {
         test.average
     );
     print!("{}", data.run(test).map_err(text)?.format_text());
+    Ok(())
+}
+
+/// Draw the recording of "Who killed movie night?" at the moment the culprit is in the picture.
+pub fn cmd_case(args: &[String]) -> CmdResult {
+    let Some(out) = parse_flag_value(args, "--out") else {
+        println!("CASE 001: WHO KILLED MOVIE NIGHT?\n");
+        println!("{}\n", Case::open().map_err(text)?.0.scene().text);
+        println!("Solve it in the browser viewer (seefi-viewer.html, button 'Solve a case'):");
+        println!("  https://github.com/pueo-labs/SeeFi/releases/latest");
+        println!("Or draw the evidence: seefi case --out <PNG>");
+        return Ok(());
+    };
+    let config = RenderConfig {
+        width: 1280,
+        height: 720,
+        playhead_ms: Some(129_500),
+        ..RenderConfig::default()
+    };
+    let image = render_instrument(&Case::open().map_err(text)?.1, config).map_err(text)?;
+    fs::write(out, image.to_png_bytes()).map_err(|e| format!("failed to write {out}: {e}"))?;
+    println!("wrote {out} (source=SYNTHETIC, staged for the case)");
     Ok(())
 }

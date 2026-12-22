@@ -145,6 +145,10 @@ Every wave below stays **100% pure Rust, `0` external crates in `seefi-core`/`se
 - In a test planned in public, the rings held two and three people more than 90% of the time and the empty office stayed empty. One person in a second office was held only 72% of the time, so the test failed and the rings stay uncalibrated.
 - The count was improved afterwards. That still needs a test on new data.
 
+### Wave 39 — A story worth opening (`v0.11.0`, `Done`)
+- The browser viewer has a mystery to solve, "Who killed movie night?". It teaches how to read a waterfall by tapping the suspects in it.
+- The README starts with what SeeFi is for. [How SeeFi talks](voice.md) says where jokes go, and where they never do.
+
 ---
 
 ## 5. What would make SeeFi ten times better
