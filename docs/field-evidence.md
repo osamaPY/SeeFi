@@ -9,6 +9,7 @@ Every other result in this repository comes from signals SeeFi generated for its
 | Can the RTI solver find a real person from radio loss alone? | Yes. With 20 readings averaged, single people were placed within 0.10–0.35 m. With two or three people the error rose to about 0.5–0.7 m. |
 | Can SeeFi predict what a layout will see? | Roughly. The planner's average error and detection rate came close to the measured ones, but single scenes differed a lot. |
 | Does the uncertainty ring hold the true position? | With 20 readings averaged: for one person, yes; for several people, not dependably. Overall it held 58–81%. The ring is no longer called a 90% ring. |
+| Can SeeFi measure distance from Bluetooth tones? | Yes, between two devices that stand still. The typical error was 0.2 m in sight, up to 72 m outdoors, and 0.6 m with something in the way. A reflection can still add several meters. |
 | Do the motion detectors catch real motion? | Not proven. Two new detectors were tested on data they had never seen, and both missed their goal: one raised too many false alarms, the other missed most walking. A third fixes both problems on paper and awaits its own test. |
 
 ## 1. Finding people with radio tomography
@@ -226,6 +227,30 @@ New Bluetooth chips can measure the distance between two devices from the phase 
 
 **Known weaknesses of this test.** Both indoor sets come from the same hall and boards, and most test recordings are only about 2 m long. Outdoors is the only new place.
 
+### Result: distance goals met, uncertainty goal just missed when obstructed
+
+The plan was [published](https://github.com/pueo-labs/SeeFi/commit/bcd4e83) before the data was opened. Nothing in the method or the file reading changed afterwards.
+
+| Group | Recordings | Median error | Goal | Worst recording | Within 2 deviations (goal: 90%) |
+|---|---:|---:|---:|---:|---:|
+| In sight, indoors | 105 | **0.21 m** | 0.5 m | 4.7 m | **98.6%** |
+| Outdoors, 1 to 72 m | 30 | **0.20 m** | 0.5 m | 1.1 m | **96.7%** |
+| Obstructed | 97 | **0.63 m** | 1.5 m | 5.1 m | **89.8%, missed** |
+
+**The test as a whole failed**, by 0.2 percentage points in one of six goals.
+
+**What this means**
+
+- **Taking the first path matters.** Behind an obstacle, the strongest path had a median error of 5.08 m, against 0.63 m for the first. In sight the gain is smaller (0.32 against 0.21 m).
+- **Some distances are badly wrong, always for the same reason.** At 3 m in sight, one recording gave 7.8 ± 1.5 m: a reflection hid the direct path completely. The stated deviation is too small in such cases.
+- **More measurements do not help when nothing moves.** The error repeats from one measurement to the next. Moving a device by a few centimeters might.
+- **It needs most of the channels.** In the `channel_map` recordings, which use fewer channels on purpose, 65–69% of measurements gave no answer.
+- The worst outdoor error comes from a file called `2_meter` that the dataset lists as 1.00 m. SeeFi found 2.10 m. It is counted as published.
+
+**Finding a position.** The reflectors stood in a line, so distances to 6–9 of them give the initiator's position along the hall. SeeFi's position solver was off by 0.71 and 2.07 m in sight, and 1.72 and 2.68 m obstructed. Three of the four lay inside the stated 95% range. The fourth was pulled away by the 3 m recording above. This is too coarse to place sensors in a room without a survey.
+
+**Limits.** One pair of boards, one hall, one field, nothing moving. The fixed 0.70 m belongs to these boards and must be measured again for others. This is a replay and qualifies no hardware. The dataset has now been seen, so it cannot test a future method.
+
 ## Reproduce
 
 The datasets are not copied into this repository. Fetch the exact versions used here, then run:
@@ -249,6 +274,14 @@ seefi field-csi 3DO
 curl -L -o wallhack1.8k.zip https://zenodo.org/api/records/15147388/files/wallhack1.8k.zip/content
 unzip wallhack1.8k.zip
 seefi field-csi wallhack1.8k
+
+# 30 MB, MD5 6ba704003d1296459a7ddb12cf74ccfc; the two lists go next to the unpacked folders
+mkdir bluetooth && cd bluetooth
+for f in data.zip mapping.csv outdoor_mapping.csv; do
+  curl -L -o $f https://zenodo.org/api/records/17347695/files/$f/content
+done
+unzip data.zip && cd ..
+seefi field-ranging bluetooth --files
 ```
 
 Sections 3 and 4 used earlier versions of the detector. To repeat them exactly, build commits `6d623c3` and `cdff492`. The current version prints the figures of section 5.

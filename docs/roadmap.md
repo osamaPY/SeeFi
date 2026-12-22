@@ -133,6 +133,10 @@ Every wave below stays **100% pure Rust, `0` external crates in `seefi-core`/`se
 - One offline page opens `rtl_power`, `hackrf_sweep`, SigMF and SeeFi recordings on a computer or a phone ([guide](browser-viewer.md)). It draws the reference image byte for byte as the desktop does, and CI checks that.
 - The 3D landscape no longer labels a hop or a gap before the moment it happens, and frequency labels no longer overlap on narrow images. Both fixes reach the desktop too.
 
+### Wave 36 — Distance from Bluetooth tones (`v0.10.0`, `Done`; [issue `#12`](https://github.com/pueo-labs/SeeFi/issues/12))
+- `field-ranging` turns published Bluetooth Channel Sounding tones into distances with an uncertainty. In a test planned in public, the median error was 0.2 m in sight and 0.6 m obstructed. The uncertainty goal was missed by 0.2 points when obstructed ([evidence](field-evidence.md)).
+- The position solver no longer caps its stated uncertainty at 1.45 m.
+
 ---
 
 ## 5. What would make SeeFi ten times better
@@ -146,7 +150,7 @@ SeeFi shows radio that people cannot see, and says plainly how far the picture c
 | **3** | **Say what a setup can see before anyone buys it** | Done in Wave 34 with `plan-layout`. It needs checking against more real rooms. |
 | **4** | **Run in a browser with nothing to install** | Done in Wave 35 for recordings. |
 | **5** | **Open the recordings people already have** | Done in Wave 32 for `rtl_power` and SigMF. |
-| **6** | **Bluetooth Channel Sounding ranging** | New phones and boards measure distance directly, and open recordings exist. |
+| **6** | **Bluetooth Channel Sounding ranging** | Done in Wave 36 on published recordings. Real boards are still untested. |
 | **7** | **Smooth 3D on ordinary laptops** | Much faster since Wave 31. Not yet confirmed at 60 frames per second on an idle machine. |
 
 Each theme has an issue with acceptance criteria in the [issue tracker](https://github.com/pueo-labs/SeeFi/issues).

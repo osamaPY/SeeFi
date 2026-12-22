@@ -318,7 +318,7 @@ mod tests {
                     [acc[0] + a * p[0], acc[1] + a * p[1]]
                 });
                 // Each side adds its own clock phase, with opposite sign at the other.
-                let clock = 0.9 * f64::from(k * k);
+                let clock = 0.9 * f64::from(k).powi(2);
                 ToneExchange {
                     channel: k,
                     initiator: mul(one_way, turn(clock)),
