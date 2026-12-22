@@ -261,8 +261,8 @@ The image solver of section 1 places one person well. With two or three it draws
 |---|---|---|
 | UWB dataset of section 1 | 1 to 3, standing | Design |
 | [University of Utah](https://github.com/mauriziobocca/MTT_dataSet), apartment, 33 radios (Bocca et al., IEEE Transactions on Mobile Computing, 2014) | 2, walking | Design |
-| University of Utah, office, 32 radios, 6 × 11 m | 2, 3 and 4, walking | **Test, not opened** |
-| [University of Antwerp](https://doi.org/10.5281/zenodo.3941249), office, 15 radios at 433 and 868 MHz (CC BY 4.0) | 1, standing at 15 places | **Test, not opened** |
+| University of Utah, office, 32 radios, 6 × 11 m | 2, 3 and 4, walking | Test |
+| [University of Antwerp](https://doi.org/10.5281/zenodo.3941249), office, 15 radios at 433 and 868 MHz (CC BY 4.0) | 1, standing at 15 places | Test |
 
 Only the surveyed positions, file names and format descriptions of the test data have been read.
 
@@ -293,6 +293,28 @@ If any goal is missed, SeeFi keeps calling its rings uncalibrated.
 - Antwerp has no recording of the empty room. The normal level of each link is its median over the other 14 places of the same session. One person is therefore tested in a different way than two and three.
 - The office was measured by the same group, with the same kind of radio, as the apartment used for design.
 - Signal values that are not below 0 dBm are taken as "not received", and a person without a valid position as "not in the room". Neither occurs in the design data.
+
+### Result: better than before, but the ring failed with one person
+
+The plan was [published](https://github.com/pueo-labs/SeeFi/commit/5edd2a2) before the data was opened. One thing changed afterwards: Antwerp stores signal values without their minus sign, so the first run found no usable values. Only that reading error was fixed.
+
+People enter the Utah office one after another, so its recordings also hold moments with nobody and with one person.
+
+| Test | People | Readings | Ring holds the person (95% interval), goal 90% | Median ring, goal 1.0 m | Count right | Median error |
+|---|---:|---:|---:|---:|---:|---:|
+| Antwerp | 1 | 27,642 | **71.9% (66.9 to 77.2), missed** | 0.81 m | 69% | 0.55 m |
+| Utah office | 1 | 90 | 94.5% (87.8 to 100) | 0.50 m | 61% | 0.21 m |
+| Utah office | 2 | 178 | **94.7% (92.0 to 97.1)** | **0.77 m** | 12% | 0.27 m |
+| Utah office | 3 | 137 | **92.9% (89.6 to 96.0)** | **0.83 m** | 0% | 0.35 m |
+| Utah office | 4 | 93 | 92.5% (87.4 to 97.0) | 0.96 m | 0% | 0.40 m |
+
+- **The test as a whole failed.** The ring goal was missed for one person, so SeeFi keeps calling its rings uncalibrated.
+- **The empty office passed:** 0 of 150 readings showed a person, and neither did 102 readings before the first person entered.
+- **It misses people.** With two or more people in the office it almost always reported too few. The ring shares above count only the people it found, and those are the easier ones. When told the number, 91% of two people and 84% of three were within 1 m, and the rings held 91% and 86%.
+- **It is better than the image solver.** Given the same readings, that solver's rings held 48% at Antwerp and 39 to 61% in the office, and in the office it was off by 1.2 to 2.3 m (root mean square), against 0.45 to 1.7 m.
+- **Lower frequencies are harder.** At Antwerp the ring held 68% at 433 MHz and 75% at 868 MHz. A wave of 0.7 m bends around a person.
+
+This is a replay and qualifies no hardware. The data has now been seen, so it cannot test a future method.
 
 ## Reproduce
 
