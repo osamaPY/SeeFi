@@ -28,6 +28,7 @@ pub mod hackrf_sweep;
 pub mod holography;
 mod json;
 pub mod kraken_doa;
+pub mod layout;
 pub mod live_csi;
 pub mod live_hackrf;
 pub mod localize;

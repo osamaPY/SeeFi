@@ -7,6 +7,7 @@ Every other result in this repository comes from signals SeeFi generated for its
 | Question | Answer |
 |---|---|
 | Can the RTI solver find a real person from radio loss alone? | Yes. With 20 readings averaged, single people were placed within 0.10–0.35 m. With two or three people the error rose to about 0.5–0.7 m. |
+| Can SeeFi predict what a layout will see? | Roughly. The planner's average error and detection rate came close to the measured ones, but single scenes differed a lot. |
 | Does the uncertainty ring hold the true position? | With 20 readings averaged: for one person, yes; for several people, not dependably. Overall it held 58–81%. The ring is no longer called a 90% ring. |
 | Do the motion detectors catch real motion? | Not proven. Two new detectors were tested on data they had never seen, and both missed their goal: one raised too many false alarms, the other missed most walking. A third fixes both problems on paper and awaits its own test. |
 
@@ -40,6 +41,19 @@ Every other result in this repository comes from signals SeeFi generated for its
 - **The ring.** A ring derived from noise alone covered 93% of simulated targets but only 5–18% of real people, because real error comes mostly from the simple radio model and not from noise. SeeFi therefore keeps its older, wider ring and adds the noise to it. That ring still misses when several people are present.
 
 **Limits.** There are only six arrangements of people, so 200 frames of one scene are not 200 independent tests. The radios are ultra-wideband, not Wi-Fi. SeeFi was told how many people to look for when scoring, and it drew about one extra hotspot per image in most averaged scenes.
+
+### Can SeeFi predict these results without measuring?
+
+[`plan-layout`](planning-a-layout.md) predicts what a layout can see. Its model of a person comes from [measurements by others](https://arxiv.org/abs/1402.7019) at 2.4 GHz and was fixed before this comparison. It was given only the node positions, the true positions of the people and the noise measured in the empty room.
+
+| Signal | Readings averaged | Located: predicted / measured | RMSE: predicted / measured |
+|---|---:|---:|---:|
+| First path only | 20 | 99.7% / 100% | 0.58 / 0.45 m |
+| First path only | 1 | 82.5% / 85.7% | 0.72 / 0.86 m |
+| Total power (RSS) | 20 | 99.8% / 100% | 0.58 / 0.58 m |
+| Total power (RSS) | 1 | 85.5% / 75.2% | 0.73 / 0.87 m |
+
+Averaged over all scenes, the prediction is close. **For a single scene it can be far off.** The largest gap: one person whom it expected to find in every single total-power reading was found in 10% of them. Two of the three single people were placed more precisely than predicted when readings were averaged (0.27 m against 0.51 m, and 0.10 m against 0.56 m). There are only six scenes, so this checks the planner and does not validate it.
 
 ## 2. Detecting motion with Wi-Fi CSI
 
@@ -218,6 +232,6 @@ seefi field-csi wallhack1.8k
 
 Sections 3 and 4 used earlier versions of the detector. To repeat them exactly, build commits `6d623c3` and `cdff492`. The current version prints the figures of section 5.
 
-`field-rti` also prints the results of the old fixed threshold for comparison.
+`field-rti` also prints the results of the old fixed threshold and the planner's prediction for comparison.
 
 See also: [CSI offline verification](csi-offline-verification.md) · [Hardware guide](hardware-mesh-guide.md) · [Roadmap](roadmap.md)

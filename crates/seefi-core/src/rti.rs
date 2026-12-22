@@ -173,6 +173,12 @@ pub struct RtiSolver {
     gram_a: Vec<f64>,
 }
 
+/// Linear map from readings to image for one noise level, and its detection threshold.
+pub(crate) struct NoiseOperator {
+    rows: Vec<f32>,
+    alert_threshold: f32,
+}
+
 impl RtiSolver {
     /// Build a 12-node (`66`-link) perimeter RTI solver for `room` on a `36 x 30` voxel grid.
     pub fn build_default(room: RtiRoomGeometry) -> Result<Self, CoreError> {
@@ -507,6 +513,51 @@ impl RtiSolver {
             ));
         }
         self.solve(source, observed_deltas, Some(link_std_db))
+    }
+
+    /// Precompute what [`Self::reconstruct_with_noise`] derives from the noise alone, for many
+    /// readings with all links online.
+    pub(crate) fn noise_operator(&self, link_std_db: &[f32]) -> Result<NoiseOperator, CoreError> {
+        let m = self.links.len();
+        let mut gram = self.gram_a.clone();
+        for (i, std) in link_std_db.iter().enumerate() {
+            gram[i * m + i] += f64::from(std * std - self.reg_alpha).max(0.0);
+        }
+        let chol = cholesky_lower(&gram, m)?;
+        let mut rows = Vec::with_capacity(self.cw_t.len());
+        let mut worst = 0.0f64;
+        for row in self.cw_t.chunks_exact(m) {
+            let row: Vec<f64> = row.iter().copied().map(f64::from).collect();
+            let sol = cholesky_solve(&chol, m, &row);
+            let var = sol.iter().zip(link_std_db);
+            worst = worst.max(var.map(|(s, d)| (s * f64::from(*d)).powi(2)).sum());
+            rows.extend(sol.iter().map(|s| *s as f32));
+        }
+        Ok(NoiseOperator {
+            rows,
+            alert_threshold: MIN_ALERT.max(NULL_SIGMAS * worst.sqrt() as f32),
+        })
+    }
+
+    /// Position of the strongest hotspot in one complete reading, if any.
+    pub(crate) fn strongest_hotspot(
+        &self,
+        op: &NoiseOperator,
+        deltas: &[f32],
+    ) -> Option<(f32, f32)> {
+        let rows = op.rows.chunks_exact(self.links.len());
+        let field: Vec<f32> = rows
+            .map(|row| {
+                row.iter()
+                    .zip(deltas)
+                    .map(|(r, d)| r * d)
+                    .sum::<f32>()
+                    .max(0.0)
+            })
+            .collect();
+        self.extract_hotspots(&field, &self.posterior_std, op.alert_threshold)
+            .first()
+            .map(|h| (h.x_m, h.y_m))
     }
 
     fn solve(
@@ -864,6 +915,29 @@ fn cholesky_solve(l: &[f64], n: usize, b: &[f64]) -> Vec<f64> {
 mod tests {
     use super::{RtiRoomGeometry, RtiSolver, canonical_rti_scatterers};
     use crate::provenance::SourceKind;
+
+    #[test]
+    fn precomputed_noise_operator_agrees_with_the_full_solution() {
+        let solver = RtiSolver::build_default(RtiRoomGeometry::default()).unwrap();
+        let std: Vec<f32> = (0..66).map(|i| 0.1 + 0.01 * i as f32).collect();
+        let op = solver.noise_operator(&std).unwrap();
+        for (i, t) in [0.0, 1.0, 2.5].into_iter().enumerate() {
+            // Strong targets, so that hotspots survive the noisier links.
+            let mut targets = canonical_rti_scatterers(t);
+            targets
+                .iter_mut()
+                .for_each(|s| s.attenuation_db_per_m *= 4.0);
+            let y = solver.simulate_link_deltas(&targets, 0.3, i as u64);
+            let observed: Vec<_> = y.iter().copied().map(Some).collect();
+            let full = solver
+                .reconstruct_with_noise(SourceKind::Synthetic, &observed, &std)
+                .unwrap();
+            assert!((full.alert_threshold - op.alert_threshold).abs() < 1e-4);
+            let first = full.hotspots.first().map(|h| (h.x_m, h.y_m));
+            assert!(first.is_some());
+            assert_eq!(solver.strongest_hotspot(&op, &y), first);
+        }
+    }
 
     #[test]
     fn rti_recovers_through_wall_dual_targets_and_rejects_null_room() {
