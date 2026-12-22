@@ -117,6 +117,25 @@ Share of time in alarm in the primary analysis (6 empty, 14 walking, 15 sitting 
 
 **Limits.** One building, one person, one radio pair. The dataset is tagged CC BY 4.0, but its description allows only non-commercial research, so check with its authors before other use. It has now been seen, so it cannot test a future detector.
 
+## 4. Fewer false alarms: a second sealed test
+
+The false alarms in section 3 were weak, mostly 8 to 18 robust standard deviations above quiet, while walking typically scored 30 to 50. `b6-lag-two-level` uses the same score with two thresholds: an alarm starts above **20** deviations and lasts while the score stays above **8**.
+
+**Design data.** Both thresholds were chosen after seeing the data of sections 2 and 3, so these figures are not a test: 91.3% of walking time and 0.0% of empty time on 3DO, and 9 of 9 moving blocks and 1 of 9 empty blocks on the ESP32-S3 recordings.
+
+**Test data.** [Wallhack1.8k](https://doi.org/10.5281/zenodo.15147388) by Strohmayer and Kampel: one person walking, or walking and waving, in sight of the radios and behind a wall, with two antenna types. That makes four setups, each with one empty recording. Only its description had been read when this plan was written.
+
+**Scoring rule**
+
+1. Each setup is calibrated on the first half of its empty recording `b1`.
+2. The second half of `b1` counts as empty. All `w` and `ww` recordings count as walking.
+3. The measure is the share of windows in alarm over all four setups. Unavailable windows count as not in alarm and are also listed.
+4. `b5-lag-covariance` and the four older detectors are scored too, the older ones with their own 100 Hz guard and with it lowered to 10 Hz.
+5. **Goal: `b6-lag-two-level` is in alarm for at least 80% of walking time and at most 5% of empty time.**
+6. After opening the data, only errors in reading the file format may be fixed.
+
+**Known weakness of this test.** It comes from the same authors as 3DO, and there are only four empty half-recordings.
+
 ## Reproduce
 
 The datasets are not copied into this repository. Fetch the exact versions used here, then run:

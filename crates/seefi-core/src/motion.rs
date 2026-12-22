@@ -11,8 +11,10 @@
 //! summed over all subcarriers and measured on 4 s windows. Noise and slow drift cancel, whatever
 //! their level, and motion remains.
 //!
-//! The threshold comes from about a minute of quiet: the median score plus eight robust standard
-//! deviations. The median and the median absolute deviation ignore short disturbances during
+//! Two thresholds come from about a minute of quiet, in robust standard deviations above the median
+//! score. An alarm starts above 20 and lasts while the score stays above 8. Weak disturbances in an
+//! empty room rarely reach the first, and a person who walks out of the strongest zone still holds
+//! the second. The median and the median absolute deviation ignore short disturbances during
 //! calibration, which would push a threshold based on the largest score out of reach.
 //!
 //! The score weights slow movement less: at the same size, a change that repeats every 1.3 s scores
@@ -25,8 +27,10 @@ use crate::csi_detectors::{WindowVerdict, median_f64};
 use crate::csi_frame::CsiFrame;
 use crate::error::CoreError;
 
-/// Identifier used in verdicts and receipts.
-pub const DETECTOR_ID: &str = "b5-lag-covariance";
+/// Identifier of the detector with two thresholds, used in verdicts and receipts.
+pub const DETECTOR_ID: &str = "b6-lag-two-level";
+/// Identifier of the first version, which starts and holds an alarm at the same threshold.
+pub const SINGLE_LEVEL_ID: &str = "b5-lag-covariance";
 
 /// Readings are averaged into steps of this length.
 const STEP_MS: u64 = 50;
@@ -36,15 +40,18 @@ const WINDOW: usize = 80;
 const HOP: usize = 10;
 /// Steps that must hold at least one reading. Below this the window is unavailable.
 const MIN_FILLED: usize = 48;
-/// Robust standard deviations between the quiet median and the threshold.
-const SIGMAS: f64 = 8.0;
+/// Robust standard deviations above the quiet median that keep an alarm going.
+const HOLD_SIGMAS: f64 = 8.0;
+/// Robust standard deviations above the quiet median that start an alarm.
+const TRIGGER_SIGMAS: f64 = 20.0;
 /// Quiet windows needed to calibrate: 20 s beyond the first window.
 const MIN_QUIET_WINDOWS: usize = 40;
 
 /// A motion detector calibrated on a quiet link.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MotionDetector {
-    threshold: f64,
+    hold: f64,
+    trigger: f64,
 }
 
 impl MotionDetector {
@@ -67,44 +74,46 @@ impl MotionDetector {
         // Identical readings have no spread. The floor keeps rounding errors from alarming.
         let sigma = (1.4826 * median_f64(&spread)).max(1e-9);
         Ok(Self {
-            threshold: median + SIGMAS * sigma,
+            hold: median + HOLD_SIGMAS * sigma,
+            trigger: median + TRIGGER_SIGMAS * sigma,
         })
     }
 
-    /// Rebuild a detector from a stored threshold.
-    pub fn from_threshold(threshold: f64) -> Result<Self, CoreError> {
-        if threshold.is_finite() {
-            Ok(Self { threshold })
-        } else {
-            Err(CoreError::NonFiniteValue("motion threshold"))
-        }
-    }
-
-    /// Score above which a window counts as change.
+    /// The first version of this detector: an alarm starts and ends at the lower threshold.
     #[must_use]
-    pub const fn threshold(self) -> f64 {
-        self.threshold
+    pub const fn single_level(self) -> Self {
+        Self {
+            hold: self.hold,
+            trigger: self.hold,
+        }
     }
 
     /// Judge one continuous recording, one verdict every half second.
     #[must_use]
     pub fn score(self, frames: &[CsiFrame]) -> Vec<WindowVerdict> {
+        let baseline_id = if self.trigger == self.hold {
+            SINGLE_LEVEL_ID
+        } else {
+            DETECTOR_ID
+        };
+        let mut alarm = false;
         windows(frames)
             .into_iter()
-            .map(|(start, end, score)| WindowVerdict {
-                window_start_ms: start,
-                window_end_ms: end,
-                verdict: match score {
-                    None => MotionVerdict::Abstain(AbstainReason::InsufficientPacketRate),
-                    Some(score) if score > self.threshold => MotionVerdict::ChangeDetected {
-                        score,
-                        baseline_id: DETECTOR_ID,
+            .map(|(start, end, score)| {
+                let limit = if alarm { self.hold } else { self.trigger };
+                // An unavailable window ends the alarm: nothing shows that motion continued.
+                alarm = score.is_some_and(|s| s > limit);
+                WindowVerdict {
+                    window_start_ms: start,
+                    window_end_ms: end,
+                    verdict: match score {
+                        None => MotionVerdict::Abstain(AbstainReason::InsufficientPacketRate),
+                        Some(score) if alarm => {
+                            MotionVerdict::ChangeDetected { score, baseline_id }
+                        }
+                        Some(score) => MotionVerdict::NoChangeDetected { score, baseline_id },
                     },
-                    Some(score) => MotionVerdict::NoChangeDetected {
-                        score,
-                        baseline_id: DETECTOR_ID,
-                    },
-                },
+                }
             })
             .collect()
     }
@@ -320,7 +329,41 @@ mod tests {
         let v = d.score(&sparse);
         assert!(!v.is_empty() && v.iter().all(|w| w.verdict.is_unavailable()));
         assert!(d.score(&quiet[..10]).is_empty());
-        assert!(MotionDetector::from_threshold(f64::NAN).is_err());
-        assert_eq!(MotionDetector::from_threshold(d.threshold()).unwrap(), d);
+    }
+
+    #[test]
+    fn weak_motion_holds_an_alarm_but_does_not_start_one() {
+        let d = MotionDetector::calibrate(&[&record(QUIET, 60)]).unwrap();
+        let weak = Link {
+            motion: (0.05, 2.0),
+            seed: 6,
+            ..QUIET
+        };
+        let mut frames = record(weak, 60);
+        // The weak movement alone lies between the two thresholds.
+        assert_eq!(alarm_share(d, &frames), 0.0);
+        assert!(alarm_share(d.single_level(), &frames) > 0.8);
+        let strong = record(
+            Link {
+                motion: (0.1, 2.0),
+                seed: 7,
+                ..QUIET
+            },
+            60,
+        );
+        frames[200..400].clone_from_slice(&strong[200..400]);
+        let v = d.score(&frames);
+        let alarm = |w: &WindowVerdict| matches!(w.verdict, MotionVerdict::ChangeDetected { .. });
+        let first = v.iter().position(alarm).unwrap();
+        assert!(
+            (10_000..14_000).contains(&v[first].window_end_ms),
+            "{first}"
+        );
+        // Strong movement ended at 20 s, and windows that begin later still alarm.
+        assert!(
+            v[first..]
+                .iter()
+                .any(|w| w.window_start_ms > 21_000 && alarm(w))
+        );
     }
 }

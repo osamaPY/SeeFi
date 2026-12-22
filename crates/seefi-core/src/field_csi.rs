@@ -10,6 +10,10 @@
 //! walking, sitting or lying behind a wall, and an empty room, on three days at about 100 Hz.
 //! The scoring rule was fixed and published before SeeFi's authors opened this dataset.
 //!
+//! **Wallhack1.8k** by the same authors (2023, <https://doi.org/10.5281/zenodo.15147388>): one
+//! person walking, in sight and behind a wall, with two antenna types. Same file format as 3DO.
+//! Its scoring rule was also published first.
+//!
 //! Results describe these datasets and qualify nothing.
 
 use std::fmt::Write as _;
@@ -135,6 +139,22 @@ fn frame_at(monotonic: MonotonicNs, carriers: Vec<(f32, f32)>) -> Result<CsiFram
     CsiFrame::try_new(timestamp, carriers, None, None, 0, 20, None)
 }
 
+/// Cut a recording in two at half its duration.
+#[must_use]
+pub fn split_in_half(block: Block) -> [Block; 2] {
+    let ns = |f: &CsiFrame| f.timestamp.monotonic.as_ns();
+    let frames = block.session.frames;
+    let middle = frames.first().zip(frames.last()).map_or(0, |(a, b)| {
+        let half = ns(a) + (ns(b) - ns(a)) / 2;
+        frames.partition_point(|f| ns(f) < half)
+    });
+    let (first, second) = frames.split_at(middle);
+    [first, second].map(|f| Block {
+        truth: block.truth,
+        session: session(block.session.session_id.clone(), block.truth, f.to_vec()),
+    })
+}
+
 fn session(session_id: String, truth: Truth, frames: Vec<CsiFrame>) -> CsiSession {
     CsiSession {
         session_id,
@@ -150,7 +170,7 @@ fn session(session_id: String, truth: Truth, frames: Vec<CsiFrame>) -> CsiSessio
     }
 }
 
-/// Truth of a 3DO recording from its name: `b` empty, `w` walking, `s` sitting, `l` lying.
+/// Truth of a recording from its name: `b` empty, `w` or `ww` walking, `s` sitting, `l` lying.
 fn truth_of_3do(name: &str) -> Option<Truth> {
     match name.as_bytes().first()? {
         b'b' => Some(Truth::Empty),
@@ -161,7 +181,7 @@ fn truth_of_3do(name: &str) -> Option<Truth> {
     }
 }
 
-/// Parse one 3DO `csiposreg.csv`.
+/// Parse one 3DO `csiposreg.csv` or one Wallhack1.8k recording.
 ///
 /// Uses the `data` column, `[I,R,I,R,...]` per subcarrier, and keeps the 52 subcarriers of the
 /// legacy training field that the dataset's authors use. Time comes from `local_timestamp` in
@@ -256,8 +276,9 @@ fn split_csv(line: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The detectors under test: the four of [`BaselineKind::ALL`], then the motion detector.
-pub const DETECTORS: usize = 5;
+/// The detectors under test: the four of [`BaselineKind::ALL`], then the motion detector with one
+/// threshold and with two.
+pub const DETECTORS: usize = 6;
 
 /// All detectors, calibrated on the same quiet recordings.
 #[derive(Debug, Clone)]
@@ -302,7 +323,9 @@ impl DetectorSet {
         for (tally, frozen) in out.iter_mut().zip(&self.baselines) {
             *tally = Tally::of(&score_session(frozen, &block.session));
         }
-        out[DETECTORS - 1] = Tally::of(&self.motion.score(&block.session.frames));
+        let frames = &block.session.frames;
+        out[DETECTORS - 2] = Tally::of(&self.motion.single_level().score(frames));
+        out[DETECTORS - 1] = Tally::of(&self.motion.score(frames));
         out
     }
 }
@@ -376,7 +399,10 @@ impl Tallies {
             "  DETECTOR           TRUTH             BLOCKS WITH ALARM   TIME IN ALARM   UNAVAILABLE\n",
         );
         let ids = BaselineKind::ALL.iter().map(|k| k.id());
-        for (id, rows) in ids.chain([motion::DETECTOR_ID]).zip(&self.0) {
+        for (id, rows) in ids
+            .chain([motion::SINGLE_LEVEL_ID, motion::DETECTOR_ID])
+            .zip(&self.0)
+        {
             for (truth, t) in Truth::ALL.iter().zip(rows).filter(|(_, t)| t.blocks > 0) {
                 let _ = writeln!(
                     s,
@@ -454,9 +480,11 @@ mod tests {
         let b1 = lowered.0[0][moving];
         assert_eq!((b1.alarmed_blocks, b1.blocks), (1, 1));
         // The motion detector accepts 20 Hz under its own rule.
-        assert_eq!(guarded.0[4], lowered.0[4]);
-        assert_eq!(guarded.0[4][empty].alarms, 0);
-        assert!(guarded.0[4][moving].alarm_percent() > 99.0);
+        for motion in [4, 5] {
+            assert_eq!(guarded.0[motion], lowered.0[motion]);
+            assert_eq!(guarded.0[motion][empty].alarms, 0);
+            assert!(guarded.0[motion][moving].alarm_percent() > 99.0);
+        }
         assert!(lowered.format().contains("moving person"));
     }
 
@@ -480,6 +508,8 @@ mod tests {
         // Subcarrier 6: real part at index 12, imaginary part at index 11.
         assert_eq!(frames[0].subcarriers()[0], (5.0, 4.0));
         assert_eq!(frames[1].timestamp.monotonic.as_ns(), 10_000_000);
+        let [a, b] = split_in_half(block.clone());
+        assert_eq!((a.session.frames.len(), b.session.frames.len()), (1, 1));
         let signed = text.replace(&near_wrap.to_string(), "-5000");
         assert_eq!(parse_3do("w1", &signed).unwrap().0.session, block.session);
         let no_clock = text.replace("local_timestamp", "other");

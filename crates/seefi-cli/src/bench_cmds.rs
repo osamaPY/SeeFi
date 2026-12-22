@@ -19,7 +19,7 @@ use seefi_core::csi_fixture::generate_synthetic_csi_bank;
 use seefi_core::csi_frame::CsiSession;
 use seefi_core::error::CoreError;
 use seefi_core::field_csi::{
-    Block, DETECTORS, DetectorSet, Tallies, Tally, parse_3do, parse_blocks,
+    Block, DETECTORS, DetectorSet, Tallies, Tally, parse_3do, parse_blocks, split_in_half,
 };
 use seefi_core::field_rti::{FieldConfig, FieldRti, parse_link_frames, parse_scenes};
 use seefi_core::fixture::generate_canonical_v1;
@@ -683,7 +683,8 @@ const CSI_ROOMS: [(&[&str], &[&str]); 3] = [
     (&["test/s14_room2", "test/s15_room2", "test/s16_room2"], &[]),
 ];
 
-/// `field-csi <DATASET_DIR>`: the ESP32-S3 presence recordings, or 3DO if the folder has `d1`.
+/// `field-csi <DATASET_DIR>`: the ESP32-S3 presence recordings, 3DO if the folder has `d1`, or
+/// Wallhack1.8k if it has `LOS`.
 pub fn cmd_field_csi(args: &[String]) -> CmdResult {
     let root = positionals(args)
         .first()
@@ -692,6 +693,8 @@ pub fn cmd_field_csi(args: &[String]) -> CmdResult {
     println!("SEEFI CSI DETECTORS ON PUBLISHED RECORDINGS (source=REPLAY, recorded by others)");
     if root.join("d1").is_dir() {
         field_csi_3do(&root)?;
+    } else if root.join("LOS").is_dir() {
+        field_csi_wallhack(&root)?;
     } else {
         field_csi_presence(&root.join("data/presence"))?;
     }
@@ -718,11 +721,74 @@ fn field_csi_presence(root: &Path) -> CmdResult {
             lowered.add(block.truth, set_lowered.score(block));
         }
     }
-    println!("b5-lag-covariance was designed on these recordings, so this is not a test of it.");
-    println!("\nSeeFi's own 100 Hz guard (b5 has its own rule)");
+    println!("b5 and b6 were designed on these recordings, so this is not a test of them.");
+    println!("\nSeeFi's own 100 Hz guard (b5 and b6 have their own rule)");
     print!("{}", own.format());
     println!("\nguard of b1-b4 lowered to 10 Hz for this 20 Hz recording");
     print!("{}", lowered.format());
+    Ok(())
+}
+
+fn load_3do(path: &Path, name: &str, shown: &str) -> Result<Block, String> {
+    let (block, damaged) =
+        parse_3do(name, &read_text(path)?).map_err(|e| format!("{shown}: {e}"))?;
+    if damaged > 0 {
+        println!("  {shown}  skipped {damaged} damaged frames");
+    }
+    Ok(block)
+}
+
+fn percent_row(scores: &[Tally; DETECTORS]) -> String {
+    scores
+        .iter()
+        .map(|t| format!("{:>8.1}", t.alarm_percent()))
+        .collect()
+}
+
+/// Score Wallhack1.8k by the rule published before it was opened (docs/field-evidence.md).
+fn field_csi_wallhack(root: &Path) -> CmdResult {
+    let mut tallies = [Tallies::default(); 2];
+    println!("\nTime in alarm per recording, calibrated on the first half of b1, own guards (%)");
+    println!("  RECORDING             b1      b2      b3      b4      b5      b6");
+    for setup in ["LOS/BQ", "LOS/PIFA", "NLOS/BQ", "NLOS/PIFA"] {
+        let load = |name: &str| {
+            let path = root.join(setup).join(format!("{name}.csv"));
+            load_3do(&path, name, &format!("{setup}/{name}"))
+        };
+        let [quiet, empty] = split_in_half(load("b1")?);
+        let own = DetectorSet::calibrate(&[quiet]).map_err(text)?;
+        let sets = [own.clone(), own.with_guard(10.0, 500.0)];
+        let mut score = |name: &str, block: &Block| {
+            for (i, (set, tally)) in sets.iter().zip(&mut tallies).enumerate() {
+                let scores = set.score(block);
+                tally.add(block.truth, scores);
+                if i == 0 {
+                    println!(
+                        "  {:<14}{}",
+                        format!("{setup}/{name}"),
+                        percent_row(&scores)
+                    );
+                }
+            }
+        };
+        score("b1", &empty);
+        for name in [
+            "w1", "w2", "w3", "w4", "w5", "ww1", "ww2", "ww3", "ww4", "ww5",
+        ] {
+            if root.join(setup).join(format!("{name}.csv")).is_file() {
+                score(name, &load(name)?);
+            } else {
+                println!("  {setup}/{name}  not in the dataset");
+            }
+        }
+    }
+    for (guard, tally) in ["Own guards", "Guard of b1-b4 lowered to 10 Hz"]
+        .into_iter()
+        .zip(&tallies)
+    {
+        println!("\n{guard}");
+        print!("{}", tally.format());
+    }
     Ok(())
 }
 
@@ -732,13 +798,12 @@ fn field_csi_3do(root: &Path) -> CmdResult {
         "b2", "b3", "w1", "w2", "w3", "w4", "w5", "s1", "s2", "s3", "s4", "s5", "l1", "l2", "l3",
         "l4", "l5",
     ];
-    let load = |day: &str, name: &str| -> Result<Block, String> {
-        let csv = read_text(&root.join(day).join(name).join("csiposreg.csv"))?;
-        let (block, damaged) = parse_3do(name, &csv).map_err(|e| format!("{day}: {e}"))?;
-        if damaged > 0 {
-            println!("  {day}/{name}  skipped {damaged} damaged frames");
-        }
-        Ok(block)
+    let load = |day: &str, name: &str| {
+        load_3do(
+            &root.join(day).join(name).join("csiposreg.csv"),
+            name,
+            &format!("{day}/{name}"),
+        )
     };
     let calibrate = |day: &str| -> Result<[DetectorSet; 2], String> {
         let own = DetectorSet::calibrate(&[load(day, "b1")?]).map_err(text)?;
@@ -748,7 +813,7 @@ fn field_csi_3do(root: &Path) -> CmdResult {
     // Same-day calibration, then day-one calibration; each with both guards.
     let mut tallies = [[Tallies::default(); 2]; 2];
     println!("\nTime in alarm per recording, calibrated on b1 of the same day, own guards (%)");
-    println!("  RECORDING      b1      b2      b3      b4      b5");
+    println!("  RECORDING      b1      b2      b3      b4      b5      b6");
     for day in ["d1", "d2", "d3"] {
         let same_day = calibrate(day)?;
         for name in PER_DAY {
@@ -759,14 +824,10 @@ fn field_csi_3do(root: &Path) -> CmdResult {
             let block = load(day, name)?;
             for (sets, by_guard) in [&same_day, &day_one].into_iter().zip(&mut tallies) {
                 for (i, (set, tally)) in sets.iter().zip(by_guard).enumerate() {
-                    let scores: [Tally; DETECTORS] = set.score(&block);
+                    let scores = set.score(&block);
                     tally.add(block.truth, scores);
                     if i == 0 && std::ptr::eq(sets, &same_day) {
-                        let row: String = scores
-                            .iter()
-                            .map(|t| format!("{:>8.1}", t.alarm_percent()))
-                            .collect();
-                        println!("  {day}/{name}  {row}");
+                        println!("  {day}/{name}  {}", percent_row(&scores));
                     }
                 }
             }
