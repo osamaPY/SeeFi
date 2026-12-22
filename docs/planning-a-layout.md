@@ -24,7 +24,7 @@ The room file is the same one `live-rti` uses. X and Y are measured from the mid
 }
 ```
 
-`partition_y_m` is the position of an inside wall. At 2.5, the edge of this room, it has no effect. **Leave it out and SeeFi assumes the inside wall of its default room.**
+`partition_y_m` is the position of an inside wall. At 2.5, the edge of this room, it has no effect. **Leave it out and SeeFi assumes the inside wall of its default room.** A room file can describe up to 50 m per side and 32 nodes. Rooms over 12 m are drawn with larger cells.
 
 The map shows `#` where 9 of 10 readings place the person within 0.5 m, `+` where at least half do, `.` where the layout is blind, and `N` for nodes.
 

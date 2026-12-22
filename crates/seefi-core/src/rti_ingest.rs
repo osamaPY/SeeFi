@@ -51,6 +51,10 @@ const MAX_SILENCE_MS: u64 = 60_000;
 const CLOCK_AGREEMENT_MS: u64 = 10_000;
 /// Milliseconds beyond this (285,000 years) are garbage.
 const MAX_CLOCK_MS: u64 = 1 << 53;
+/// Largest room side and coordinate in a room file.
+const MAX_ROOM_M: f32 = 50.0;
+/// Most nodes in a room file. Work grows with the sixth power of the node count.
+const MAX_NODES: usize = 32;
 /// Longest accepted telemetry line. Real ones are under 100 bytes.
 const MAX_LINE_BYTES: u64 = 4_096;
 
@@ -499,6 +503,24 @@ pub fn parse_room_topology_json(text: &str) -> Result<RoomTopology, CoreError> {
         ));
     }
 
+    let far = |v: f32| v.abs() > MAX_ROOM_M;
+    if [
+        width_m,
+        depth_m,
+        height_m,
+        partition_y_m,
+        px_min,
+        px_max,
+        sensor_z_m,
+    ]
+    .into_iter()
+    .any(far)
+    {
+        return Err(CoreError::Render(format!(
+            "room sizes and positions must stay within {MAX_ROOM_M} m"
+        )));
+    }
+
     let room = RtiRoomGeometry {
         width_m,
         depth_m,
@@ -547,6 +569,20 @@ pub fn parse_room_topology_json(text: &str) -> Result<RoomTopology, CoreError> {
             .ok_or_else(|| CoreError::Render("node object missing \"y_m\"".to_owned()))?;
         let z_m = extract_json_f64(obj, "z_m").unwrap_or(f64::from(sensor_z_m));
 
+        // Not-a-number fails this comparison too.
+        if ![x_m, y_m, z_m]
+            .iter()
+            .all(|v| v.abs() <= f64::from(MAX_ROOM_M))
+        {
+            return Err(CoreError::Render(format!(
+                "node positions must stay within {MAX_ROOM_M} m"
+            )));
+        }
+        if nodes.len() == MAX_NODES {
+            return Err(CoreError::Render(format!(
+                "a room can have at most {MAX_NODES} nodes"
+            )));
+        }
         nodes.push(RtiNode {
             id: id.max(0.0).round() as usize,
             x_m: x_m as f32,
@@ -779,6 +815,17 @@ mod tests {
         let topo = parse_room_topology_json(json).unwrap();
         assert!((topo.room.width_m - 5.5).abs() < 1e-4);
         assert_eq!(topo.nodes.len(), 4);
+        for (good, bad) in [
+            ("\"width_m\": 5.5", "\"width_m\": 1e9"),
+            ("\"partition_x_max\": 1.8", "\"partition_x_max\": 1e9"),
+            ("\"x_m\": -2.6", "\"x_m\": 1e30"),
+        ] {
+            assert!(json.contains(good));
+            assert!(parse_room_topology_json(&json.replace(good, bad)).is_err());
+        }
+        let many = "{\"id\": 9, \"x_m\": 1, \"y_m\": 1}, ".repeat(40);
+        let crowded = json.replace("\"nodes\": [", &format!("\"nodes\": [{many}"));
+        assert!(parse_room_topology_json(&crowded).is_err());
     }
 
     /// A calibrated tracker, and a function that sends one round of every link at `ts_ms`.

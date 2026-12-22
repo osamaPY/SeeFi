@@ -2,6 +2,22 @@
 
 use core::fmt;
 
+/// Replace control characters, so that text from a file or a neighbour's network name cannot
+/// send commands to the terminal it is printed on. Line breaks and tabs stay.
+#[must_use]
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|c| *c != '\r')
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                char::REPLACEMENT_CHARACTER
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 /// Error returned when constructing or validating an epistemic domain value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreError {
@@ -94,15 +110,27 @@ impl fmt::Display for CoreError {
                     "calibrated power unit requires matching calibration state"
                 )
             }
-            Self::Io(msg) => write!(f, "I/O error: {msg}"),
-            Self::Format(msg) => write!(f, "format error: {msg}"),
+            Self::Io(msg) => write!(f, "I/O error: {}", printable(msg)),
+            Self::Format(msg) => write!(f, "format error: {}", printable(msg)),
             Self::IntegrityMismatch { expected, actual } => write!(
                 f,
-                "replay SHA-256 integrity mismatch: expected {expected}, got {actual}"
+                "replay SHA-256 integrity mismatch: expected {}, got {actual}",
+                printable(expected)
             ),
-            Self::Render(msg) => write!(f, "render error: {msg}"),
+            Self::Render(msg) => write!(f, "render error: {}", printable(msg)),
         }
     }
 }
 
 impl std::error::Error for CoreError {}
+
+#[cfg(test)]
+mod tests {
+    use super::CoreError;
+
+    #[test]
+    fn messages_cannot_carry_terminal_commands() {
+        let shown = CoreError::Format("a\u{1b}]0;x\u{7}\u{9b}2J\nb".to_owned()).to_string();
+        assert_eq!(shown, "format error: a\u{fffd}]0;x\u{fffd}\u{fffd}2J\nb");
+    }
+}

@@ -49,19 +49,20 @@ pub fn read_mat(file: &[u8]) -> Result<Vec<(String, MatValue)>, CoreError> {
     }
     let mut rest = &file[128..];
     let mut out = Vec::new();
+    let mut budget = MAX_UNPACKED;
     while !rest.is_empty() {
         let (kind, data) = element(&mut rest)?;
         match kind {
-            14 => out.push(matrix(data, 0)?),
+            14 => out.push(matrix(data, 0, &mut budget)?),
             15 => {
                 // Two header bytes, then deflate data, then a checksum.
                 let packed = data.get(2..).ok_or_else(|| bad("short compressed data"))?;
-                let unpacked = inflate(packed, MAX_UNPACKED)?;
+                let unpacked = inflate(packed, budget)?;
                 let (kind, data) = element(&mut unpacked.as_slice())?;
                 if kind != 14 {
                     return Err(bad("compressed data is not a matrix"));
                 }
-                out.push(matrix(data, 0)?);
+                out.push(matrix(data, 0, &mut budget)?);
             }
             _ => return Err(bad("unexpected element")),
         }
@@ -99,7 +100,11 @@ fn element<'a>(rest: &mut &'a [u8]) -> Result<(u32, &'a [u8]), CoreError> {
     Ok((kind, data))
 }
 
-fn matrix(mut data: &[u8], depth: usize) -> Result<(String, MatValue), CoreError> {
+fn matrix(
+    mut data: &[u8],
+    depth: usize,
+    budget: &mut usize,
+) -> Result<(String, MatValue), CoreError> {
     if depth > MAX_DEPTH {
         return Err(bad("cells nested too deeply"));
     }
@@ -119,7 +124,8 @@ fn matrix(mut data: &[u8], depth: usize) -> Result<(String, MatValue), CoreError
                 if kind != 14 {
                     return Err(bad("a cell is not a matrix"));
                 }
-                cells.push(matrix(cell, depth + 1)?.1);
+                spend(budget, size_of::<MatValue>())?;
+                cells.push(matrix(cell, depth + 1, budget)?.1);
             }
             Ok((name, MatValue::Cells(cells)))
         }
@@ -128,13 +134,29 @@ fn matrix(mut data: &[u8], depth: usize) -> Result<(String, MatValue), CoreError
                 return Ok((name, MatValue::Numbers(rows, Vec::new())));
             }
             let (kind, raw) = element(data)?;
-            Ok((name, MatValue::Numbers(rows, numbers(kind, raw)?)))
+            Ok((name, MatValue::Numbers(rows, numbers(kind, raw, budget)?)))
         }
         _ => Err(bad("only numbers and cells are supported")),
     }
 }
 
-fn numbers(kind: u32, raw: &[u8]) -> Result<Vec<f64>, CoreError> {
+/// Take `bytes` of memory from what the whole file may still use.
+fn spend(budget: &mut usize, bytes: usize) -> Result<(), CoreError> {
+    *budget = budget
+        .checked_sub(bytes)
+        .ok_or_else(|| bad("needs too much memory"))?;
+    Ok(())
+}
+
+fn numbers(kind: u32, raw: &[u8], budget: &mut usize) -> Result<Vec<f64>, CoreError> {
+    let width = match kind {
+        1 | 2 => 1,
+        3 | 4 => 2,
+        5..=7 => 4,
+        _ => 8,
+    };
+    // Every number becomes an `f64`, whatever its size in the file.
+    spend(budget, (raw.len() / width).saturating_mul(size_of::<f64>()))?;
     macro_rules! read {
         ($t:ty) => {
             raw.chunks_exact(size_of::<$t>())

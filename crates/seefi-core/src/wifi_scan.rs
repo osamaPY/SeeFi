@@ -11,6 +11,7 @@
 //! - Walk-around AP/emitter localization solves jointly for `(x, y, P0)` and reports exact
 //!   2D 95% Fisher / Cramér–Rao uncertainty ellipses ($\chi^2_2(0.95) = 5.9915$).
 
+use std::path::PathBuf;
 use std::process::Command;
 
 use crate::error::CoreError;
@@ -455,6 +456,20 @@ pub fn parse_macos_airport_profiler(
     out
 }
 
+/// The operating system's Wi-Fi tool. Windows would run a `netsh.exe` lying beside SeeFi first, for
+/// example in a downloads folder, so there the full path is used.
+#[must_use]
+pub fn wifi_scan_program() -> PathBuf {
+    if cfg!(target_os = "windows") {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        PathBuf::from(root).join("System32").join("netsh.exe")
+    } else if cfg!(target_os = "macos") {
+        PathBuf::from("system_profiler")
+    } else {
+        PathBuf::from("nmcli")
+    }
+}
+
 /// Execute the host OS native Wi-Fi scan command (zero external crates, zero FFI).
 pub fn scan_live_os_wifi(
     session_salt: u64,
@@ -462,7 +477,7 @@ pub fn scan_live_os_wifi(
 ) -> Result<(&'static str, Vec<WifiScanObservation>), CoreError> {
     #[cfg(target_os = "windows")]
     {
-        let output = Command::new("netsh")
+        let output = Command::new(wifi_scan_program())
             .args(["wlan", "show", "networks", "mode=bssid"])
             .output()
             .map_err(|e| CoreError::Render(format!("failed to run Windows netsh wlan: {e}")))?;
@@ -485,7 +500,7 @@ pub fn scan_live_os_wifi(
 
     #[cfg(target_os = "macos")]
     {
-        let output = Command::new("system_profiler")
+        let output = Command::new(wifi_scan_program())
             .arg("SPAirPortDataType")
             .output()
             .map_err(|e| {
@@ -508,7 +523,7 @@ pub fn scan_live_os_wifi(
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        let output = Command::new("nmcli")
+        let output = Command::new(wifi_scan_program())
             .args([
                 "-t",
                 "-f",

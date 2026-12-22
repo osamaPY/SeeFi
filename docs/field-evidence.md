@@ -205,7 +205,7 @@ Every one of the 9, 14 and 40 moving recordings raised an alarm.
 - **Weak coverage stays weak.** Some rooms behind walls gave 9–40% of walking time in alarm, others 100%. Placement decides.
 - **Only 2.4 GHz has been tried.** Channels at 5 GHz change about twice as fast, and very fast changes look like noise to this detector.
 
-**Next sealed test.** The [Wi-Fi 6 dataset](https://doi.org/10.5281/zenodo.21335109) of the University of Brescia and Monash University (2026) comes from a different group, building and radio. It is one 52 GB archive and has not been downloaded. The rule, fixed now: run `b7-motion-share` unchanged on every recording in the 5 ms and 10 ms folders; count recordings whose `config.json` says `present: false` as empty and `moving: true` as motion. The goal is at least 80% of motion time and at most 10% of empty time in alarm.
+**Next sealed test.** The [Wi-Fi 6 dataset](https://doi.org/10.5281/zenodo.21335109) of the University of Brescia and Monash University (2026) comes from a different group, building and radio. It is one 52 GB archive. The server sent about 0.3 MB/s when tried on 21 December 2026, which would take two days, so it has not been downloaded. Reading only the first part would break the rule below. The rule, fixed now: run `b7-motion-share` unchanged on every recording in the 5 ms and 10 ms folders; count recordings whose `config.json` says `present: false` as empty and `moving: true` as motion. The goal is at least 80% of motion time and at most 10% of empty time in alarm.
 
 ## 6. Measuring distance with Bluetooth Channel Sounding
 

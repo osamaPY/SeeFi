@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 
 use crate::error::CoreError;
 use crate::provenance::SourceKind;
+use crate::rtl_power::{MAX_CELLS, too_large};
 use crate::spectrum::{AcquisitionGap, BinSample, GapReason, SpectrumTimeline, SweepRow};
 use crate::units::{
     CalibrationState, FrequencyRange, Hz, MonotonicNs, TimestampPair, TimestampProvenance,
@@ -134,6 +135,13 @@ pub fn import_hackrf_sweep_csv(
 
     let total_span = global_high - global_low;
     let total_bins = ((total_span + ref_bin_width / 2) / ref_bin_width).max(1) as usize;
+    // The size comes from numbers in the file. A real scan fills most of its bins, so allow any
+    // recording that does, and only a limited amount of emptiness.
+    let filled: usize = sweeps_raw.iter().flatten().map(|c| c.bins.len()).sum();
+    let limit = MAX_CELLS.max(4 * filled as u64);
+    if (total_bins as u64).saturating_mul(sweeps_raw.len() as u64) > limit {
+        return Err(too_large());
+    }
     let range = FrequencyRange::try_new(Hz::from_hz(global_low), Hz::from_hz(global_high))?;
     let cal = CalibrationState::Uncalibrated;
     let mut timeline = SpectrumTimeline::new(SourceKind::Replay, cal.clone());
@@ -202,6 +210,9 @@ pub fn import_hackrf_sweep_csv(
     Ok((timeline, stats))
 }
 
+/// No radio reaches 1 THz, so a higher number is damage.
+pub(crate) const MAX_HZ: u64 = 1_000_000_000_000;
+
 fn parse_csv_line(line: &str) -> Option<CsvChunk> {
     let mut parts = line.split(',').map(str::trim);
     let date_str = parts.next()?;
@@ -211,7 +222,7 @@ fn parse_csv_line(line: &str) -> Option<CsvChunk> {
     let bin_width_f = parts.next()?.parse::<f64>().ok()?;
     let _num_samples_fft = parts.next()?.parse::<u64>().ok()?;
 
-    if !bin_width_f.is_finite() || bin_width_f <= 0.0 || hz_low >= hz_high {
+    if !bin_width_f.is_finite() || bin_width_f <= 0.0 || hz_low >= hz_high || hz_high > MAX_HZ {
         return None;
     }
     let bin_width_hz = bin_width_f.round() as u64;
@@ -250,6 +261,9 @@ pub(crate) fn parse_hackrf_datetime_ns(date_str: &str, time_str: &str) -> Option
     let year = d.next()?.parse::<i64>().ok()?;
     let month = d.next()?.parse::<u32>().ok()?;
     let day = d.next()?.parse::<u32>().ok()?;
+    if !(1_900..=9_999).contains(&year) {
+        return None;
+    }
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
@@ -298,6 +312,18 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 mod tests {
     use super::{HackRfSweepImportConfig, import_hackrf_sweep_csv};
     use crate::provenance::SourceKind;
+
+    #[test]
+    fn a_tiny_file_cannot_ask_for_gigabytes() {
+        let row = |t: u32, low: u64, high: u64, width: u32| {
+            format!("2026-12-21, 10:00:0{t}, {low}, {high}, {width}, 20, -50.0\n")
+        };
+        let import = |csv: &str| import_hackrf_sweep_csv(csv, HackRfSweepImportConfig::default());
+        assert!(import(&row(0, 0, u64::MAX - 10, 1)).is_err());
+        let wide: String = (0..4).map(|t| row(t, 0, 50_000_000, 1)).collect();
+        assert!(import(&wide).unwrap_err().to_string().contains("too large"));
+        assert!(import(&row(0, 0, 1_000_000, 1_000_000)).is_ok());
+    }
     use crate::spectrum::{BinSample, GapReason, TimelineEntry};
     use crate::units::PowerUnit;
 

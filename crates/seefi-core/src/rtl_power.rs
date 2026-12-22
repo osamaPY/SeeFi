@@ -9,8 +9,10 @@
 //! - Levels are called dBm but have no calibration behind them. They are relative.
 //! - The middle bin of each tuning is a copy of its neighbour, which hides the receiver's DC spike.
 
+use std::collections::HashSet;
+
 use crate::error::CoreError;
-use crate::hackrf_sweep::parse_hackrf_datetime_ns;
+use crate::hackrf_sweep::{MAX_HZ, parse_hackrf_datetime_ns};
 use crate::provenance::SourceKind;
 use crate::spectrum::{
     AcquisitionGap, AppendOutcome, BinSample, GapReason, SpectrumTimeline, SweepRow,
@@ -116,6 +118,7 @@ const HOUR_NS: i64 = 3_600_000_000_000;
 pub fn import_rtl_power_csv(text: &str) -> Result<(SpectrumTimeline, RtlPowerStats), CoreError> {
     let mut stats = RtlPowerStats::default();
     let mut sweeps: Vec<Vec<Row>> = Vec::new();
+    let mut tuned = HashSet::new();
     for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -127,10 +130,15 @@ pub fn import_rtl_power_csv(text: &str) -> Result<(SpectrumTimeline, RtlPowerSta
         stats.rows += 1;
         // A sweep is one pass over all tunings, so a repeated tuning starts the next one.
         match sweeps.last_mut() {
-            Some(s) if s.iter().all(|r| r.low_hz != row.low_hz) && s[0].wall_ns == row.wall_ns => {
+            Some(s) if !tuned.contains(&row.low_hz) && s[0].wall_ns == row.wall_ns => {
+                tuned.insert(row.low_hz);
                 s.push(row);
             }
-            _ => sweeps.push(vec![row]),
+            _ => {
+                tuned.clear();
+                tuned.insert(row.low_hz);
+                sweeps.push(vec![row]);
+            }
         }
     }
     let rows = || sweeps.iter().flatten();
@@ -216,7 +224,7 @@ fn parse_row(line: &str) -> Option<Row> {
     let high_hz = parts.next()?.parse::<u64>().ok()?;
     let step_hz = parts.next()?.parse::<f64>().ok()?;
     let _samples = parts.next()?.parse::<u64>().ok()?;
-    if high_hz <= low_hz || !step_hz.is_finite() || step_hz < 0.5 {
+    if high_hz <= low_hz || high_hz > MAX_HZ || !step_hz.is_finite() || step_hz < 0.5 {
         return None;
     }
     let mut bins: Vec<BinSample> = parts
@@ -387,7 +395,7 @@ mod tests {
         let huge = "2026-12-21, 10:00:00, 0, 9000000000000, 1.00, 1, -4\n";
         assert!(import_rtl_power_csv(huge).is_err());
         let far = "2026-12-21, 10:00:00, 0, 2, 1.00, 1, -4, -4\n\
-                   2026-12-21, 10:00:00, 9000000000000, 9000000000002, 1.00, 1, -4, -4\n";
+                   2026-12-21, 10:00:00, 900000000000, 900000000002, 1.00, 1, -4, -4\n";
         assert!(
             import_rtl_power_csv(far)
                 .unwrap_err()

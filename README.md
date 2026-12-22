@@ -31,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/pueo-labs/SeeFi/main/scripts/instal
 irm https://raw.githubusercontent.com/pueo-labs/SeeFi/main/scripts/install.ps1 | iex
 ```
 
-The installer checks that both programs start before it replaces anything. Linux needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12).
+The installer checks that both programs start before it replaces anything. Linux needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12). To check where a downloaded file was built: `gh attestation verify <FILE> --repo pueo-labs/SeeFi`.
 
 ## Point it at your own house
 

@@ -1,6 +1,6 @@
 # Engineering Roadmap & Wave Schedule
 
-> **Current status (`v0.11.0`, Waves 0–39 complete):** all software gates pass in CI on Linux, macOS and Windows, with `0` external crates in `seefi-core`, `seefi-cli` and `seefi-web`. The solver, motion detectors and ranging have been tested on [published measurements](field-evidence.md): finding one person and measuring distance work, several people work partly, and motion detection is unproven. A receive-only HackRF Pro r1.2 smoke test has been run. No calibrated bench has, so HQ-1 to HQ-4 below remain open.
+> **Current status (`v0.11.0`, Waves 0–40 complete):** all software gates pass in CI on Linux, macOS and Windows, with `0` external crates in `seefi-core`, `seefi-cli` and `seefi-web`. The solver, motion detectors and ranging have been tested on [published measurements](field-evidence.md): finding one person and measuring distance work, several people work partly, and motion detection is unproven. A receive-only HackRF Pro r1.2 smoke test has been run. No calibrated bench has, so HQ-1 to HQ-4 below remain open.
 
 See [Legal, Regulatory, Safety & Responsible Use Notice](legal-and-responsible-use.md) before operating any live RF hardware.
 
@@ -34,7 +34,7 @@ flowchart LR
     W23 --> W29["Waves 29-30: v0.5.0\ntested on real recordings"]
     W29 --> W31["Waves 31-32: v0.6.0\nfaster 3D, RTL-SDR and SigMF"]
     W31 --> W33["Waves 33-37: v0.7.0-v0.10.0\nlive motion watch, layout planner,\nbrowser viewer, Bluetooth ranging"]
-    W33 --> W38["Waves 38-39: v0.11.0\nseveral people, and a case to solve"]
+    W33 --> W38["Waves 38-40: v0.11.0\nseveral people, a case to solve,\nbug hunt and security review"]
     W38 -. "Owned Lab Hardware" .-> HQ["Physical Qualification\nHQ-1 HackRF CW | HQ-2 CSI | HQ-3 RTI | HQ-4 UCA"]
 ```
 
@@ -150,6 +150,13 @@ Every wave below stays **100% pure Rust, `0` external crates in `seefi-core`/`se
 ### Wave 39 — A story worth opening (`v0.11.0`, `Done`)
 - The browser viewer has a mystery to solve, "Who killed movie night?". It teaches how to read a waterfall by tapping the suspects in it.
 - The README starts with what SeeFi is for. [How SeeFi talks](voice.md) says where jokes go, and where they never do.
+
+### Wave 40 — Bug hunt and security review (`v0.11.0`, `Done`)
+- **Live radio tomography could show old data as live.** After a gateway restart, one garbled time or one stray byte, the picture froze or went blind. The tracker now follows a restart, needs a second packet before it believes a large jump in time, and reads any byte. The desktop app stops showing people when the mesh goes silent, and labels a recorded file as a replay.
+- **Damaged or hostile files.** A few hundred bytes could ask for gigabytes of memory or run for minutes. Sweep recordings, room files and MAT files now have limits, and text from files can no longer send commands to the terminal. Room files are limited to 50 m and 32 nodes.
+- **Releases.** Only the last release job can write to the repository, every action is pinned to a commit, and each file is signed with where it was built. From `v0.11.0`, `gh attestation verify <FILE> --repo pueo-labs/SeeFi` checks it.
+- **Installer.** It stops if it cannot back up the installed version. Before, two failures together could delete it.
+- **Smaller fixes.** `rtl_power` scans survive the autumn clock change, and the browser viewer zooms around the pointer and shows errors during a case.
 
 ---
 

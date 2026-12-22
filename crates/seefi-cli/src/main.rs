@@ -18,6 +18,7 @@ use seefi_core::csi::{AbstainReason, MotionVerdict};
 use seefi_core::csi_eval::{evaluate_cross_day_suite, format_eval_table, render_csi_eval_svg};
 use seefi_core::csi_fixture::generate_synthetic_csi_bank;
 use seefi_core::csi_frame::{format_wifi6_csi_row, parse_esp_csi_csv};
+use seefi_core::error::printable;
 use seefi_core::fixture::{generate_canonical_v1, generate_faults_v1};
 use seefi_core::hackrf_sweep::{HackRfSweepImportConfig, import_hackrf_sweep_csv};
 use seefi_core::holography::{SPEED_OF_LIGHT_MPS, verify_holography_suite};
@@ -59,7 +60,8 @@ use seefi_core::units::{
 };
 use seefi_core::wifi_scan::{
     WifiBand, parse_walkaround_csv, render_walkaround_floorplan, scan_live_os_wifi,
-    solve_walkaround_rss_correlated_2d, verify_wifi_scan_suite, wifi_snapshots_to_timeline,
+    solve_walkaround_rss_correlated_2d, verify_wifi_scan_suite, wifi_scan_program,
+    wifi_snapshots_to_timeline,
 };
 
 fn print_help() {
@@ -299,7 +301,7 @@ fn print_doctor() {
     } else {
         "nmcli"
     };
-    let has_wifi_tool = Command::new(wifi_tool_name)
+    let has_wifi_tool = Command::new(wifi_scan_program())
         .arg(if cfg!(target_os = "windows") {
             "/?"
         } else {
@@ -1903,7 +1905,10 @@ fn cmd_scan_wifi(args: &[String]) -> Result<(), String> {
         }
     );
     for o in &obs {
-        let priv_col = o.ssid_opt.as_deref().unwrap_or("[scrubbed]");
+        let priv_col = o
+            .ssid_opt
+            .as_deref()
+            .map_or_else(|| "[scrubbed]".to_owned(), printable);
         println!(
             "  {:<8} {:<8} {:>5} {:>5} MHz {:>6.1} dBm  {}",
             o.anon_id,
@@ -1983,7 +1988,7 @@ fn exit_with(prefix: &str, result: Result<(), String>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("{prefix}: {err}");
+            eprintln!("{prefix}: {}", printable(&err));
             ExitCode::FAILURE
         }
     }

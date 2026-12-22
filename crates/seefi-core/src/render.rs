@@ -683,7 +683,7 @@ pub fn render_instrument(
     let t_start_ns = min_t_ns.unwrap_or(0);
     let t_end_ns = horizon_ms
         .map_or(max_t_ns, |ms| max_t_ns.max(ms.saturating_mul(1_000_000)))
-        .max(t_start_ns + 1_000_000);
+        .max(t_start_ns.saturating_add(1_000_000));
     let t_span_ns = (t_end_ns - t_start_ns).max(1);
 
     // Palette-matched surface & instrumentation tokens (strictly achromatic in Mono mode).
@@ -1982,7 +1982,7 @@ pub fn render_ascii_preview(
     }
 
     let t0 = t_min.unwrap_or(0);
-    let t1 = t_max.max(t0 + 1_000_000);
+    let t1 = t_max.max(t0.saturating_add(1_000_000));
     let span = (t1 - t0).max(1);
     let cadence = estimate_cadence_ns(&sweeps).max(1_000_000);
 

@@ -128,7 +128,7 @@ pub fn render_terrain_3d_with(
     let t_end_ns = config
         .freeze_at_ms
         .map_or(max_t_ns, |ms| max_t_ns.max(ms.saturating_mul(1_000_000)))
-        .max(t_start_ns + 1_000_000);
+        .max(t_start_ns.saturating_add(1_000_000));
     let t_span_ns = (t_end_ns - t_start_ns).max(1);
 
     let lut = PaletteLut::cached(config.palette);

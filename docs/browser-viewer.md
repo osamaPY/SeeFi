@@ -18,7 +18,7 @@ It shows the waterfall and the 3D landscape, and works by mouse, touch or keyboa
 
 ## Your recordings stay with you
 
-The page is a single file with the program inside it, and it works offline. It carries a browser rule (a content security policy) that blocks every network request, so it cannot send a recording anywhere.
+The page is a single file with the program inside it, and it works offline. It carries a browser rule (a content security policy) that blocks every network request, and has no code that sends a recording anywhere.
 
 ## Limits
 
