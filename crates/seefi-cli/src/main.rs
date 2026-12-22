@@ -1752,7 +1752,7 @@ fn cmd_live_rti(args: &[String]) -> Result<(), String> {
         );
         for (i, hs) in recon.hotspots.iter().enumerate() {
             println!(
-                "  hotspot #{}: ({:+.2}, {:+.2}) m  +/-{:.2} m  peak={:.2} dB/m  behind_wall={}",
+                "  hotspot #{}: ({:+.2}, {:+.2}) m  +/-{:.2} m  loss={:.2} dB  behind_wall={}",
                 i + 1,
                 hs.x_m,
                 hs.y_m,

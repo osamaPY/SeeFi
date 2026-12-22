@@ -7,6 +7,7 @@ Every other result in this repository comes from signals SeeFi generated for its
 | Question | Answer |
 |---|---|
 | Can the RTI solver find a real person from radio loss alone? | Yes. With 20 readings averaged, single people were placed within 0.10–0.35 m. With two or three people the error rose to about 0.5–0.7 m. |
+| Can it tell several people apart? | Better than before. In an office with 32 radios, one and two people are now usually counted right, three and four are not. The rings held 2 and 3 people more than 90% of the time, but one person in another office only 72%. That test failed, so rings stay uncalibrated. |
 | Can SeeFi predict what a layout will see? | Roughly. The planner's average error and detection rate came close to the measured ones, but single scenes differed a lot. |
 | Does the uncertainty ring hold the true position? | With 20 readings averaged: for one person, yes; for several people, not dependably. Overall it held 58–81%. The ring is no longer called a 90% ring. |
 | Can SeeFi measure distance from Bluetooth tones? | Yes, between two devices that stand still. The typical error was 0.2 m in sight, up to 72 m outdoors, and 0.6 m with something in the way. A reflection can still add several meters. |
@@ -315,6 +316,22 @@ People enter the Utah office one after another, so its recordings also hold mome
 - **Lower frequencies are harder.** At Antwerp the ring held 68% at 433 MHz and 75% at 868 MHz. A wave of 0.7 m bends around a person.
 
 This is a replay and qualifies no hardware. The data has now been seen, so it cannot test a future method.
+
+### Afterwards: a better count, not yet tested
+
+The office showed why people were missed. Its links stray only about 0.7 dB from the model, not 2 dB, so SeeFi asked too much proof for each person. It now judges the count by the error that is left over. This was tuned on all the data above, so these figures are **not a test**:
+
+| Count right, single readings | Sealed test | After the change |
+|---|---:|---:|
+| Utah office, 1 / 2 / 3 people | 61% / 12% / 0% | 89% / 70% / 28% |
+| Utah apartment, 2 people | 78% | 83% |
+| Antwerp, 1 person | 69% | 67% |
+
+Empty rooms stayed as empty as before: 0 of 225 Utah readings and 1 of 100 UWB readings showed a person. Four people are still almost never counted right.
+
+The ring for one person at Antwerp now holds 73%, still far from 90%. The next test needs a dataset with an empty-room recording and one to three people that has not been seen.
+
+**In the app.** Live radio tomography (`seefi live-rti`, `seefi-ui --live-rti`) now places its markers with this method. People who cost a link less than about 3 dB can go unseen in a small mesh. In the recordings with few links, people typically cost 5 dB or more.
 
 ## Reproduce
 

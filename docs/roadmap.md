@@ -140,6 +140,11 @@ Every wave below stays **100% pure Rust, `0` external crates in `seefi-core`/`se
 ### Wave 37 — 3D at 60 frames per second (`v0.10.0`, `Done`; [issue `#13`](https://github.com/pueo-labs/SeeFi/issues/13))
 - Drawing text and blending pixels takes less time, and the images are identical to before. At 1280 × 760, the 95th percentile frame time is 8–14 ms in every 3D mode on a Ryzen 9 5950X (16 cores, about 20% busy with other work). 60 frames per second needs 16.7 ms. Slower laptops have not been measured.
 
+### Wave 38 — Telling several people apart (`v0.11.0`, `Done`; [issue `#8`](https://github.com/pueo-labs/SeeFi/issues/8) stays open)
+- Live radio tomography now places people instead of picking peaks from the image, and decides how many there are ([evidence](field-evidence.md)). `field-people` runs it on three published datasets.
+- In a test planned in public, the rings held two and three people more than 90% of the time and the empty office stayed empty. One person in a second office was held only 72% of the time, so the test failed and the rings stay uncalibrated.
+- The count was improved afterwards. That still needs a test on new data.
+
 ---
 
 ## 5. What would make SeeFi ten times better
@@ -149,7 +154,7 @@ SeeFi shows radio that people cannot see, and says plainly how far the picture c
 | Priority | Theme | Why |
 |---:|---|---|
 | **1** | **Detect real motion reliably** | `watch-motion` looks good on the data it was designed on. It still has to pass a test on unseen data. |
-| **2** | **Uncertainty that holds on real data** | The ring fails when several people are present. |
+| **2** | **Uncertainty that holds on real data** | Better with several people since Wave 38. The ring still fails for one person in one of two offices. |
 | **3** | **Say what a setup can see before anyone buys it** | Done in Wave 34 with `plan-layout`. It needs checking against more real rooms. |
 | **4** | **Run in a browser with nothing to install** | Done in Wave 35 for recordings. |
 | **5** | **Open the recordings people already have** | Done in Wave 32 for `rtl_power` and SigMF. |

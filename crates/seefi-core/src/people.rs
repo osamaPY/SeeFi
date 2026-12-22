@@ -28,6 +28,11 @@ const ROUNDS: usize = 2;
 
 /// A person must cost the links this much, in dB.
 const MIN_LOSS_DB: f64 = 1.0;
+/// Links are not independent; this multiplies the leftover error when people are counted.
+const COUNT_TEMPER: f64 = 2.5;
+/// Limits of the assumed error while counting, as a share of the variance of [`MODEL_DB`]. The
+/// lower one keeps slow drift in an empty room from looking like a person.
+const COUNT_LIMITS: (f64, f64) = (0.4, 1.0);
 /// A person must stand this many standard deviations above what noise alone produces.
 const MIN_SIGMAS: f64 = 5.0;
 
@@ -359,8 +364,12 @@ impl PersonFinder {
         let count = match people {
             Some(_) => most,
             None => {
-                // Weights use a known spread, so the costs are chi-squared values.
-                let price = 3.0 * (reading.len() as f64).ln();
+                // Rooms differ in how far links stray from the model. What the largest fit leaves
+                // over shows it.
+                let freedom = (reading.len() as f64 - 3.0 * most as f64).max(1.0);
+                let left = best.last().map_or(1.0, |fit| fit.cost / freedom);
+                let error = (COUNT_TEMPER * left).clamp(COUNT_LIMITS.0, COUNT_LIMITS.1);
+                let price = 3.0 * (reading.len() as f64).ln() * error;
                 let nobody: f64 = reading.iter().map(|v| v * v).sum();
                 best.iter()
                     .enumerate()

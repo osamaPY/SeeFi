@@ -265,8 +265,17 @@ pub fn render_rti_3d(
             format!("ATTENUATION CLOUD #{}", idx + 1)
         };
         let sub = format!(
-            "({:.2}, {:.2}) m · +/-{:.2} m · {:.1} dB/m",
-            hs.x_m, hs.y_m, hs.uncertainty_radius_m, hs.peak_attenuation
+            "({:.2}, {:.2}) m · +/-{:.2} m · {:.1} {}",
+            hs.x_m,
+            hs.y_m,
+            hs.uncertainty_radius_m,
+            hs.peak_attenuation,
+            // A live mesh reports the loss of one person, the fixture a density.
+            if recon.source == SourceKind::Synthetic {
+                "dB/m"
+            } else {
+                "dB"
+            }
         );
         let offset = if hs.behind_wall {
             (-60.0, -108.0)
