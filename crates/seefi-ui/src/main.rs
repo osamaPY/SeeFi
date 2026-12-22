@@ -1277,12 +1277,12 @@ fn bench_scene<F: FnMut(usize) -> Result<FrameBuffer, String>>(
     }
     samples.sort_by(f64::total_cmp);
     let p50 = samples[samples.len() / 2];
-    let p99_idx = (((samples.len() - 1) as f64) * 0.99).round() as usize;
-    let p99 = samples[p99_idx.min(samples.len() - 1)];
+    let at = |q: f64| samples[(((samples.len() - 1) as f64) * q).round() as usize];
+    let (p95, p99) = (at(0.95), at(0.99));
     let max = samples.last().copied().unwrap_or(0.0);
     println!(
-        "  {:16} {:>4}x{:<4}  p50={:>6.2}ms  p99={:>6.2}ms  max={:>6.2}ms",
-        name, w, h, p50, p99, max
+        "  {:16} {:>4}x{:<4}  p50={:>6.2}ms  p95={:>6.2}ms  p99={:>6.2}ms  max={:>6.2}ms",
+        name, w, h, p50, p95, p99, max
     );
     Ok(())
 }
@@ -1360,7 +1360,7 @@ fn bench_3d_field_modes() -> Result<(), String> {
         RtiSolver::build_default(RtiRoomGeometry::default()).map_err(|e| e.to_string())?;
 
     let summary = WindowSummary::from_timeline(&tl);
-    bench_scene("3d-terrain", w3, h3, 12, |i| {
+    bench_scene("3d-terrain", w3, h3, 60, |i| {
         let mut cfg = Terrain3DConfig {
             width: w3,
             height: h3,
@@ -1369,7 +1369,7 @@ fn bench_3d_field_modes() -> Result<(), String> {
         cfg.camera.yaw_deg += (i as f32) * 3.0;
         render_terrain_3d_with(&tl, &summary, cfg).map_err(|e| e.to_string())
     })?;
-    bench_scene("3d-rti-wall", w3, h3, 12, |i| {
+    bench_scene("3d-rti-wall", w3, h3, 60, |i| {
         let t = (i as f32) * 0.15;
         let deltas =
             rti_solver.simulate_link_deltas(&canonical_rti_scatterers(t), 0.16, 0x5EEF + i as u64);
@@ -1388,7 +1388,7 @@ fn bench_3d_field_modes() -> Result<(), String> {
         )
         .map_err(|e| e.to_string())
     })?;
-    bench_scene("3d-emitters", w3, h3, 12, |i| {
+    bench_scene("3d-emitters", w3, h3, 60, |i| {
         let t = (i as f32) * 0.15;
         let frame = run_canonical_localization(t, 0.14).map_err(|e| e.to_string())?;
         render_emitters_3d(
@@ -1409,7 +1409,7 @@ fn bench_3d_field_modes() -> Result<(), String> {
 fn bench_3d_wave_modes() -> Result<(), String> {
     let (w3, h3) = (1280u32, 760u32);
     let fresnel_model = FresnelLinkModel::canonical_2437mhz();
-    bench_scene("3d-fresnel-em", w3, h3, 12, |i| {
+    bench_scene("3d-fresnel-em", w3, h3, 60, |i| {
         render_fresnel_3d(
             &fresnel_model,
             Fresnel3DConfig {
@@ -1422,7 +1422,7 @@ fn bench_3d_wave_modes() -> Result<(), String> {
         .map_err(|e| e.to_string())
     })?;
     let (holo_bench, _, axial_bench) = run_canonical_holography(2.00).map_err(|e| e.to_string())?;
-    bench_scene("3d-holography", w3, h3, 12, |i| {
+    bench_scene("3d-holography", w3, h3, 60, |i| {
         let focus = 1.90 + ((i % 5) as f32) * 0.05;
         let recon = reconstruct_asm_2d(&holo_bench, focus, true).map_err(|e| e.to_string())?;
         render_holography_3d(
@@ -1441,7 +1441,7 @@ fn bench_3d_wave_modes() -> Result<(), String> {
     })?;
     let radar_bench = run_canonical_passive_radar(RadarFixtureKind::TwinBladeRotor, 0.0)
         .map_err(|e| e.to_string())?;
-    bench_scene("3d-radar", w3, h3, 12, |i| {
+    bench_scene("3d-radar", w3, h3, 60, |i| {
         let mut cfg = Radar3DConfig {
             width: w3,
             height: h3,

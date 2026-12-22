@@ -278,10 +278,34 @@ fn linear_to_srgb_u8(c: f64) -> u8 {
     (s * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
+/// Round to the nearest byte. The result equals `v.round() as u8` for every `v` that is not
+/// negative, but needs no library call, which matters when blending millions of pixels.
+#[inline]
+pub(crate) fn nearest_u8(v: f32) -> u8 {
+    let whole = v as u8;
+    whole.saturating_add(u8::from(v - f32::from(whole) >= 0.5))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::{PaletteKind, PaletteLut, Rgb8, srgb_u8_to_linear};
+    use super::{PaletteKind, PaletteLut, Rgb8, nearest_u8, srgb_u8_to_linear};
+
+    #[test]
+    fn nearest_byte_equals_library_rounding() {
+        // Every representable value within a few steps of each whole and half number.
+        for half in 0..=511_u16 {
+            let near = f32::from(half) * 0.5;
+            let mut v = (0..4).fold(near, |v, _| v.next_down()).max(0.0);
+            for _ in 0..9 {
+                assert_eq!(nearest_u8(v), v.round() as u8, "{v:e}");
+                v = v.next_up();
+            }
+        }
+        for v in [0.0, 1e-30, 255.4, 256.0, 1e9, f32::NAN] {
+            assert_eq!(nearest_u8(v), v.round() as u8, "{v:e}");
+        }
+    }
 
     fn apply_cvd_luminance(rgb: Rgb8, m: [[f64; 3]; 3]) -> f64 {
         let r = srgb_u8_to_linear(rgb.r);
